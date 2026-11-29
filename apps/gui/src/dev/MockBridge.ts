@@ -39,6 +39,7 @@ import type { RunTrace } from "@bindings/RunTrace";
 import type { SendMessageRequest } from "@bindings/SendMessageRequest";
 import type { QueuedReason } from "@bindings/QueuedReason";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
+import type { SessionJob } from "@bindings/SessionJob";
 import type { StartChatRequest } from "@bindings/StartChatRequest";
 import type { TaskReviewRequest } from "@bindings/TaskReviewRequest";
 import type { Transcript } from "@bindings/Transcript";
@@ -106,6 +107,8 @@ export type MockState = {
   notes: Note[];
   /** Reminders, watches and verifying tasks (`GET /v1/background`); absent: none. */
   background?: BackgroundResponse;
+  /** Hub-managed session background jobs (`GET /v1/jobs`); absent: none. */
+  jobs?: SessionJob[];
   quota: QuotaResponse;
   /** Devices the hub issued (`GET /v1/devices`): revoked ones stay in the list, as the hub keeps them. */
   devices?: Device[];
@@ -1058,6 +1061,11 @@ export class MockBridge implements CrossAgentsBridge {
       if (p === "/v1/questions") return json(200, { items: s.questions.filter((q) => url.searchParams.get("all") || q.status === "open") });
       if (p === "/v1/notes") return json(200, { notes: s.notes });
       if (p === "/v1/background") return json(200, s.background ?? { reminders: [], watches: [], verifying: [] });
+      if (p === "/v1/jobs") return json(200, { jobs: s.jobs ?? [] });
+      if ((m = p.match(/^\/v1\/agents\/([^/]+)\/jobs$/))) {
+        const a = this.agent(decodeURIComponent(m[1]));
+        return json(200, { jobs: a ? (s.jobs ?? []).filter((j) => j.agent_id === a.id) : [] });
+      }
       if (p === "/v1/quota") return json(200, s.quota);
       if (p === "/v1/devices") return json(200, { devices: s.devices ?? [] });
       if (p === "/v1/link") return json(200, this.linkStatus());

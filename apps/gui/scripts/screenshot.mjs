@@ -18,13 +18,14 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parse(argv) {
-  const out = { scenario: "running", width: 1280, height: 800, wait: 1500, theme: "", route: "", click: "", out: "screenshot.png" };
+  const out = { scenario: "running", width: 1280, height: 800, wait: 1500, theme: "", mode: "", route: "", click: "", out: "screenshot.png" };
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/, "");
     if (!(key in out) || argv[i + 1] === undefined) throw new Error(`unknown or incomplete option ${argv[i]}`);
     out[key] = typeof out[key] === "number" ? Number(argv[i + 1]) : argv[i + 1];
   }
   if (out.theme && !["light", "dark"].includes(out.theme)) throw new Error("--theme is light or dark");
+  if (out.mode && !["efficiency", "classic", "mini"].includes(out.mode)) throw new Error("--mode is efficiency, classic, or mini");
   if (out.route && !out.route.startsWith("#")) out.route = `#${out.route}`;
   return out;
 }
@@ -56,13 +57,28 @@ async function main() {
       height: opts.height,
       noSandbox: !!process.env.CA_SHOT_NO_SANDBOX,
     });
-    await page.navigate(url);
-    if (opts.theme) {
-      // The app keeps its theme in localStorage (src/lib/theme.ts); set it and load again.
-      const choice = JSON.stringify({ mode: opts.theme, paper: process.env.CA_SHOT_PAPER || "plain" });
-      await page.evaluate(`localStorage.setItem("crossagents.theme", ${JSON.stringify(choice)})`);
-      await page.navigate(url);
+    const originUrl = `http://127.0.0.1:${port}/?scenario=${encodeURIComponent(opts.scenario)}`;
+    if (opts.theme || opts.mode) {
+      await page.navigate(originUrl);
+      if (opts.theme) {
+        // The app keeps its theme in localStorage (src/lib/theme.ts); set it and reload cleanly.
+        const choice = JSON.stringify({ mode: opts.theme, paper: process.env.CA_SHOT_PAPER || "plain" });
+        await page.evaluate(`localStorage.setItem("crossagents.theme", ${JSON.stringify(choice)})`);
+      }
+      if (opts.mode) {
+        const wm = JSON.stringify({
+          mode: opts.mode,
+          alwaysOnTop: opts.mode === "mini",
+          opacity: opts.mode === "mini" ? 0.96 : 1,
+          autoFade: false,
+          miniCollapsed: false,
+          edgeDock: true,
+        });
+        await page.evaluate(`localStorage.setItem("crossagents.windowMode.ui", ${JSON.stringify(wm)})`);
+      }
+      await page.navigate("about:blank");
     }
+    await page.navigate(url);
     // The scenario panel is the preview's own, not the app's.
     await page.insertCSS("#mock-panel { display: none !important; }");
     // Ensure focus-gated polling (like quota) runs even in headless mode.
