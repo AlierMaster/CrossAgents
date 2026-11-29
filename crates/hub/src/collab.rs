@@ -153,7 +153,7 @@ impl SessionSetup for CollabSetup {
         self.agent_env(agent).await
     }
 
-    async fn prepare(&self, agent: &Agent) -> Result<SessionExtras, CoreError> {
+    async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError> {
         let remote = crate::runtime::is_remote_agent(agent);
         let agent_env = if remote {
             // Remote nodes run their own local CLIs, logins, proxies and filesystem.
@@ -178,9 +178,14 @@ impl SessionSetup for CollabSetup {
             agent_env
         };
         let (permission, permissions) = self.permissions(agent).await;
+        let has_mcp = mcp_supported && !self.mcp_command.is_empty();
         let (lessons, groups) = match self.orchestrator.get() {
             Some(orchestrator) => (
-                orchestrator.lessons_hint(agent).await,
+                if has_mcp {
+                    orchestrator.lessons_hint(agent).await
+                } else {
+                    None
+                },
                 orchestrator.groups(agent).await,
             ),
             None => (
@@ -188,9 +193,10 @@ impl SessionSetup for CollabSetup {
                 crossagents_orchestrator::messaging::groups_of(agent, None),
             ),
         };
-        let mut instructions = instructions(agent, &groups, lessons.as_deref());
-        // Enabled extensions' own instructions come last and only add to the hub's.
-        if let Some(orchestrator) = self.orchestrator.get() {
+        let mut instructions = instructions(agent, &groups, has_mcp, lessons.as_deref());
+        // Enabled extensions' own instructions come last and only add to the hub's (only when MCP
+        // tools are actually mounted, since extensions expose their tools via the MCP server).
+        if has_mcp && let Some(orchestrator) = self.orchestrator.get() {
             instructions = crossagents_orchestrator::protocol::with_extension_prompts(
                 instructions,
                 &orchestrator.extension_prompts(&groups),
@@ -198,7 +204,11 @@ impl SessionSetup for CollabSetup {
         }
         let Some((program, args)) = self.mcp_command.split_first() else {
             return Ok(SessionExtras {
-                mcp_servers: self.extra_mcp.clone(),
+                mcp_servers: if mcp_supported {
+                    self.extra_mcp.clone()
+                } else {
+                    Vec::new()
+                },
                 instructions: Some(instructions),
                 env: agent_env,
                 permission,
@@ -233,14 +243,19 @@ impl SessionSetup for CollabSetup {
                 agent_env.push((TOKEN_ENV.to_owned(), token));
             }
         }
-        let mut mcp_servers = vec![McpServerSpec {
-            name: "crossagents".into(),
-            command: PathBuf::from(program),
-            args: args.to_vec(),
-            env,
-        }];
-        // The hub's own tools come first: an `[mcp.<name>]` entry cannot shadow them.
-        mcp_servers.extend(self.extra_mcp.iter().cloned());
+        let mcp_servers = if mcp_supported {
+            let mut servers = vec![McpServerSpec {
+                name: "crossagents".into(),
+                command: PathBuf::from(program),
+                args: args.to_vec(),
+                env,
+            }];
+            // The hub's own tools come first: an `[mcp.<name>]` entry cannot shadow them.
+            servers.extend(self.extra_mcp.iter().cloned());
+            servers
+        } else {
+            Vec::new()
+        };
         Ok(SessionExtras {
             mcp_servers,
             instructions: Some(instructions),
@@ -279,9 +294,10 @@ impl SessionSetup for CollabSetup {
 fn instructions(
     agent: &Agent,
     groups: &[crossagents_orchestrator::messaging::Group],
+    has_mcp: bool,
     lessons: Option<&str>,
 ) -> String {
-    let guide = crossagents_orchestrator::protocol::guide_for(agent, groups);
+    let guide = crossagents_orchestrator::protocol::guide_for_session(agent, groups, has_mcp);
     let mut text = format!("{}\n\n{guide}", agent.identity());
     let local_rules = (!crate::runtime::is_remote_agent(agent))
         .then(|| crate::rules::for_agent(agent))

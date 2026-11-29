@@ -27,12 +27,15 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 /// instructions, ...).
 #[async_trait]
 pub trait SessionSetup: Send + Sync {
-    async fn prepare(&self, agent: &Agent) -> Result<SessionExtras, CoreError>;
+    /// Prepares per-session extras for `agent`. `mcp_supported` comes from the resolved driver's
+    /// `capabilities().mcp` so drivers without per-session MCP (e.g. `antigravity-native`) get a
+    /// matching guide without unmounted MCP tool docs.
+    async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError>;
 
     /// Only the environment of [`Self::prepare`], for taking a running session over
     /// (nothing new is issued for it).
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
-        Ok(self.prepare(agent).await?.env)
+        Ok(self.prepare(agent, true).await?.env)
     }
 
     /// How the agent's permission requests are decided: an override of its policy and a
@@ -1117,8 +1120,9 @@ impl Runtime {
             )
             .await;
         }
+        let mcp_supported = resolved.driver.capabilities().mcp;
         let extras = match &self.setup {
-            Some(setup) => setup.prepare(&agent).await?,
+            Some(setup) => setup.prepare(&agent, mcp_supported).await?,
             None => SessionExtras::default(),
         };
         let (mut events_tx, mut events_rx) = mpsc::unbounded_channel();

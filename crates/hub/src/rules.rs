@@ -15,7 +15,7 @@ const FILES: [&str; 3] = ["CROSSAGENTS.md", "AGENTS.md", "CLAUDE.md"];
 /// are none or it reads them itself.
 pub fn for_agent(agent: &Agent) -> Option<String> {
     let (path, name) = find(&agent.cwd)?;
-    if reads_itself(agent, name) {
+    if reads_itself(agent, &path, name) {
         return None;
     }
     let mut text = std::fs::read_to_string(&path).ok()?;
@@ -60,19 +60,36 @@ fn find(cwd: &Path) -> Option<(PathBuf, &'static str)> {
     None
 }
 
-/// Whether the agent's own CLI already loads `file`.
-fn reads_itself(agent: &Agent, file: &str) -> bool {
+/// Whether the agent's `--setting-sources` includes `project` (default: `project,local`).
+fn project_settings_enabled(agent: &Agent) -> bool {
+    agent
+        .config
+        .get("setting_sources")
+        .and_then(|v| v.as_str())
+        .is_none_or(|s| s.split(',').any(|p| p.trim() == "project"))
+}
+
+/// Whether the agent's own CLI already loads `file` at `path`.
+fn reads_itself(agent: &Agent, path: &Path, file: &str) -> bool {
     match file {
-        // with-cli puts the workspace's AGENTS.md into its own rules.
-        "AGENTS.md" => matches!(agent.plugin.as_str(), "codex" | "with"),
-        "CLAUDE.md" => {
-            agent.plugin == "claude"
-                && agent
-                    .config
-                    .get("setting_sources")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|s| s.split(',').any(|p| p.trim() == "project"))
-        }
+        // Codex, With, Antigravity (`agy`), and Cursor (`agent`) load `AGENTS.md` natively.
+        // Qoder (`qodercli`) loads `AGENTS.md` when project settings are enabled.
+        // CodeBuddy loads `CODEBUDDY.md`/`.mdc` before `AGENTS.md` in each directory (stopping at
+        // the first match), when project settings are enabled.
+        // Gemini CLI defaults to `GEMINI.md` only and Claude Code reads `CLAUDE.md`, so both
+        // still need `AGENTS.md` injected by the hub.
+        "AGENTS.md" => match agent.plugin.as_str() {
+            "codex" | "with" | "antigravity" | "cursor" => true,
+            "qoder" => project_settings_enabled(agent),
+            "codebuddy" => {
+                project_settings_enabled(agent)
+                    && path.parent().is_none_or(|dir| {
+                        !dir.join("CODEBUDDY.md").is_file() && !dir.join("CODEBUDDY.mdc").is_file()
+                    })
+            }
+            _ => false,
+        },
+        "CLAUDE.md" => agent.plugin == "claude" && project_settings_enabled(agent),
         _ => false,
     }
 }
@@ -119,15 +136,44 @@ mod tests {
         // A Claude that reads no project settings is told as well.
         assert!(for_agent(&agent("claude", &sub, json!({ "setting_sources": "" }))).is_some());
 
-        // AGENTS.md wins over CLAUDE.md; Codex and With read it themselves.
+        // AGENTS.md wins over CLAUDE.md; Codex, With, Antigravity, Cursor, Qoder and CodeBuddy
+        // (unless shadowed by CODEBUDDY.md) read it themselves; Claude and Gemini do not.
         std::fs::write(repo.path().join("AGENTS.md"), "Run cargo test.").unwrap();
-        assert_eq!(for_agent(&agent("codex", &sub, json!({}))), None);
-        assert_eq!(for_agent(&agent("with", &sub, json!({}))), None);
+        for native in ["codex", "with", "antigravity", "cursor", "qoder", "codebuddy"] {
+            assert_eq!(
+                for_agent(&agent(native, &sub, json!({}))),
+                None,
+                "{native} reads AGENTS.md natively"
+            );
+        }
+        // Qoder and CodeBuddy skip project rules when `setting_sources` excludes `project`.
+        for scoped in ["qoder", "codebuddy"] {
+            assert!(
+                for_agent(&agent(scoped, &sub, json!({ "setting_sources": "" })))
+                    .unwrap()
+                    .contains("Run cargo test."),
+                "{scoped} without project setting_sources needs hub injection"
+            );
+        }
+        // When CODEBUDDY.md exists alongside AGENTS.md, CodeBuddy loads CODEBUDDY.md and stops
+        // before AGENTS.md, so the hub still injects AGENTS.md.
+        let codebuddy_md = repo.path().join("CODEBUDDY.md");
+        std::fs::write(&codebuddy_md, "CodeBuddy-specific rules.").unwrap();
         assert!(
-            for_agent(&agent("claude", &sub, json!({})))
+            for_agent(&agent("codebuddy", &sub, json!({})))
                 .unwrap()
                 .contains("Run cargo test.")
         );
+        std::fs::remove_file(&codebuddy_md).unwrap();
+
+        for injected in ["claude", "gemini"] {
+            assert!(
+                for_agent(&agent(injected, &sub, json!({})))
+                    .unwrap()
+                    .contains("Run cargo test."),
+                "{injected} does not read AGENTS.md natively"
+            );
+        }
 
         // CROSSAGENTS.md goes to everyone.
         std::fs::write(repo.path().join("CROSSAGENTS.md"), "One rule for all.").unwrap();

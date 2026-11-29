@@ -318,11 +318,17 @@ impl AcpSession {
                 },
             );
         }
+        let resumed = image
+            .as_ref()
+            .and_then(|image| image.resume.as_ref())
+            .is_some();
         let this = Self {
             peer,
             session_id: session.session_id.clone(),
             process,
-            pending_instructions: Mutex::new(instructions),
+            // Opening instructions are sent ahead of the first prompt; a resumed
+            // session already has them in its history.
+            pending_instructions: Mutex::new(if resumed { None } else { instructions }),
             events: events.clone(),
             shutting_down,
             // PDFs would need `embeddedContext` and a resource block, which is not wired;

@@ -613,7 +613,9 @@ impl AntigravitySession {
             effort: Mutex::new(initial_effort),
             listed,
             permission: spec.permission,
-            instructions: Mutex::new(spec.instructions),
+            // Opening instructions are prepended to the first user message; a resumed
+            // conversation already has them in its history.
+            instructions: Mutex::new(if started { None } else { spec.instructions }),
             usage: Mutex::new(UsageTracker::new(started)),
             tools: Mutex::new(HashSet::new()),
             events: spec.events,
@@ -1501,6 +1503,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log.txt");
         let (mut spec, mut events) = spec(dir.path());
+        spec.instructions = Some("opening instructions".into());
         spec.env = vec![("CROSSAGENTS_AGY_TEST_LOG".into(), log.display().to_string())];
         let command = mock_cli(dir.path(), &stream_for(true), &stream_for(false));
         let driver = AntigravityDriver::new("antigravity", Cli::at(command), vec![]);
@@ -1515,6 +1518,10 @@ mod tests {
         let log = read_log(&log);
         assert!(log.contains("ARG\t--conversation"), "{log}");
         assert!(log.contains("ARG\tconv-9"), "{log}");
+        assert!(
+            !log.contains("opening instructions"),
+            "resuming must not re-prepend opening instructions:\n{log}"
+        );
         session.shutdown().await;
     }
 

@@ -50,6 +50,34 @@ design or review question, call `council_consult`.\n\
 Tool calls that do not depend on each other go in one message, so they run in parallel; call \
 one after another only when a call needs the result of the one before.";
 
+/// Slimmed common guide for sessions without the `crossagents` MCP server (e.g. drivers whose
+/// CLI has no per-session MCP configuration such as `antigravity-native`, or hubs started with
+/// `mcp_command = []`): keeps honesty, clickable file links, inline media, read-only session
+/// references, and parallel tool calls, and omits MCP tool documentation that is not mounted.
+const COMMON_NO_MCP: &str = "You work in CrossAgents. Collaboration MCP tools (`crossagents`) \
+are not mounted in this session: handle the person's request directly with your own tools, and \
+say plainly if a collaboration action is unavailable.\n\
+Say what really happened. When something you were asked to do is unavailable or refused (a \
+tool error, a policy limit, a model you cannot use), say so plainly in your reply: what you \
+tried, what was refused and why, and what you did instead. Never report a substitute as the \
+thing that was asked for: another agent, or another model, is not the one requested. A \
+permission request that is declined (a push, a publish, a command) was refused by the person \
+or the hub's rules: do not retry it, in that or another form. A tool that answers with an \
+error is not such a refusal: do what the error says, and call it again when it tells you to.\n\
+When you mention a file, write its path relative to your working directory's root, with \
+forward slashes, optionally with `:line`, e.g. `crates/x/src/a.rs:12` or \
+[a.rs](crates/x/src/a.rs:12): the person can click it to open the file.\n\
+To show the person an image, audio (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`), video \
+(`.mp4`, `.webm`, `.mov`), PDF or downloadable file directly in your reply (playable/previewable \
+on both desktop and mobile), write `![what it shows](path)` with the file in your working \
+directory or the system temp directory (a markdown link `[label](path)` to an audio or video \
+file also renders an inline player). Opening a file with a tool shows it to you, not to them.\n\
+When a user message includes a `<referenced_sessions>` block, treat it as read-only reference \
+context attached by the person: use the inline excerpt directly, or read the listed \
+`snapshot_file` when deeper history is needed.\n\
+Tool calls that do not depend on each other go in one message, so they run in parallel; call \
+one after another only when a call needs the result of the one before.";
+
 const CONVERSATION: &str = "Outside a run you are a conversation with the person. Run tools \
 (plan_submit, task_create, run_land, …) work only in a run, and a run starts when the person \
 starts a Work from the home page or accepts one you propose; here, do the work yourself or \
@@ -179,6 +207,18 @@ survive turn boundaries or CLI restarts, launch them as hub-managed background j
 shows continuous running status to the person, and automatically wakes you with the exit code and \
 tail output when they finish.";
 
+/// Same executor guidance without mentioning the MCP `job_start` tool (which is not mounted when
+/// a driver lacks per-session MCP).
+const LOCKS_NO_MCP: &str = "Commands that build or test in your checkout go through the executor: \
+`crossagents exec --resource build -- <command>` (cargo already goes through it by itself: the \
+checkout's PATH has a shim). When you see `waiting for …` another command holds the build \
+directory and you are queued, so do not start the same command again; exit code 75 is the wait \
+timing out, and you can retry. For long-running builds, tests, or release scripts that should \
+survive turn boundaries or CLI restarts, launch them as hub-managed background jobs with \
+`crossagents exec --bg --label \"...\" -- <cmd>`: the hub keeps them running, shows continuous \
+running status to the person, and automatically wakes you with the exit code and tail output when \
+they finish.";
+
 /// Codex names MCP tools `mcp__<server>__<tool>`, and its code-mode models (`tool_mode:
 /// code_mode_only`, e.g. gpt-6-luna) see no tool but `exec`: told only "call task_complete",
 /// they find nothing by that name and end the turn without reporting.
@@ -191,6 +231,17 @@ summary}))`.";
 /// and what a conversation outside any run may do. A plain chat holds no role and gets no
 /// run workflow (docs/SESSION-FIRST.md §7).
 pub fn guide_for(agent: &Agent, groups: &[Group]) -> String {
+    guide_for_session(agent, groups, true)
+}
+
+/// Like [`guide_for`], with `has_mcp` saying whether the `crossagents` collaboration MCP server
+/// is actually mounted in the session. When `false` (for drivers without per-session MCP such as
+/// `antigravity-native`, or when `mcp_command` is empty), MCP tool documentation is omitted so
+/// the session does not spend tokens on tools it cannot call.
+pub fn guide_for_session(agent: &Agent, groups: &[Group], has_mcp: bool) -> String {
+    if !has_mcp {
+        return format!("{COMMON_NO_MCP}\n\n{LOCKS_NO_MCP}");
+    }
     let role = groups.iter().find_map(|g| match g {
         Group::Lead => Some(Role::Planner),
         Group::Assignee => Some(Role::Worker),
@@ -423,5 +474,46 @@ mod tests {
         let held = groups_of(&recruit, Some(crossagents_core::ClaimRole::Worker));
         assert!(held.contains(&Group::Assignee));
         assert!(guide_for(&recruit, &held).contains("As a WORKER"));
+    }
+
+    #[test]
+    fn sessions_without_mcp_omit_unmounted_collaboration_tools() {
+        let agy = worker("antigravity");
+        let groups = groups_of(&agy, None);
+        let full = guide_for_session(&agy, &groups, true);
+        let slim = guide_for_session(&agy, &groups, false);
+        assert!(
+            slim.len() < full.len() / 2,
+            "slim={} full={}",
+            slim.len(),
+            full.len()
+        );
+        // Keeps universal formatting, honesty, snapshot refs, and shell CLI executor.
+        for kept in [
+            "Say what really happened.",
+            "relative to your working directory's root",
+            "`![what it shows](path)`",
+            "<referenced_sessions>",
+            "snapshot_file",
+            "crossagents exec --resource build --",
+            "crossagents exec --bg",
+        ] {
+            assert!(slim.contains(kept), "missing {kept:?} in:\n{slim}");
+        }
+        // Drops MCP tool instructions that are not mounted.
+        for omitted in [
+            "agent_send",
+            "human_ask",
+            "extension_api",
+            "browser_open",
+            "browser_snapshot",
+            "session_search",
+            "council_consult",
+            "work_start",
+            "agent_spawn",
+            "job_start",
+        ] {
+            assert!(!slim.contains(omitted), "unexpected {omitted:?} in:\n{slim}");
+        }
     }
 }

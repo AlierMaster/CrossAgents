@@ -200,7 +200,7 @@ impl Driver for CursorNativeDriver {
                 "Cursor create-chat did not return a chat id".into(),
             ));
         }
-        Ok(Box::new(CursorSession::new(id.into(), command, spec)?))
+        Ok(Box::new(CursorSession::new(id.into(), command, spec, true)?))
     }
 
     async fn resume(
@@ -214,6 +214,7 @@ impl Driver for CursorNativeDriver {
             session_id.into(),
             command,
             spec,
+            false,
         )?))
     }
 }
@@ -236,7 +237,12 @@ pub struct CursorSession {
 }
 
 impl CursorSession {
-    fn new(id: String, command: Vec<String>, spec: SessionSpec) -> Result<Self, CoreError> {
+    fn new(
+        id: String,
+        command: Vec<String>,
+        spec: SessionSpec,
+        fresh: bool,
+    ) -> Result<Self, CoreError> {
         let files = SessionFiles::new(&spec.mcp_servers)?;
         if spec.permission != PermissionPolicy::Bypass && spec.permissions.is_some() {
             let _ = spec.events.send(SessionEventKind::Warning {
@@ -256,7 +262,9 @@ impl CursorSession {
             env: spec.env,
             files,
             model: Mutex::new(spec.agent.model.filter(|m| !m.is_empty())),
-            instructions: Mutex::new(spec.instructions),
+            // Opening instructions are prepended to the first user message; a resumed
+            // chat already carries them in its conversation history.
+            instructions: Mutex::new(if fresh { spec.instructions } else { None }),
             tokens: Mutex::new(TokenUsage::default()),
             bypass: spec.permission == PermissionPolicy::Bypass,
             events: spec.events,
@@ -816,7 +824,7 @@ sleep 60
         let root = tempfile::tempdir().unwrap();
         let command = mock_cli(root.path(), "Start-Sleep -Seconds 60", "exec sleep 60");
         let (spec, _rx) = spec(root.path());
-        let session = CursorSession::new("chat".into(), command, spec).unwrap();
+        let session = CursorSession::new("chat".into(), command, spec, true).unwrap();
         let prompt = session.prompt("wait");
         let interrupt = async {
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -896,7 +904,8 @@ sleep 60
         let root = tempfile::tempdir().unwrap();
         let (mut spec, _rx) = spec(root.path());
         spec.mcp_servers = vec![server()];
-        let session = CursorSession::new("chat".into(), vec!["unused-cli".into()], spec).unwrap();
+        let session =
+            CursorSession::new("chat".into(), vec!["unused-cli".into()], spec, true).unwrap();
         let dir = session.files.dir.clone();
         assert!(dir.starts_with(std::env::temp_dir()));
         assert!(
@@ -936,7 +945,8 @@ sleep 60
         let root = tempfile::tempdir().unwrap();
         let (mut spec, _rx) = spec(root.path());
         spec.instructions = Some("instructions".into());
-        let session = CursorSession::new("chat".into(), vec!["unused-cli".into()], spec).unwrap();
+        let session =
+            CursorSession::new("chat".into(), vec!["unused-cli".into()], spec, true).unwrap();
         assert_eq!(
             session.prompt_text(&Prompt::text("first")).unwrap(),
             "instructions\n\nfirst"
@@ -986,7 +996,7 @@ sleep 60
         let cmd = cursor_install(root.path(), "2026.11.05-86047df");
         let (spec, _rx) = spec(root.path());
         let session =
-            CursorSession::new("chat".into(), vec![cmd.display().to_string()], spec).unwrap();
+            CursorSession::new("chat".into(), vec![cmd.display().to_string()], spec, true).unwrap();
         assert_eq!(
             session.prompt_text(&Prompt::text("one\ntwo")).unwrap(),
             "one\ntwo"
@@ -1013,7 +1023,7 @@ sleep 60
         std::fs::write(&cmd, b"@echo off\r\n").unwrap();
         let (spec, _rx) = spec(root.path());
         let session =
-            CursorSession::new("chat".into(), vec![cmd.display().to_string()], spec).unwrap();
+            CursorSession::new("chat".into(), vec![cmd.display().to_string()], spec, true).unwrap();
         let text = session.prompt_text(&Prompt::text("one\r\ntwo")).unwrap();
         assert!(text.contains("treat it as the message itself"));
         let written = std::fs::read_dir(&session.files.dir)
@@ -1074,11 +1084,27 @@ sleep 60
         assert_eq!(session.session_id(), "existing-chat");
         session.shutdown().await;
         let (spec, _rx) = self::spec(root.path());
-        let session = CursorSession::new("chat".into(), vec!["unused-cli".into()], spec).unwrap();
+        let session =
+            CursorSession::new("chat".into(), vec!["unused-cli".into()], spec, true).unwrap();
         session.set_model(Some("new-model"), None).await.unwrap();
         assert_eq!(session.model.lock().unwrap().as_deref(), Some("new-model"));
         session.set_model(None, None).await.unwrap();
         assert_eq!(session.model.lock().unwrap().as_deref(), Some("new-model"));
+
+        // Resuming an existing chat must not re-prepend opening instructions.
+        let (mut resumed_spec, _rx) = self::spec(root.path());
+        resumed_spec.instructions = Some("opening instructions".into());
+        let resumed = CursorSession::new(
+            "existing-chat".into(),
+            vec!["unused-cli".into()],
+            resumed_spec,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.prompt_text(&Prompt::text("continue")).unwrap(),
+            "continue"
+        );
     }
 
     // A mock CLI that just emits one assistant delta and a successful result, so
@@ -1213,7 +1239,8 @@ printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"text
     async fn no_result_usage_emits_no_usage_event() {
         let root = tempfile::tempdir().unwrap();
         let (spec, mut rx) = spec(root.path());
-        let session = CursorSession::new("chat".into(), ndjson_cli(root.path()), spec).unwrap();
+        let session =
+            CursorSession::new("chat".into(), ndjson_cli(root.path()), spec, true).unwrap();
         let outcome = session.prompt("hi").await.unwrap();
         assert_eq!(outcome.stop_reason, StopReason::EndTurn);
         assert!(drain_usage(&mut rx).is_empty(), "no fabricated usage");
@@ -1224,7 +1251,8 @@ printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"text
     fn result_usage_counts_cache_write_without_guessing_requests() {
         let root = tempfile::tempdir().unwrap();
         let (spec, mut rx) = spec(root.path());
-        let session = CursorSession::new("chat".into(), ndjson_cli(root.path()), spec).unwrap();
+        let session =
+            CursorSession::new("chat".into(), ndjson_cli(root.path()), spec, true).unwrap();
         session.emit_usage(Some(&serde_json::json!({"inputTokens": 10, "cacheReadTokens": 3, "cacheWriteTokens": 5, "outputTokens": 2})));
         let usages = drain_usage(&mut rx);
         let tokens = usages[0].3.as_ref().unwrap();
@@ -1250,6 +1278,7 @@ printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"text
             "chat".into(),
             ndjson_cli_with_result_usage(root.path(), 100, 20, 7),
             spec,
+            true,
         )
         .unwrap();
         assert_eq!(

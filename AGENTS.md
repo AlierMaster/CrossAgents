@@ -1,6 +1,6 @@
 # CrossAgents 项目规则
 
-本文件由 CrossAgents 自动注入到各厂商 Agent（Codex / With 原生读取，其余由 Hub 注入），请所有在本仓库工作的 Agent 遵守。
+本文件由 CrossAgents 自动注入到各厂商 Agent（Codex / With / Antigravity / Cursor / Qoder / CodeBuddy 原生读取，其余由 Hub 注入），请所有在本仓库工作的 Agent 遵守。
 
 ## 1. 分层测试策略（避免频繁改动浪费时间）
 

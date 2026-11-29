@@ -250,7 +250,9 @@ impl GeminiSession {
             env: spec.env,
             files,
             model: Mutex::new(spec.agent.model.filter(|m| !m.is_empty())),
-            instructions: Mutex::new(spec.instructions),
+            // Opening instructions are prepended to the first user message; a resumed
+            // session already carries them in its conversation history.
+            instructions: Mutex::new(if fresh { spec.instructions } else { None }),
             tokens: Mutex::new(TokenUsage::default()),
             approval: match spec.permission {
                 PermissionPolicy::Deny => "default",
@@ -834,5 +836,30 @@ printf '%s\n' '{"type":"result","timestamp":"t","status":"success","stats":{"tot
         session.interrupt().await.unwrap();
         let outcome = prompt.await.unwrap().unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn resuming_does_not_repeat_opening_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.txt");
+        let (mut spec, _events) = spec(dir.path());
+        spec.instructions = Some("opening instructions".into());
+        spec.env = vec![(
+            "CROSSAGENTS_GEMINI_TEST_LOG".into(),
+            log.display().to_string(),
+        )];
+        let driver = GeminiNativeDriver::new(
+            "gemini",
+            Cli::at(mock_cli(dir.path(), OK_WINDOWS, OK_UNIX)),
+            vec![],
+        );
+        let session = driver.resume("existing-id", spec).await.unwrap();
+        session.prompt("continue").await.unwrap();
+        let log = read_log(&log);
+        assert!(log.contains("--resume=existing-id"), "{log}");
+        assert!(
+            !log.contains("opening instructions"),
+            "resuming must not re-prepend opening instructions:\n{log}"
+        );
     }
 }
