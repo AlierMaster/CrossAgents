@@ -1,5 +1,6 @@
 import type {
   Agent,
+  Attachment,
   AttachmentUpload,
   HubEvent,
   HubInfo,
@@ -8,6 +9,7 @@ import type {
   PluginInfo,
   QuotaResponse,
   RemoteNodeInfo,
+  SessionRef,
   Transcript,
   TranscriptItem,
   UserProfile,
@@ -247,6 +249,20 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     return next.turns.length - 1;
   };
 
+  const findToolCall = (toolCallId: unknown): { turnIdx: number; itemIdx: number } | null => {
+    if (typeof toolCallId !== "string" || !toolCallId) return null;
+    for (let ti = next.turns.length - 1; ti >= 0; ti--) {
+      const items = next.turns[ti].items;
+      for (let ii = items.length - 1; ii >= 0; ii--) {
+        const it = items[ii];
+        if (it.type === "tool_call" && it.tool_call_id === toolCallId) {
+          return { turnIdx: ti, itemIdx: ii };
+        }
+      }
+    }
+    return null;
+  };
+
   switch (ev.type) {
     case "agent.updated": {
       const agent = data.agent as Agent | undefined;
@@ -264,17 +280,30 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
       return next;
     }
     case "agent.model_changed": {
-      next.agent = { ...next.agent, model: (data.model as string | null) ?? null };
+      const nextConfig =
+        "effort" in data
+          ? { ...(next.agent.config ?? {}), effort: (data.effort as string | null) ?? undefined }
+          : next.agent.config;
+      next.agent = {
+        ...next.agent,
+        model: (data.model as string | null) ?? null,
+        config: nextConfig,
+      };
       return next;
     }
     case "agent.input": {
       const messageId = String(data.message_id ?? "");
       if (!messageId) return next;
+      const incomingAtts = data.attachments as Attachment[] | undefined;
+      const incomingRefs = data.session_refs as SessionRef[] | undefined;
       const existing = next.turns.findIndex((t) => t.message_id === messageId);
       if (existing >= 0) {
+        const prev = next.turns[existing];
         next.turns[existing] = {
-          ...next.turns[existing],
-          input: String(data.text ?? next.turns[existing].input),
+          ...prev,
+          input: String(data.text ?? prev.input),
+          attachments: incomingAtts?.length ? incomingAtts : prev.attachments,
+          session_refs: incomingRefs?.length ? incomingRefs : prev.session_refs,
           queued_reason: data.queued_reason as string | undefined,
         };
       } else {
@@ -287,11 +316,19 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
           completed_at: null,
           stop_reason: null,
           items: [],
-          attachments: data.attachments as Transcript["turns"][number]["attachments"],
+          attachments: incomingAtts,
+          session_refs: incomingRefs?.length ? incomingRefs : undefined,
           notices: data.notices as string[] | undefined,
           queued_reason: data.queued_reason as string | undefined,
           withdrawn: false,
         });
+      }
+      return next;
+    }
+    case "agent.input_updated": {
+      const idx = next.turns.findIndex((t) => t.message_id === data.message_id);
+      if (idx >= 0 && !next.turns[idx].started_at && typeof data.text === "string") {
+        next.turns[idx] = { ...next.turns[idx], input: data.text };
       }
       return next;
     }
@@ -338,39 +375,42 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
       return next;
     }
     case "agent.tool_call_updated": {
-      const idx = activeIndex();
-      if (idx < 0) return next;
-      const items = next.turns[idx].items;
-      const pos = items.findIndex((x) => x.type === "tool_call" && x.tool_call_id === data.tool_call_id);
-      if (pos >= 0 && items[pos].type === "tool_call") {
-        items[pos] = {
-          ...items[pos],
-          title: (data.title as string | null) ?? items[pos].title,
-          status: (data.status as string | null) ?? items[pos].status,
-        };
+      const loc = findToolCall(data.tool_call_id);
+      if (loc) {
+        const items = next.turns[loc.turnIdx].items;
+        const cur = items[loc.itemIdx];
+        if (cur.type === "tool_call") {
+          items[loc.itemIdx] = {
+            ...cur,
+            title: (data.title as string | null) ?? cur.title,
+            status: (data.status as string | null) ?? cur.status,
+          };
+        }
       }
       return next;
     }
     case "agent.tool_output": {
-      const idx = activeIndex();
-      if (idx < 0) return next;
-      const items = next.turns[idx].items;
-      const pos = items.findIndex((x) => x.type === "tool_call" && x.tool_call_id === data.tool_call_id);
-      if (pos >= 0 && items[pos].type === "tool_call") {
-        items[pos] = {
-          ...items[pos],
-          output: (items[pos].output ?? "") + String(data.text ?? ""),
-        };
+      const loc = findToolCall(data.tool_call_id);
+      if (loc) {
+        const items = next.turns[loc.turnIdx].items;
+        const cur = items[loc.itemIdx];
+        if (cur.type === "tool_call") {
+          items[loc.itemIdx] = {
+            ...cur,
+            output: (cur.output ?? "") + String(data.text ?? ""),
+          };
+        }
       }
       return next;
     }
     case "agent.tool_detail": {
-      const idx = activeIndex();
-      if (idx < 0) return next;
-      const items = next.turns[idx].items;
-      const pos = items.findIndex((x) => x.type === "tool_call" && x.tool_call_id === data.tool_call_id);
-      if (pos >= 0 && items[pos].type === "tool_call") {
-        items[pos] = { ...items[pos], detail: data.detail as TranscriptItem extends { detail?: infer D } ? D : never };
+      const loc = findToolCall(data.tool_call_id);
+      if (loc) {
+        const items = next.turns[loc.turnIdx].items;
+        const cur = items[loc.itemIdx];
+        if (cur.type === "tool_call") {
+          items[loc.itemIdx] = { ...cur, detail: data.detail as TranscriptItem extends { detail?: infer D } ? D : never };
+        }
       }
       return next;
     }
@@ -393,8 +433,25 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
           type: "steer",
           message_id: String(data.message_id ?? ""),
           text: String(data.text ?? ""),
+          attachments: data.attachments as Attachment[] | undefined,
           read: false,
         });
+      }
+      return next;
+    }
+    case "agent.steer_read": {
+      const msgId = String(data.message_id ?? "");
+      if (msgId) {
+        for (let ti = next.turns.length - 1; ti >= 0; ti--) {
+          const items = next.turns[ti].items;
+          for (let ii = items.length - 1; ii >= 0; ii--) {
+            const it = items[ii];
+            if (it.type === "steer" && it.message_id === msgId) {
+              items[ii] = { ...it, read: true };
+              return next;
+            }
+          }
+        }
       }
       return next;
     }
@@ -570,4 +627,57 @@ export function availableEfforts(plugin: PluginInfo | undefined, model: string):
     return plugin.efforts_by_model[model];
   }
   return plugin.efforts ?? [];
+}
+
+/** Reliable clipboard copy with legacy textarea fallback for iOS Safari / standalone PWAs. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+let imeComposing = false;
+let imeLastEnd = -Infinity;
+let imeInstalled = false;
+
+function ensureImeListeners() {
+  if (imeInstalled || typeof window === "undefined") return;
+  imeInstalled = true;
+  window.addEventListener("compositionstart", () => {
+    imeComposing = true;
+  }, true);
+  window.addEventListener("compositionend", () => {
+    imeComposing = false;
+    imeLastEnd = performance.now();
+  }, true);
+}
+
+/** Reliable WebKit / iOS Safari IME confirmation guard (mirrors desktop `apps/gui/src/lib/ime.ts`). */
+export function isImeEvent(e: { nativeEvent: KeyboardEvent }): boolean {
+  ensureImeListeners();
+  const ne = e.nativeEvent;
+  if (ne.isComposing || imeComposing || ne.keyCode === 229) return true;
+  if (ne.key === "Enter" && performance.now() - imeLastEnd < 80) return true;
+  return false;
 }

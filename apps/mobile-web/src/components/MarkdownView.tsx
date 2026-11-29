@@ -5,6 +5,7 @@
 import { useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { mediaKindOfPath } from "../media";
+import { copyText } from "../store";
 import type { HubTransport } from "../transport";
 import type { FileChange } from "../types";
 import { MobileMediaCard } from "./MobileMediaCard";
@@ -265,11 +266,15 @@ function renderInline(text: string, ctx?: MediaCtx): ReactNode[] {
     } else if (token.startsWith("*") && token.endsWith("*")) {
       parts.push(<em key={key++}>{token.slice(1, -1)}</em>);
     } else {
+      const m = /^(.*?)[.,;:!?，。；：！？、」】）》]+$/.exec(token);
+      const url = m ? m[1] : token;
+      const tail = m ? token.slice(url.length) : "";
       parts.push(
-        <a key={key++} href={token} target="_blank" rel="noreferrer">
-          {token}
+        <a key={key++} href={url} target="_blank" rel="noreferrer">
+          {url}
         </a>,
       );
+      if (tail) parts.push(tail);
     }
     lastIndex = match.index + token.length;
   }
@@ -281,9 +286,11 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
   const copy = () => {
-    navigator.clipboard?.writeText(code).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    void copyText(code).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
   };
 
   return (

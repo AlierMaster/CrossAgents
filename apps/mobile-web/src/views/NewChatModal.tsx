@@ -1,14 +1,23 @@
-import { useEffect, useState } from "react";
-import { ArrowUpLeft, ChevronRight, Folder, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpLeft, AtSign, ChevronRight, Folder, X } from "lucide-react";
 import { effortLabel, OsIcon, prettyModel, VendorMark, vendorName } from "../brands";
+import {
+  HeldSessionRefs,
+  MAX_SESSION_REFS,
+  SessionRefPickerSheet,
+  useSessionAtMention,
+  useSessionRefs,
+} from "../components/SessionRefTools";
 import { availableEfforts, extractErrorMessage, nodeDisplayName } from "../store";
 import type { HubTransport } from "../transport";
 import type { Agent, HubInfo, NodeDirsResponse, PluginInfo, RemoteNodeInfo } from "../types";
 
 export function NewChatModal({
   transport,
+  agents,
   nodes,
   hubInfo,
+  avatarUrls,
   fallbackHost,
   initialNode,
   initialCwd,
@@ -16,8 +25,10 @@ export function NewChatModal({
   onCreated,
 }: {
   transport: HubTransport;
+  agents: Agent[];
   nodes: RemoteNodeInfo[];
   hubInfo?: HubInfo;
+  avatarUrls: Record<string, string>;
   fallbackHost?: string;
   initialNode?: string;
   initialCwd?: string;
@@ -39,6 +50,7 @@ export function NewChatModal({
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [firstMessage, setFirstMessage] = useState("");
+  const [refPickerOpen, setRefPickerOpen] = useState(false);
 
   const [loadingPlugins, setLoadingPlugins] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -47,6 +59,23 @@ export function NewChatModal({
   const [dirPathInput, setDirPathInput] = useState("");
   const [dirLoading, setDirLoading] = useState(false);
   const [error, setError] = useState<string>();
+
+  const firstMsgRef = useRef<HTMLTextAreaElement>(null);
+  const sessionRefs = useSessionRefs(setError);
+  const heldRefIds = useMemo(() => new Set(sessionRefs.held.map((r) => r.agentId)), [sessionRefs.held]);
+
+  const mention = useSessionAtMention({
+    textareaRef: firstMsgRef,
+    setValue: setFirstMessage,
+    agents,
+    heldIds: heldRefIds,
+    onPickSession: sessionRefs.add,
+    onOpenPicker: () => setRefPickerOpen(true),
+    nodes,
+    hubInfo,
+    fallbackHost,
+    avatarUrls,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -104,14 +133,15 @@ export function NewChatModal({
     if (!pluginName || creating) return;
     setCreating(true);
     setError(undefined);
+    mention.close();
     try {
       const trimmedMsg = firstMessage.trim();
+      const refInputs = sessionRefs.toInputs();
       const body = {
         plugin: pluginName,
         driver: null,
         model: model || null,
         cwd: cwd.trim(),
-        topic: trimmedMsg ? trimmedMsg.slice(0, 48) : undefined,
         config: effort && efforts.includes(effort) ? { effort } : {},
         profile: {
           display_name: null,
@@ -126,11 +156,17 @@ export function NewChatModal({
       const res = await transport.request("POST", "/v1/agents", body);
       if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
       const created = JSON.parse(res.body) as Agent;
-      if (trimmedMsg) {
-        await transport.request("POST", `/v1/agents/${encodeURIComponent(created.id)}/messages`, {
+      if (trimmedMsg || refInputs.length > 0) {
+        const msgRes = await transport.request("POST", `/v1/agents/${encodeURIComponent(created.id)}/messages`, {
           text: trimmedMsg,
+          ...(refInputs.length ? { session_refs: refInputs } : {}),
           client_message_id: crypto.randomUUID(),
         });
+        if (msgRes.status >= 400) {
+          // Session was created; still open it so it isn't orphaned, or surface the send error.
+          onCreated(created);
+          return;
+        }
       }
       onCreated(created);
     } catch (err) {
@@ -232,6 +268,8 @@ export function NewChatModal({
                       onClick={() => {
                         setNodeId(n.id);
                         setCwd("");
+                        setDirData(null);
+                        setDirPathInput("");
                       }}
                     >
                       <OsIcon os={n.os} size={13} />
@@ -340,15 +378,46 @@ export function NewChatModal({
                 </div>
               )}
 
-              {/* First Message */}
-              <div>
-                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 6 }}>开场消息（可选）</div>
+              {/* First Message + @Session Refs */}
+              <div className="m-newchat-msg-wrap">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                  <span style={{ fontSize: 12, color: "var(--muted)" }}>开场消息（可选，输入 @ 可引用会话）</span>
+                  {agents.length > 0 && (
+                    <button
+                      type="button"
+                      className="m-inline-at-btn"
+                      onClick={() => {
+                        mention.close();
+                        setRefPickerOpen(true);
+                      }}
+                      title={`引用其他会话（已选 ${sessionRefs.held.length}/${MAX_SESSION_REFS}）`}
+                    >
+                      <AtSign size={12} />
+                      <span>引用会话{sessionRefs.held.length > 0 ? ` (${sessionRefs.held.length})` : ""}</span>
+                    </button>
+                  )}
+                </div>
+                {mention.menu}
+                <HeldSessionRefs
+                  refs={sessionRefs.held}
+                  onRemove={sessionRefs.remove}
+                  onCycleMode={sessionRefs.cycleMode}
+                />
                 <textarea
+                  ref={firstMsgRef}
                   className="field-textarea"
                   rows={3}
-                  placeholder="输入第一条指令，创建后自动发送…"
+                  placeholder="输入第一条指令（支持 @ 引用过往会话上下文），创建后自动发送…"
                   value={firstMessage}
-                  onChange={(e) => setFirstMessage(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFirstMessage(val);
+                    mention.sync(val, e.target.selectionStart ?? val.length);
+                  }}
+                  onClick={() => mention.sync()}
+                  onKeyDown={(e) => {
+                    mention.onKeyDown(e);
+                  }}
                 />
               </div>
 
@@ -359,6 +428,21 @@ export function NewChatModal({
           )}
         </div>
       </div>
+
+      {refPickerOpen && (
+        <SessionRefPickerSheet
+          agents={agents}
+          held={sessionRefs.held}
+          nodes={nodes}
+          hubInfo={hubInfo}
+          fallbackHost={fallbackHost}
+          avatarUrls={avatarUrls}
+          onToggle={sessionRefs.toggle}
+          onCycleMode={sessionRefs.cycleMode}
+          onRemove={sessionRefs.remove}
+          onClose={() => setRefPickerOpen(false)}
+        />
+      )}
     </div>
   );
 }

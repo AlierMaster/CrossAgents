@@ -60,11 +60,24 @@ export function App() {
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>(() => loadAvatarCache());
 
   const [tab, setTab] = useState<Tab>("chats");
-  const [openAgentId, setOpenAgentId] = useState<string | null>(null);
+  const [sessionStack, setSessionStack] = useState<string[]>([]);
+  const openAgentId = sessionStack.length > 0 ? sessionStack[sessionStack.length - 1] : null;
   const [highlightQuestionId, setHighlightQuestionId] = useState<string>();
   const [newChatPreset, setNewChatPreset] = useState<{ node?: string; cwd?: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [sessionRefreshKey, setSessionRefreshKey] = useState(0);
+
+  const openSessionRoot = useCallback((id: string) => {
+    setSessionStack([id]);
+  }, []);
+
+  const pushSession = useCallback((id: string) => {
+    setSessionStack((prev) => (prev[prev.length - 1] === id ? prev : [...prev, id]));
+  }, []);
+
+  const popSession = useCallback(() => {
+    setSessionStack((prev) => prev.slice(0, -1));
+  }, []);
 
   const transportRef = useRef<HubTransport | null>(null);
   const [transport, setTransport] = useState<HubTransport | null>(null);
@@ -107,7 +120,7 @@ export function App() {
     void registerServiceWorker();
     const parseHash = () => {
       if (window.location.hash.startsWith("#inbox")) {
-        setOpenAgentId(null);
+        setSessionStack([]);
         setTab("inbox");
         const q = new URLSearchParams(window.location.hash.split("?")[1] || "").get("q");
         if (q) setHighlightQuestionId(q);
@@ -119,7 +132,7 @@ export function App() {
     const onSwMsg = (ev: MessageEvent) => {
       const msg = ev.data as { type?: string; question_id?: string } | undefined;
       if (msg?.type === "OPEN_QUESTION") {
-        setOpenAgentId(null);
+        setSessionStack([]);
         setTab("inbox");
         if (msg.question_id) setHighlightQuestionId(msg.question_id);
       }
@@ -334,8 +347,18 @@ export function App() {
         case "agent.model_changed": {
           const id = data.id as string;
           const model = (data.model as string | null) ?? null;
+          const hasEffort = "effort" in data;
+          const effort = (data.effort as string | null) ?? undefined;
           setAgents((prev) => {
-            const next = prev.map((a) => (a.id === id ? { ...a, model } : a));
+            const next = prev.map((a) =>
+              a.id === id
+                ? {
+                    ...a,
+                    model,
+                    config: hasEffort ? { ...(a.config ?? {}), effort } : a.config,
+                  }
+                : a,
+            );
             snapStateRef.current.agents = next;
             return next;
           });
@@ -648,11 +671,34 @@ export function App() {
   const openQuestions = questions.filter((q) => q.status === "open");
   const isConnected = connection.kind === "connected";
 
+  const banner =
+    connection.kind === "connecting"
+      ? { tone: "info" as const, text: connection.detail, action: undefined }
+      : connection.kind === "relay_unreachable"
+        ? { tone: "warn" as const, text: `中继不可达：${connection.message}`, action: "重试" }
+        : connection.kind === "hub_offline"
+          ? { tone: "warn" as const, text: connection.message, action: "重连" }
+          : connection.kind === "revoked"
+            ? { tone: "danger" as const, text: connection.message, action: "重新配对" }
+            : null;
+
+  const handleBannerAction = () => {
+    if (connection.kind === "revoked") {
+      clearPairing();
+      setSessionStack([]);
+      setPairing(null);
+    } else {
+      void connect(pairingRef.current ?? pairing);
+    }
+  };
+
   if (openAgentId) {
     return (
       <SessionScreen
+        key={openAgentId}
         agentId={openAgentId}
         agent={agents.find((a) => a.id === openAgentId)}
+        agents={agents}
         transcript={transcripts[openAgentId]}
         nodes={nodes}
         hubInfo={hubInfo}
@@ -661,12 +707,46 @@ export function App() {
         fallbackHost={pairing.host}
         pendingQuestions={openQuestions.filter((q) => q.from === openAgentId)}
         transport={transport}
+        banner={banner}
+        onBannerAction={handleBannerAction}
         refreshKey={sessionRefreshKey}
-        onBack={() => setOpenAgentId(null)}
+        onBack={popSession}
+        onOpenAgent={pushSession}
+        onAgentUpdated={(updated) => {
+          setAgents((prev) => {
+            const idx = prev.findIndex((a) => a.id === updated.id);
+            const next = idx >= 0 ? prev.map((a, i) => (i === idx ? updated : a)) : [updated, ...prev];
+            snapStateRef.current.agents = next;
+            return next;
+          });
+          setTranscripts((prev) => {
+            const cur = prev[updated.id];
+            if (!cur) return prev;
+            const nextT = { ...cur, agent: updated };
+            saveTranscriptCacheEntry(nextT);
+            return { ...prev, [updated.id]: nextT };
+          });
+        }}
         onLoadedTranscript={(t) => {
           setTranscripts((prev) => ({ ...prev, [t.agent.id]: t }));
           saveTranscriptCacheEntry(t);
           if (t.last_seq > (lastSeqRef.current ?? 0)) lastSeqRef.current = t.last_seq;
+          setAgents((prev) => {
+            const idx = prev.findIndex((a) => a.id === t.agent.id);
+            if (idx < 0) return prev;
+            const cur = prev[idx];
+            if (
+              cur.status === t.agent.status &&
+              cur.model === t.agent.model &&
+              cur.topic === t.agent.topic &&
+              cur.archived_at === t.agent.archived_at
+            ) {
+              return prev;
+            }
+            const next = prev.map((a, i) => (i === idx ? t.agent : a));
+            snapStateRef.current.agents = next;
+            return next;
+          });
         }}
         onAnsweredQuestion={(updated) => {
           setQuestions((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
@@ -675,35 +755,13 @@ export function App() {
     );
   }
 
-  const banner =
-    connection.kind === "connecting"
-      ? { tone: "info", text: connection.detail, action: undefined }
-      : connection.kind === "relay_unreachable"
-        ? { tone: "warn", text: `中继不可达：${connection.message}`, action: "重试" }
-        : connection.kind === "hub_offline"
-          ? { tone: "warn", text: connection.message, action: "重连" }
-          : connection.kind === "revoked"
-            ? { tone: "danger", text: connection.message, action: "重新配对" }
-            : null;
-
   return (
     <div className={`app-shell ${banner ? "has-banner" : ""}`}>
       {banner && (
         <div className={`status-banner ${banner.tone}`}>
           <span className="status-banner-msg">{banner.text}</span>
           {banner.action && (
-            <button
-              type="button"
-              className="status-banner-btn"
-              onClick={() => {
-                if (connection.kind === "revoked") {
-                  clearPairing();
-                  setPairing(null);
-                } else {
-                  void connect(pairing);
-                }
-              }}
-            >
+            <button type="button" className="status-banner-btn" onClick={handleBannerAction}>
               {banner.action}
             </button>
           )}
@@ -725,7 +783,7 @@ export function App() {
           transport={transport}
           refreshing={refreshing}
           onRefresh={() => (transport ? void bootstrap(transport) : void connect(pairing))}
-          onOpenAgent={(id) => setOpenAgentId(id)}
+          onOpenAgent={openSessionRoot}
           onOpenInbox={() => setTab("inbox")}
           onOpenStatus={() => setTab("status")}
           onOpenNewChat={(preset) => setNewChatPreset(preset ?? {})}
@@ -767,6 +825,7 @@ export function App() {
           onRefresh={() => (transport ? void bootstrap(transport) : void connect(pairingRef.current ?? pairing))}
           onForget={() => {
             clearPairing();
+            setSessionStack([]);
             setPairing(null);
             setAgents([]);
             setQuestions([]);
@@ -805,8 +864,10 @@ export function App() {
       {newChatPreset && transport && (
         <NewChatModal
           transport={transport}
+          agents={agents}
           nodes={nodes}
           hubInfo={hubInfo}
+          avatarUrls={avatarUrls}
           fallbackHost={pairing.host}
           initialNode={newChatPreset.node}
           initialCwd={newChatPreset.cwd}
@@ -814,7 +875,7 @@ export function App() {
           onCreated={(created) => {
             setAgents((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
             setNewChatPreset(null);
-            setOpenAgentId(created.id);
+            openSessionRoot(created.id);
           }}
         />
       )}

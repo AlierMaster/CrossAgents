@@ -101,6 +101,30 @@ export type TranscriptItem =
   | { type: "warning"; message: string }
   | { type: "error"; message: string };
 
+export type SessionRefMode = "summary" | "full" | "pointer";
+
+export interface SessionRef {
+  agent_id: string;
+  name: string;
+  topic?: string | null;
+  project?: string | null;
+  mode?: string | null;
+}
+
+export interface SessionRefInput {
+  agent: string;
+  mode?: SessionRefMode;
+}
+
+export interface HeldSessionRef {
+  agentId: string;
+  name: string;
+  topic?: string | null;
+  project?: string | null;
+  archived?: boolean;
+  mode: SessionRefMode;
+}
+
 export interface TranscriptTurn {
   message_id: string;
   input: string;
@@ -111,6 +135,7 @@ export interface TranscriptTurn {
   stop_reason: string | null;
   items: TranscriptItem[];
   attachments?: Attachment[];
+  session_refs?: SessionRef[];
   notices?: string[];
   queued_reason?: string;
   withdrawn?: boolean;

@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArchiveRestore,
+  ArrowDown,
   ArrowLeft,
   ArrowUp,
+  AtSign,
   Check,
   ChevronUp,
   Copy,
@@ -26,6 +29,15 @@ import {
 import { DiffView, MarkdownView } from "../components/MarkdownView";
 import { MobileMediaCard } from "../components/MobileMediaCard";
 import {
+  HeldSessionRefs,
+  MAX_SESSION_REFS,
+  ScopedNameLabel,
+  SessionRefPickerSheet,
+  TurnSessionRefs,
+  useSessionAtMention,
+  useSessionRefs,
+} from "../components/SessionRefTools";
+import {
   formatBytes,
   inferMime,
   mediaKindOfMime,
@@ -37,7 +49,9 @@ import {
 } from "../media";
 import {
   availableEfforts,
+  copyText,
   extractErrorMessage,
+  isImeEvent,
   nodeDisplayName,
   prepareFileForUpload,
   relativeTime,
@@ -67,9 +81,16 @@ interface PendingAttachment {
   upload: AttachmentUpload;
 }
 
+export interface SessionBanner {
+  tone: "info" | "warn" | "danger";
+  text: string;
+  action?: string;
+}
+
 export function SessionScreen({
   agentId,
   agent,
+  agents,
   transcript,
   nodes,
   hubInfo,
@@ -78,13 +99,18 @@ export function SessionScreen({
   fallbackHost,
   pendingQuestions,
   transport,
+  banner,
+  onBannerAction,
   refreshKey = 0,
   onBack,
+  onOpenAgent,
+  onAgentUpdated,
   onLoadedTranscript,
   onAnsweredQuestion,
 }: {
   agentId: string;
   agent?: Agent;
+  agents: Agent[];
   transcript?: Transcript;
   nodes: RemoteNodeInfo[];
   hubInfo?: HubInfo;
@@ -93,8 +119,12 @@ export function SessionScreen({
   fallbackHost?: string;
   pendingQuestions: HumanItem[];
   transport: HubTransport | null;
+  banner?: SessionBanner | null;
+  onBannerAction?: () => void;
   refreshKey?: number;
   onBack: () => void;
+  onOpenAgent: (agentId: string) => void;
+  onAgentUpdated?: (agent: Agent) => void;
   onLoadedTranscript: (t: Transcript) => void;
   onAnsweredQuestion: (item: HumanItem) => void;
 }) {
@@ -103,6 +133,7 @@ export function SessionScreen({
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sending, setSending] = useState(false);
+  const [unarchiving, setUnarchiving] = useState(false);
   const [error, setError] = useState<string>();
   const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
   const [toolDetails, setToolDetails] = useState<Record<string, { output?: string; detail?: ToolDetail }>>({});
@@ -110,16 +141,44 @@ export function SessionScreen({
   const [clientWindow, setClientWindow] = useState(INITIAL_TURN_LIMIT);
   const [zoomUrl, setZoomUrl] = useState<string>();
   const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [refPickerOpen, setRefPickerOpen] = useState(false);
   const [manualReload, setManualReload] = useState(0);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
 
   const pendingMsgIdRef = useRef<string | null>(null);
+  const inFlightAttsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const initialScrollDoneRef = useRef(false);
+  const isNearBottomRef = useRef(true);
+
+  const sessionRefs = useSessionRefs(setError);
+  const heldRefIds = useMemo(() => new Set(sessionRefs.held.map((r) => r.agentId)), [sessionRefs.held]);
+
+  const mention = useSessionAtMention({
+    textareaRef,
+    setValue: (v) => {
+      setDraft(v);
+      pendingMsgIdRef.current = null;
+    },
+    agents,
+    excludeId: agentId,
+    heldIds: heldRefIds,
+    onPickSession: (picked) => {
+      sessionRefs.add(picked);
+      pendingMsgIdRef.current = null;
+    },
+    onOpenPicker: () => setRefPickerOpen(true),
+    nodes,
+    hubInfo,
+    fallbackHost,
+    avatarUrls,
+  });
 
   const activeAgent = transcript?.agent ?? agent;
+  const isArchived = Boolean(activeAgent?.archived_at);
   const agentImgUrl = activeAgent?.profile?.avatar_image ? avatarUrls[activeAgent.profile.avatar_image] : undefined;
   const nodeInfo = nodes.find((n) =>
     !activeAgent?.node || activeAgent.node === "local"
@@ -257,32 +316,43 @@ export function SessionScreen({
       });
   }
 
-  // Lazily fetch image attachments referenced in visible turns
-  useEffect(() => {
-    if (!transport || visibleTurns.length === 0) return;
-    const toFetch: string[] = [];
+  // Lazily fetch image attachments referenced in visible turns (deduplicated & cancellation-safe)
+  const imageAttKey = useMemo(() => {
+    const ids: string[] = [];
     for (const turn of visibleTurns) {
       for (const att of turn.attachments ?? []) {
-        if (att.mime.startsWith("image/") && !attachmentUrls[att.id]) {
-          toFetch.push(att.id);
-        }
+        if (att.mime.startsWith("image/")) ids.push(att.id);
       }
     }
-    for (const attId of toFetch) {
+    return ids.join(",");
+  }, [visibleTurns]);
+
+  useEffect(() => {
+    if (!transport || !imageAttKey) return;
+    let cancelled = false;
+    const ids = imageAttKey.split(",").filter(Boolean);
+    for (const attId of ids) {
+      if (attachmentUrls[attId] || inFlightAttsRef.current.has(attId)) continue;
+      inFlightAttsRef.current.add(attId);
       void transport
         .request("GET", `/v1/agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(attId)}`)
         .then((res) => {
-          if (res.status < 400) {
-            const parsed = JSON.parse(res.body) as { mime: string; data: string };
-            setAttachmentUrls((prev) => ({
-              ...prev,
-              [attId]: `data:${parsed.mime};base64,${parsed.data}`,
-            }));
-          }
+          if (cancelled || res.status >= 400) return;
+          const parsed = JSON.parse(res.body) as { mime: string; data: string };
+          setAttachmentUrls((prev) => ({
+            ...prev,
+            [attId]: `data:${parsed.mime};base64,${parsed.data}`,
+          }));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlightAttsRef.current.delete(attId);
+        });
     }
-  }, [agentId, visibleTurns.length, transport]);
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, imageAttKey, transport]);
 
   const turnsCount = visibleTurns.length;
   const lastTurn = visibleTurns[turnsCount - 1];
@@ -295,15 +365,32 @@ export function SessionScreen({
 
   useEffect(() => {
     initialScrollDoneRef.current = false;
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
   }, [agentId]);
 
-  // Only auto-scroll on initial open or when new content streams at the bottom (never when prepending older turns).
+  function handleMessagesScroll() {
+    const el = messagesRef.current;
+    if (!el) return;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = gap < 120;
+    isNearBottomRef.current = near;
+    setShowJumpBottom(!near && el.scrollHeight > el.clientHeight + 240);
+  }
+
+  function scrollToBottom(behavior: ScrollBehavior = "smooth") {
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
+    bottomRef.current?.scrollIntoView({ behavior });
+  }
+
+  // Only auto-scroll on initial open or when user is already near the bottom (never hijack reading older turns).
   useEffect(() => {
     if (!lastTurnId) return;
     if (!initialScrollDoneRef.current) {
       initialScrollDoneRef.current = true;
       bottomRef.current?.scrollIntoView({ behavior: "auto" });
-    } else {
+    } else if (isNearBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [lastTurnId, lastItemLen]);
@@ -336,6 +423,7 @@ export function SessionScreen({
         next.push({ id: crypto.randomUUID(), ...prepared });
       }
       setPhotos((prev) => [...prev, ...next]);
+      pendingMsgIdRef.current = null;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -344,33 +432,57 @@ export function SessionScreen({
   }
 
   async function send() {
-    if (!transport || sending) return;
+    if (!transport || sending || isArchived) return;
     const text = draft.trim();
-    if (!text && photos.length === 0) return;
+    const refInputs = sessionRefs.toInputs();
+    if (!text && photos.length === 0 && refInputs.length === 0) return;
 
     const clientMessageId = pendingMsgIdRef.current ?? crypto.randomUUID();
     pendingMsgIdRef.current = clientMessageId;
 
     setSending(true);
     setError(undefined);
+    mention.close();
     try {
-      const canSteer = Boolean(isRunning && transcript?.capabilities?.steer);
+      const canSteer = Boolean(transcript?.delivery?.state === "turn" && transcript?.capabilities?.steer);
       const onlyImages = photos.length > 0 && photos.every((p) => p.upload.mime.startsWith("image/"));
-      const fallbackText = onlyImages ? "请查看这张图片。" : "请查看我发送的附件。";
+      const fallbackText = photos.length > 0 ? (onlyImages ? "请查看这张图片。" : "请查看我发送的附件。") : "";
       const res = await transport.request("POST", `/v1/agents/${encodeURIComponent(agentId)}/messages`, {
         text: text || fallbackText,
         ...(canSteer ? { steer: true } : {}),
         ...(photos.length ? { attachments: photos.map((p) => p.upload) } : {}),
+        ...(refInputs.length ? { session_refs: refInputs } : {}),
         client_message_id: clientMessageId,
       });
       if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
       pendingMsgIdRef.current = null;
       setDraft("");
       setPhotos([]);
+      sessionRefs.clear();
+      scrollToBottom("smooth");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
+    }
+  }
+
+  async function unarchiveSession() {
+    if (!transport || unarchiving) return;
+    setUnarchiving(true);
+    setError(undefined);
+    try {
+      const res = await transport.request("POST", `/v1/agents/${encodeURIComponent(agentId)}/archive`, {
+        archived: false,
+      });
+      if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
+      const updated = JSON.parse(res.body) as Agent;
+      onAgentUpdated?.(updated);
+      setManualReload((n) => n + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnarchiving(false);
     }
   }
 
@@ -395,13 +507,24 @@ export function SessionScreen({
     }
   }
 
-  const hasInput = Boolean(draft.trim() || photos.length > 0);
+  const hasInput = Boolean(draft.trim() || photos.length > 0 || sessionRefs.held.length > 0);
   const activeEffort = typeof activeAgent?.config?.effort === "string" ? activeAgent.config.effort : "";
   const activeModelText = activeAgent?.model ? prettyModel(activeAgent.model) : activeAgent ? vendorName(activeAgent.plugin) : "";
   const tone = activeAgent ? agentTone(activeAgent.status) : null;
 
   return (
-    <div className="app-shell session-shell">
+    <div className={`app-shell session-shell ${banner ? "has-banner" : ""}`}>
+      {banner && (
+        <div className={`status-banner ${banner.tone}`}>
+          <span className="status-banner-msg">{banner.text}</span>
+          {banner.action && onBannerAction && (
+            <button type="button" className="status-banner-btn" onClick={onBannerAction}>
+              {banner.action}
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="nav-bar">
         <button type="button" className="icon-btn" onClick={onBack} aria-label="返回">
           <ArrowLeft size={18} />
@@ -410,10 +533,12 @@ export function SessionScreen({
         <div className="nav-title-wrap">
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <h1 className="nav-title" style={{ fontSize: 15.5 }}>
-              {activeAgent?.name ?? "对话"}
+              {activeAgent ? <ScopedNameLabel name={activeAgent.name} /> : "对话"}
             </h1>
-            {tone && tone.color !== "off" && (
-              <span className={`chip tiny ${tone.color}`}>{tone.label}</span>
+            {isArchived ? (
+              <span className="chip tiny">已归档</span>
+            ) : (
+              tone && tone.color !== "off" && <span className={`chip tiny ${tone.color}`}>{tone.label}</span>
             )}
             {loading && transcript && (
               <span className="sync-pill" aria-label="同步中">
@@ -462,164 +587,190 @@ export function SessionScreen({
         </div>
       )}
 
-      <div className="session-messages" ref={messagesRef}>
-        {loading && !transcript ? (
-          <div className="empty-state">
-            <p>正在同步最近对话…</p>
-          </div>
-        ) : !transcript || visibleTurns.length === 0 ? (
-          <div className="empty-state">
-            {activeAgent && <AgentAvatar agent={activeAgent} imageUrl={agentImgUrl} size={48} />}
-            <h3>{activeAgent?.name ?? "开始对话"}</h3>
-            <p>在下方输入指令或发送截图即可开始。</p>
-          </div>
-        ) : (
-          <>
-            {hasOlder && (
-              <div className="load-older-wrap">
-                <button
-                  type="button"
-                  className="load-older-btn"
-                  disabled={loadingOlder}
-                  onClick={() => void loadOlder()}
-                >
-                  <ChevronUp size={13} />
-                  <span>
-                    {loadingOlder
-                      ? "正在加载更早的对话…"
-                      : remainingCount > 0
-                        ? `加载更早的对话（还有 ${remainingCount} 轮）`
-                        : "加载更早的对话"}
-                  </span>
-                </button>
-              </div>
-            )}
-            {visibleTurns.map((turn) => {
-            const isQueued = !turn.started_at && !turn.completed_at && !turn.withdrawn;
-            const plainReply = turn.items
-              .filter((it): it is Extract<TranscriptItem, { type: "output" }> => it.type === "output" && it.stream === "text")
-              .map((it) => it.text)
-              .join("\n\n");
+      <div className="session-messages-wrap">
+        <div className="session-messages" ref={messagesRef} onScroll={handleMessagesScroll}>
+          {loading && !transcript ? (
+            <div className="empty-state">
+              <p>正在同步最近对话…</p>
+            </div>
+          ) : !transcript || visibleTurns.length === 0 ? (
+            <div className="empty-state">
+              {activeAgent && <AgentAvatar agent={activeAgent} imageUrl={agentImgUrl} size={48} />}
+              <h3>{activeAgent?.name ?? "开始对话"}</h3>
+              <p>在下方输入指令、输入 @ 引用其他会话，或发送文件即可开始。</p>
+            </div>
+          ) : (
+            <>
+              {hasOlder && (
+                <div className="load-older-wrap">
+                  <button
+                    type="button"
+                    className="load-older-btn"
+                    disabled={loadingOlder}
+                    onClick={() => void loadOlder()}
+                  >
+                    <ChevronUp size={13} />
+                    <span>
+                      {loadingOlder
+                        ? "正在加载更早的对话…"
+                        : remainingCount > 0
+                          ? `加载更早的对话（还有 ${remainingCount} 轮）`
+                          : "加载更早的对话"}
+                    </span>
+                  </button>
+                </div>
+              )}
+              {visibleTurns.map((turn) => {
+                const isQueued = !turn.started_at && !turn.completed_at && !turn.withdrawn;
+                const plainReply = turn.items
+                  .filter((it): it is Extract<TranscriptItem, { type: "output" }> => it.type === "output" && it.stream === "text")
+                  .map((it) => it.text)
+                  .join("\n\n");
+                const hasPersonContent = Boolean(
+                  turn.input ||
+                    (turn.attachments && turn.attachments.length > 0) ||
+                    (turn.session_refs && turn.session_refs.length > 0),
+                );
 
-            return (
-              <div key={turn.message_id} className="turn-block">
-                {(turn.input || (turn.attachments && turn.attachments.length > 0)) && (
-                  <div className="person-turn">
-                    <div className="person-turn-col">
-                      {profile?.name?.trim() && (
-                        <div className="person-turn-name">{profile.name.trim()}</div>
-                      )}
-                      {turn.attachments && turn.attachments.length > 0 && (
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", width: "100%" }}>
-                          {turn.attachments.map((att) => {
-                            if (att.mime.startsWith("image/") && attachmentUrls[att.id]) {
-                              return (
-                                <img
-                                  key={att.id}
-                                  src={attachmentUrls[att.id]}
-                                  alt={att.name}
-                                  onClick={() => setZoomUrl(attachmentUrls[att.id])}
-                                  style={{
-                                    width: 112,
-                                    height: 112,
-                                    objectFit: "cover",
-                                    borderRadius: 10,
-                                    border: "1px solid var(--border)",
-                                    cursor: "pointer",
-                                  }}
-                                />
-                              );
-                            }
-                            const kind = mediaKindOfMime(att.mime) ?? mediaKindOfPath(att.name) ?? "file";
-                            return (
-                              <MobileMediaCard
-                                key={att.id}
-                                source={{ kind: "attachment", agentId, attId: att.id, mime: att.mime }}
-                                mediaKind={kind}
-                                label={att.name}
-                                sizeHint={att.size}
-                                transport={transport}
-                                onZoomImage={setZoomUrl}
-                              />
-                            );
-                          })}
+                return (
+                  <div key={turn.message_id} className="turn-block">
+                    {hasPersonContent && (
+                      <div className="person-turn">
+                        <div className="person-turn-col">
+                          {profile?.name?.trim() && (
+                            <div className="person-turn-name">{profile.name.trim()}</div>
+                          )}
+                          <TurnSessionRefs refs={turn.session_refs} onOpenAgent={onOpenAgent} />
+                          {turn.attachments && turn.attachments.length > 0 && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", width: "100%" }}>
+                              {turn.attachments.map((att) => {
+                                if (att.mime.startsWith("image/") && attachmentUrls[att.id]) {
+                                  return (
+                                    <img
+                                      key={att.id}
+                                      src={attachmentUrls[att.id]}
+                                      alt={att.name}
+                                      onClick={() => setZoomUrl(attachmentUrls[att.id])}
+                                      style={{
+                                        width: 112,
+                                        height: 112,
+                                        objectFit: "cover",
+                                        borderRadius: 10,
+                                        border: "1px solid var(--border)",
+                                        cursor: "pointer",
+                                      }}
+                                    />
+                                  );
+                                }
+                                const kind = mediaKindOfMime(att.mime) ?? mediaKindOfPath(att.name) ?? "file";
+                                return (
+                                  <MobileMediaCard
+                                    key={att.id}
+                                    source={{ kind: "attachment", agentId, attId: att.id, mime: att.mime }}
+                                    mediaKind={kind}
+                                    label={att.name}
+                                    sizeHint={att.size}
+                                    transport={transport}
+                                    onZoomImage={setZoomUrl}
+                                  />
+                                );
+                              })}
+                            </div>
+                          )}
+                          {turn.input && (
+                            <div className={`bubble ${turn.withdrawn ? "withdrawn" : ""}`}>{turn.input}</div>
+                          )}
+                          <div className="bubble-meta">
+                            {turn.withdrawn && <span>已撤回</span>}
+                            {isQueued && (
+                              <>
+                                <span style={{ color: "var(--warn-text)" }}>排队中</span>
+                                <button
+                                  type="button"
+                                  className="chip accent tiny"
+                                  onClick={() => void sendNow(turn.message_id)}
+                                >
+                                  立即插队
+                                </button>
+                              </>
+                            )}
+                            <span>{relativeTime(turn.sent_at)}</span>
+                          </div>
                         </div>
-                      )}
-                      {turn.input && (
-                        <div className={`bubble ${turn.withdrawn ? "withdrawn" : ""}`}>{turn.input}</div>
-                      )}
-                      <div className="bubble-meta">
-                        {turn.withdrawn && <span>已撤回</span>}
-                        {isQueued && (
-                          <>
-                            <span style={{ color: "var(--warn-text)" }}>排队中</span>
-                            <button
-                              type="button"
-                              className="chip accent tiny"
-                              onClick={() => void sendNow(turn.message_id)}
-                            >
-                              立即插队
-                            </button>
-                          </>
-                        )}
-                        <span>{relativeTime(turn.sent_at)}</span>
-                      </div>
-                    </div>
-                    <UserAvatar image={profile?.avatar} size={26} />
-                  </div>
-                )}
-
-                {turn.items.length > 0 && (
-                  <div className="assistant-turn">
-                    {activeAgent && (
-                      <div className="assistant-head">
-                        <AgentAvatar agent={activeAgent} imageUrl={agentImgUrl} size={20} />
-                        <span className="assistant-head-name">{activeAgent.name}</span>
-                        <span className="assistant-head-model">
-                          <ModelMark plugin={activeAgent.plugin} model={activeAgent.model} size={11} />
-                          <span>{activeModelText}</span>
-                        </span>
+                        <UserAvatar image={profile?.avatar} size={26} />
                       </div>
                     )}
-                    <div className="assistant-body">
-                      {turn.items.map((item, idx) => (
-                        <ItemView
-                          key={idx}
-                          item={item}
-                          agentId={agentId}
-                          transport={transport}
-                          onZoomImage={setZoomUrl}
-                          loadedTool={item.type === "tool_call" ? toolDetails[item.tool_call_id] : undefined}
-                          loadingTool={item.type === "tool_call" ? Boolean(loadingTools[item.tool_call_id]) : false}
-                          onExpandTool={expandToolDetail}
-                        />
-                      ))}
-                    </div>
-                    {plainReply && turn.completed_at && <CopyReplyRow text={plainReply} />}
+
+                    {turn.items.length > 0 && (
+                      <div className="assistant-turn">
+                        {activeAgent && (
+                          <div className="assistant-head">
+                            <AgentAvatar agent={activeAgent} imageUrl={agentImgUrl} size={20} />
+                            <span className="assistant-head-name">{activeAgent.name}</span>
+                            <span className="assistant-head-model">
+                              <ModelMark plugin={activeAgent.plugin} model={activeAgent.model} size={11} />
+                              <span>{activeModelText}</span>
+                            </span>
+                          </div>
+                        )}
+                        <div className="assistant-body">
+                          {turn.items.map((item, idx) => (
+                            <ItemView
+                              key={idx}
+                              item={item}
+                              agentId={agentId}
+                              transport={transport}
+                              onZoomImage={setZoomUrl}
+                              loadedTool={item.type === "tool_call" ? toolDetails[item.tool_call_id] : undefined}
+                              loadingTool={item.type === "tool_call" ? Boolean(loadingTools[item.tool_call_id]) : false}
+                              onExpandTool={expandToolDetail}
+                            />
+                          ))}
+                        </div>
+                        {plainReply && turn.completed_at && <CopyReplyRow text={plainReply} />}
+                      </div>
+                    )}
                   </div>
-                )}
+                );
+              })}
+            </>
+          )}
+
+          {transcript?.error && <div className="error-box">{transcript.error}</div>}
+
+          {isRunning && (
+            <div className="working-live">
+              <div className="working-row">
+                <span className="working-spark" aria-hidden="true">
+                  ✦
+                </span>
+                <span>
+                  {transcript?.delivery.state === "starting"
+                    ? "正在启动 Agent…"
+                    : transcript?.delivery.state === "held"
+                      ? "等待处理中…"
+                      : "正在思考并执行…"}
+                </span>
               </div>
-            );
-          })}
-          </>
-        )}
-
-        {transcript?.error && <div className="error-box">{transcript.error}</div>}
-
-        {isRunning && (
-          <div className="working-live">
-            <div className="working-row">
-              <span className="working-spark" aria-hidden="true">
-                ✦
-              </span>
-              <span>{transcript?.delivery.state === "starting" ? "正在启动 Agent…" : "正在思考并执行…"}</span>
+              {activeTool && activeTool.type === "tool_call" && (
+                <div className="working-now">{activeTool.title}</div>
+              )}
             </div>
-            {activeTool && activeTool.type === "tool_call" && (
-              <div className="working-now">{activeTool.title}</div>
-            )}
-          </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {showJumpBottom && (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            onClick={() => scrollToBottom("smooth")}
+            aria-label="回到底部"
+            title="回到底部"
+          >
+            <ArrowDown size={15} />
+          </button>
         )}
-        <div ref={bottomRef} />
       </div>
 
       {pendingQuestions[0] && transport && (
@@ -630,118 +781,180 @@ export function SessionScreen({
         />
       )}
 
-      <div className="composer-dock">
-        <div className="composer-box">
-          {photos.length > 0 && (
-            <div className="composer-photos">
-              {photos.map((p) =>
-                p.previewUrl ? (
-                  <div key={p.id} className="composer-photo-item">
-                    <img src={p.previewUrl} alt={p.upload.name} />
-                    <button
-                      type="button"
-                      className="composer-photo-del"
-                      onClick={() => setPhotos((prev) => prev.filter((x) => x.id !== p.id))}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                ) : (
-                  <div key={p.id} className="composer-file-chip">
-                    <span className="composer-file-ext">
-                      {(p.upload.name.split(".").pop() || "FILE").slice(0, 4).toUpperCase()}
-                    </span>
-                    <span className="composer-file-name">{p.upload.name}</span>
-                    <span className="composer-file-size">{formatBytes(p.size)}</span>
-                    <button
-                      type="button"
-                      className="composer-file-del"
-                      onClick={() => setPhotos((prev) => prev.filter((x) => x.id !== p.id))}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ),
-              )}
-            </div>
-          )}
-
-          <textarea
-            ref={textareaRef}
-            className="composer-textarea"
-            rows={1}
-            placeholder={isRunning ? "继续补充或排队发送…" : `发消息给 ${activeAgent?.name ?? "Agent"}…`}
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              pendingMsgIdRef.current = null;
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-
-          <div className="composer-toolbar">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept={MOBILE_FILE_ACCEPT}
-              multiple
-              style={{ display: "none" }}
-              onChange={(e) => void onPickFiles(e.target.files)}
-            />
+      {isArchived ? (
+        <div className="composer-dock">
+          <div className="m-archived-bar">
+            <span className="m-archived-text">该会话已归档（只读查看），恢复后可继续对话</span>
             <button
               type="button"
-              className="composer-tool-btn icon-only"
-              disabled={photos.length >= MOBILE_MAX_FILES || sending || !transport}
-              onClick={() => fileInputRef.current?.click()}
-              title="选择图片、音频、视频、PDF 或文本文件"
+              className="secondary-btn"
+              style={{ padding: "6px 12px", fontSize: 12.5 }}
+              disabled={unarchiving || !transport}
+              onClick={() => void unarchiveSession()}
             >
-              <Paperclip size={15} />
+              <ArchiveRestore size={14} />
+              <span>{unarchiving ? "恢复中…" : "恢复会话"}</span>
             </button>
-
-            {activeAgent && (
-              <button
-                type="button"
-                className="composer-tool-btn"
-                disabled={!transport}
-                onClick={() => setModelModalOpen(true)}
-                title="切换模型与推理力度"
-              >
-                <ModelMark plugin={activeAgent.plugin} model={activeAgent.model} size={13} />
-                <span className="composer-model-label">
-                  {activeModelText}
-                  {activeEffort ? ` · ${effortLabel(activeEffort)}` : ""}
-                </span>
-              </button>
-            )}
-
-            {isRunning && !hasInput ? (
-              <button
-                type="button"
-                className="composer-send-btn stop"
-                onClick={() => void cancelTurn()}
-                title="中断本轮"
-              >
-                <Square size={13} fill="currentColor" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="composer-send-btn"
-                disabled={!hasInput || sending || !transport}
-                onClick={() => void send()}
-                title="发送"
-              >
-                <ArrowUp size={17} strokeWidth={2.2} />
-              </button>
-            )}
           </div>
         </div>
-      </div>
+      ) : (
+        <div className="composer-dock">
+          {mention.menu}
+          <div className="composer-box">
+            <HeldSessionRefs
+              refs={sessionRefs.held}
+              onRemove={(id) => {
+                sessionRefs.remove(id);
+                pendingMsgIdRef.current = null;
+              }}
+              onCycleMode={(id) => {
+                sessionRefs.cycleMode(id);
+                pendingMsgIdRef.current = null;
+              }}
+            />
+            {photos.length > 0 && (
+              <div className="composer-photos">
+                {photos.map((p) =>
+                  p.previewUrl ? (
+                    <div key={p.id} className="composer-photo-item">
+                      <img src={p.previewUrl} alt={p.upload.name} />
+                      <button
+                        type="button"
+                        className="composer-photo-del"
+                        onClick={() => {
+                          setPhotos((prev) => prev.filter((x) => x.id !== p.id));
+                          pendingMsgIdRef.current = null;
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  ) : (
+                    <div key={p.id} className="composer-file-chip">
+                      <span className="composer-file-ext">
+                        {(p.upload.name.split(".").pop() || "FILE").slice(0, 4).toUpperCase()}
+                      </span>
+                      <span className="composer-file-name">{p.upload.name}</span>
+                      <span className="composer-file-size">{formatBytes(p.size)}</span>
+                      <button
+                        type="button"
+                        className="composer-file-del"
+                        onClick={() => {
+                          setPhotos((prev) => prev.filter((x) => x.id !== p.id));
+                          pendingMsgIdRef.current = null;
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ),
+                )}
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              className="composer-textarea"
+              rows={1}
+              placeholder={
+                isRunning
+                  ? "继续补充或输入 @ 引用会话…"
+                  : `发消息给 ${activeAgent?.name ?? "Agent"}（输入 @ 可引用会话）…`
+              }
+              value={draft}
+              onChange={(e) => {
+                const val = e.target.value;
+                setDraft(val);
+                pendingMsgIdRef.current = null;
+                mention.sync(val, e.target.selectionStart ?? val.length);
+              }}
+              onClick={() => mention.sync()}
+              onKeyDown={(e) => {
+                if (mention.onKeyDown(e)) return;
+                if (e.key === "Enter" && !e.shiftKey && !isImeEvent(e)) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+            />
+
+            <div className="composer-toolbar">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={MOBILE_FILE_ACCEPT}
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => void onPickFiles(e.target.files)}
+              />
+              <button
+                type="button"
+                className="composer-tool-btn icon-only"
+                disabled={photos.length >= MOBILE_MAX_FILES || sending || !transport}
+                onClick={() => fileInputRef.current?.click()}
+                title="选择图片、音频、视频、PDF 或文本文件"
+                aria-label="添加文件附件"
+              >
+                <Paperclip size={15} />
+              </button>
+
+              <button
+                type="button"
+                className={`composer-tool-btn icon-only ${sessionRefs.held.length > 0 ? "has-active" : ""}`}
+                disabled={sending || agents.length <= 1}
+                onClick={() => {
+                  mention.close();
+                  setRefPickerOpen(true);
+                }}
+                title={`引用其他会话（已选 ${sessionRefs.held.length}/${MAX_SESSION_REFS}）`}
+                aria-label="引用其他会话"
+              >
+                <AtSign size={15} />
+                {sessionRefs.held.length > 0 && (
+                  <span className="tool-count-badge">{sessionRefs.held.length}</span>
+                )}
+              </button>
+
+              {activeAgent && (
+                <button
+                  type="button"
+                  className="composer-tool-btn"
+                  disabled={!transport}
+                  onClick={() => setModelModalOpen(true)}
+                  title="切换模型与推理力度"
+                >
+                  <ModelMark plugin={activeAgent.plugin} model={activeAgent.model} size={13} />
+                  <span className="composer-model-label">
+                    {activeModelText}
+                    {activeEffort ? ` · ${effortLabel(activeEffort)}` : ""}
+                  </span>
+                </button>
+              )}
+
+              {isRunning && !hasInput ? (
+                <button
+                  type="button"
+                  className="composer-send-btn stop"
+                  onClick={() => void cancelTurn()}
+                  title="中断本轮"
+                >
+                  <Square size={13} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="composer-send-btn"
+                  disabled={!hasInput || sending || !transport}
+                  onClick={() => void send()}
+                  title="发送"
+                >
+                  <ArrowUp size={17} strokeWidth={2.2} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {zoomUrl && (
         <div
@@ -753,12 +966,38 @@ export function SessionScreen({
         </div>
       )}
 
+      {refPickerOpen && (
+        <SessionRefPickerSheet
+          agents={agents}
+          excludeId={agentId}
+          held={sessionRefs.held}
+          nodes={nodes}
+          hubInfo={hubInfo}
+          fallbackHost={fallbackHost}
+          avatarUrls={avatarUrls}
+          onToggle={(a) => {
+            sessionRefs.toggle(a);
+            pendingMsgIdRef.current = null;
+          }}
+          onCycleMode={(id) => {
+            sessionRefs.cycleMode(id);
+            pendingMsgIdRef.current = null;
+          }}
+          onRemove={(id) => {
+            sessionRefs.remove(id);
+            pendingMsgIdRef.current = null;
+          }}
+          onClose={() => setRefPickerOpen(false)}
+        />
+      )}
+
       {modelModalOpen && activeAgent && transport && (
         <ModelSwitcherModal
           agent={activeAgent}
           transport={transport}
           onClose={() => setModelModalOpen(false)}
           onSaved={(updated) => {
+            onAgentUpdated?.(updated);
             if (transcript) onLoadedTranscript({ ...transcript, agent: updated });
             setModelModalOpen(false);
           }}
@@ -776,9 +1015,11 @@ function CopyReplyRow({ text }: { text: string }) {
         type="button"
         className={`msg-copy-btn ${copied ? "copied" : ""}`}
         onClick={() => {
-          navigator.clipboard?.writeText(text).catch(() => {});
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1500);
+          void copyText(text).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1500);
+          });
         }}
       >
         {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -909,18 +1150,27 @@ function InlineQuestionBanner({
 }) {
   const [reply, setReply] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
 
   async function submit(answer: string) {
     if (busy || !answer.trim()) return;
     setBusy(true);
+    setError(undefined);
     try {
       const res = await transport.request("POST", `/v1/questions/${encodeURIComponent(question.id)}/answer`, {
         answer: answer.trim(),
       });
-      if (res.status < 400) {
-        onAnswered(JSON.parse(res.body) as HumanItem);
-        setReply("");
+      if (res.status === 409 || res.status === 404) {
+        onAnswered({ ...question, status: "answered" });
+        return;
       }
+      if (res.status >= 400) {
+        throw new Error(extractErrorMessage(res.status, res.body));
+      }
+      onAnswered(JSON.parse(res.body) as HumanItem);
+      setReply("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -978,6 +1228,7 @@ function InlineQuestionBanner({
           回复
         </button>
       </div>
+      {error && <div className="error-box">{error}</div>}
     </div>
   );
 }
@@ -994,20 +1245,36 @@ function ModelSwitcherModal({
   onSaved: (agent: Agent) => void;
 }) {
   const [plugin, setPlugin] = useState<PluginInfo>();
+  const [loadingModels, setLoadingModels] = useState(true);
   const [model, setModel] = useState(agent.model ?? "");
   const [effort, setEffort] = useState(
     typeof agent.config?.effort === "string" ? agent.config.effort : "",
   );
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
 
   useEffect(() => {
-    const q = agent.node ? `?node=${encodeURIComponent(agent.node)}` : "";
-    void transport.request("GET", `/v1/plugins${q}`).then((res) => {
-      if (res.status < 400) {
+    let cancelled = false;
+    setLoadingModels(true);
+    setError(undefined);
+    const q = agent.node && agent.node !== "local" ? `?node=${encodeURIComponent(agent.node)}` : "";
+    void transport
+      .request("GET", `/v1/plugins${q}`)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
         const parsed = JSON.parse(res.body) as { plugins: PluginInfo[] };
         setPlugin(parsed.plugins.find((p) => p.name === agent.plugin));
-      }
-    });
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [agent.node, agent.plugin, transport]);
 
   const models = plugin ? (plugin.models.length ? plugin.models : plugin.all_models) : [];
@@ -1024,15 +1291,17 @@ function ModelSwitcherModal({
 
   async function save() {
     setSaving(true);
+    setError(undefined);
     try {
       const nextEffort = effort && efforts.includes(effort) ? effort : "";
       const res = await transport.request("POST", `/v1/agents/${encodeURIComponent(agent.id)}/model`, {
         model: model || null,
         effort: nextEffort,
       });
-      if (res.status < 400) {
-        onSaved(JSON.parse(res.body) as Agent);
-      }
+      if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
+      onSaved(JSON.parse(res.body) as Agent);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -1052,6 +1321,7 @@ function ModelSwitcherModal({
         </div>
 
         <div className="sheet-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {error && <div className="error-box">{error}</div>}
           {efforts.length > 0 && (
             <div>
               <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 6 }}>推理力度</div>
@@ -1079,38 +1349,44 @@ function ModelSwitcherModal({
 
           <div>
             <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 6 }}>选择模型</div>
-            <button
-              type="button"
-              className={`model-opt-row ${model === "" ? "active" : ""}`}
-              onClick={() => pickModel("")}
-            >
-              <span>默认模型</span>
-              {model === "" && <Check size={15} />}
-            </button>
-            {grouped.map((g) => (
-              <div key={g.key}>
-                <div className="model-group-head">
-                  <FamilyMark familyKey={g.key} size={13} />
-                  <span>{g.label}</span>
-                </div>
-                {g.models.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`model-opt-row ${model === m ? "active" : ""}`}
-                    onClick={() => pickModel(m)}
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {prettyModel(m)}
-                    </span>
-                    {model === m && <Check size={15} />}
-                  </button>
+            {loadingModels ? (
+              <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "8px 2px" }}>正在读取可用模型列表…</div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`model-opt-row ${model === "" ? "active" : ""}`}
+                  onClick={() => pickModel("")}
+                >
+                  <span>默认模型</span>
+                  {model === "" && <Check size={15} />}
+                </button>
+                {grouped.map((g) => (
+                  <div key={g.key}>
+                    <div className="model-group-head">
+                      <FamilyMark familyKey={g.key} size={13} />
+                      <span>{g.label}</span>
+                    </div>
+                    {g.models.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`model-opt-row ${model === m ? "active" : ""}`}
+                        onClick={() => pickModel(m)}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {prettyModel(m)}
+                        </span>
+                        {model === m && <Check size={15} />}
+                      </button>
+                    ))}
+                  </div>
                 ))}
-              </div>
-            ))}
+              </>
+            )}
           </div>
 
-          <button type="button" className="primary-btn" disabled={saving} onClick={() => void save()}>
+          <button type="button" className="primary-btn" disabled={saving || loadingModels} onClick={() => void save()}>
             {saving ? "保存中…" : "应用模型设置"}
           </button>
         </div>

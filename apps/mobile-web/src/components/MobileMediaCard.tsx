@@ -15,6 +15,7 @@ import {
   type LoadedMobileMedia,
   type MediaKind,
 } from "../media";
+import { copyText } from "../store";
 import type { HubTransport } from "../transport";
 
 type MobileMediaSource =
@@ -357,9 +358,11 @@ export function MobileMediaCard({
                     type="button"
                     className="m-media-btn"
                     onClick={() => {
-                      navigator.clipboard?.writeText(loaded.text!).catch(() => {});
-                      setCopied(true);
-                      window.setTimeout(() => setCopied(false), 1500);
+                      void copyText(loaded.text!).then((ok) => {
+                        if (!ok) return;
+                        setCopied(true);
+                        window.setTimeout(() => setCopied(false), 1500);
+                      });
                     }}
                   >
                     {copied ? <Check size={12} /> : <Copy size={12} />}
