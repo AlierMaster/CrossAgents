@@ -1178,6 +1178,7 @@ pub fn start_edge_dock_watcher(app: &AppHandle) {
             let dragging_flag = state_ref.dragging.clone();
             let drag_ended_flag = state_ref.drag_ended.clone();
             let mut was_dragging = false;
+            let mut last_win_rect: Option<PxRect> = None;
             let mut hover_reveal_since: Option<Instant> = None;
             let mut outside_hide_since: Option<Instant> = None;
 
@@ -1196,6 +1197,7 @@ pub fn start_edge_dock_watcher(app: &AppHandle) {
 
                 if !active {
                     was_dragging = false;
+                    last_win_rect = None;
                     hover_reveal_since = None;
                     outside_hide_since = None;
                     wake.notified().await;
@@ -1229,9 +1231,14 @@ pub fn start_edge_dock_watcher(app: &AppHandle) {
                 let detach_px = (28.0 * scale).round() as i32;
                 let peek_px = (6.0 * scale).round() as i32;
                 let lbtn = left_mouse_down();
+                let moved = last_win_rect.is_some_and(|prev| prev != win_rect);
+                last_win_rect = Some(win_rect);
 
                 if lbtn {
-                    if win_rect.contains(cx, cy, 24) {
+                    // Only treat mouse-down as a drag if the window actually moved (or our custom
+                    // drag loop ran). Plain stationary clicks on buttons or native `<select>` menus
+                    // must NEVER trigger a redundant `SetWindowPos`, which dismisses WebView2 popups.
+                    if moved && win_rect.contains(cx, cy, 24) {
                         was_dragging = true;
                         hover_reveal_since = None;
                         outside_hide_since = None;
@@ -1240,14 +1247,14 @@ pub fn start_edge_dock_watcher(app: &AppHandle) {
                 }
 
                 let finished_custom_drag = drag_ended_flag.swap(false, Ordering::SeqCst);
-                if finished_custom_drag || was_dragging || docked_edge == DockEdge::None {
+                if finished_custom_drag || was_dragging || moved || docked_edge == DockEdge::None {
                     was_dragging = false;
                     let snapped = compute_snap_edge(win_rect, work, snap_px);
                     if snapped != DockEdge::None && !dock_hidden {
                         let (expanded, _) = compute_dock_positions(win_rect, work, snapped, peek_px);
-                        if (win_rect.left - expanded.0).abs() > 1
-                            || (win_rect.top - expanded.1).abs() > 1
-                        {
+                        let needs_move = (win_rect.left - expanded.0).abs() > 1
+                            || (win_rect.top - expanded.1).abs() > 1;
+                        if needs_move {
                             let _ = slide_window_vsync(
                                 &app,
                                 &window,
@@ -1258,8 +1265,11 @@ pub fn start_edge_dock_watcher(app: &AppHandle) {
                                 false,
                             )
                             .await;
-                        } else {
+                        } else if docked_edge != snapped {
                             set_window_pos_no_activate(&window, expanded.0, expanded.1, Some(true));
+                        }
+                        if let Some(after) = window_rect_px(&window) {
+                            last_win_rect = Some(after);
                         }
                         let changed = {
                             let state = app.state::<WindowModeState>();

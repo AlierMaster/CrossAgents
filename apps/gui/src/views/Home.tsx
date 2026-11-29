@@ -92,7 +92,19 @@ function shortImportTitle(title: string, fallbackId: string): string {
  * page reuses or creates the agents the run needs, and the lead recruits the rest itself.
  * Everything else waits behind the options button.
  */
-export function HomeView() {
+export type HomeStartedTarget =
+  | { kind: "session"; id: string }
+  | { kind: "run"; id: string };
+
+export function HomeView({
+  compact = false,
+  onStarted,
+}: {
+  /** Compact narrow-panel layout for Classic mode: full features, tighter chrome and wrapping chips. */
+  compact?: boolean;
+  /** Optional callback when a chat session or work run starts (defaults to top-level `navigate`). */
+  onStarted?: (target: HomeStartedTarget) => void;
+} = {}) {
   const agents = useAgents();
   const nodes = useNodes();
   const selectedNode = useSelectedNode();
@@ -484,7 +496,8 @@ export function HomeView() {
         if (chatPermission !== permissionOf(chosenSession.agent)) await applyPermission(chosenSession.agent, chatPermission);
         await api.chat(chosenSession.agent.id, chatBody(typed, chosenSession, uploads(), sessionRefs.toInputs()));
         sent();
-        navigate("s", chosenSession.agent.id);
+        if (onStarted) onStarted({ kind: "session", id: chosenSession.agent.id });
+        else navigate("s", chosenSession.agent.id);
         return;
       }
       if (chosenImport) {
@@ -500,7 +513,8 @@ export function HomeView() {
         }
         setImportPick(undefined);
         sent();
-        navigate("s", agent.id);
+        if (onStarted) onStarted({ kind: "session", id: agent.id });
+        else navigate("s", agent.id);
         return;
       }
       if (!chatModel) return;
@@ -517,7 +531,8 @@ export function HomeView() {
       // Into the conversation at once; the message shows there while the agent starts.
       void sendMessage(agent.id, text, { attachments: uploads(), sessionRefs: sessionRefs.held }).catch(() => {});
       sent();
-      navigate("s", agent.id);
+      if (onStarted) onStarted({ kind: "session", id: agent.id });
+      else navigate("s", agent.id);
     } catch (err) {
       fail(err);
     } finally {
@@ -584,7 +599,8 @@ export function HomeView() {
         },
       });
       sent();
-      navigate("runs", run.id);
+      if (onStarted) onStarted({ kind: "run", id: run.id });
+      else navigate("runs", run.id);
     } catch (err) {
       fail(err);
     } finally {
@@ -969,11 +985,11 @@ export function HomeView() {
               : undefined;
 
   return (
-    <div className="page">
-      <div className="page-inner home">
+    <div className={`page ${compact ? "home-compact-page" : ""}`}>
+      <div className={`page-inner home ${compact ? "home-compact" : ""}`}>
         <div className="hero">
-          <BrandMark size={30} />
-          <h1>{t("home.title")}</h1>
+          {!compact && <BrandMark size={30} />}
+          {!compact && <h1>{t("home.title")}</h1>}
           <div className="segmented mode-pick" role="radiogroup" aria-label={t("home.mode")}>
             <button className={mode === "chat" ? "active" : ""} role="radio" aria-checked={mode === "chat"} onClick={() => setMode("chat")} title={t("home.chatHint")}>
               <Icon name="chat" size={14} />

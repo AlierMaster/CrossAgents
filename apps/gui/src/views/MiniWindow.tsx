@@ -394,6 +394,8 @@ function MiniAgentRow({
               <RowElapsed agentId={agent.id} since={turn?.since} at={turn?.at} items={turn?.items ?? []} />
             ) : kind === "running" && bgJobs.length > 0 ? (
               <span className="mini-tag live">后台</span>
+            ) : kind === "running" ? (
+              <span className="mini-tag live">运行中</span>
             ) : (
               <span className={`mini-tag ${isError ? "danger" : "ok"}`}>{isError ? "出错" : "完成"}</span>
             )}

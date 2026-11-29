@@ -238,9 +238,12 @@ export function useWindowMode(): WindowModeView {
   useEffect(() => {
     const api = bridge();
     if (!api || state.mode === "efficiency" || !state.autoFade || state.dockHidden) return;
+    let lastTarget = -1;
     const applyFocusOpacity = () => {
       const clear = hovering || document.hasFocus();
       const target = clear ? 1 : Math.min(state.opacity, 0.72);
+      if (Math.abs(target - lastTarget) < 0.005) return;
+      lastTarget = target;
       void api.setOpacity(target, false).catch(() => {});
     };
     const onEnter = () => {

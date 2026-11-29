@@ -34,20 +34,18 @@ import {
 import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread } from "../activity";
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "../jobs";
 import { navigate, useRunTree } from "../App";
-import { api, errorText } from "../api";
+import { api } from "../api";
 import { ChatAvatar } from "../ChatAvatar";
 import { Avatar, BrandMark, Icon, ModelMark, displayName, useAgents } from "../components";
 import { useConnectionStatus } from "../hub";
 import { useChatProfile } from "../lib/chatProfile";
-import { newChatRequest } from "../lib/sessionChoice";
 import { isMac } from "../lib/shortcuts";
 import { CENTRE_MACHINE, agentMachine, shortSince, summaryText } from "../lib/sidebarTree";
 import { todoItems } from "../lib/todos";
 import { stepLine } from "../lib/workGroups";
 import { RowElapsed, useRowLive } from "../liveTurn";
-import { normalizeNodeOs, useNodePlugins, useNodes } from "../nodes";
+import { normalizeNodeOs, selectNode, useNodes } from "../nodes";
 import { OsIcon } from "../osIcon";
-import { sendMessage } from "../outbox";
 import { useQuestions } from "../questions";
 import { ScopedNameLabel, encodeSessionDrag } from "../sessionRef";
 import { inTauri } from "../titlebar";
@@ -60,7 +58,8 @@ import {
   setWindowMode,
   useWindowMode,
 } from "../windowMode";
-import { homeOf, isChat, wsKey, wsName } from "../workspace";
+import { homeOf, isChat, selectWorkspace, wsKey, wsName } from "../workspace";
+import { HomeView } from "./Home";
 import { SessionView } from "./Session";
 
 type ClassicTab = "all" | "needs" | "running" | "projects";
@@ -112,13 +111,8 @@ export function ClassicWindow({ route }: { route: string[] }) {
   const [todosFolded, setTodosFolded] = useState(false);
   const [query, setQuery] = useState("");
   const [openSessionId, setOpenSessionId] = useState<string | null>(() => (route[0] === "s" && route[1] ? route[1] : null));
-  const [quickNew, setQuickNew] = useState(false);
-  const [quickNode, setQuickNode] = useState<string>("");
-  const [quickPrompt, setQuickPrompt] = useState("");
-  const [quickBusy, setQuickBusy] = useState(false);
-  const [quickError, setQuickError] = useState<string>();
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
 
-  const quickPlugins = useNodePlugins(quickNode);
   const agents = useMemo(() => (agentsData.data ?? []).filter((a) => !a.archived_at), [agentsData.data]);
   // Filter out the built-in `local` entry so the centre machine is never duplicated.
   const remoteNodes = useMemo(
@@ -283,10 +277,18 @@ export function ClassicWindow({ route }: { route: string[] }) {
     setNodeMenuOpen(false);
   };
 
-  const openQuickNewOnNode = (machineKey: string) => {
-    setQuickNode(machineKey === CENTRE_MACHINE ? "" : machineKey);
-    setQuickNew(true);
+  const openNewSessionView = (machineKey?: string) => {
+    const scope = machineKey ?? (selectedNode !== "all" ? selectedNode : undefined);
+    if (scope) {
+      selectNode(scope === CENTRE_MACHINE ? "" : scope);
+    }
+    if (tab === "projects" && selectedProject) {
+      const proj = projects.find((p) => p.key === selectedProject);
+      if (proj?.path) selectWorkspace(wsKey(proj.path));
+    }
     setNodeMenuOpen(false);
+    setOpenSessionId(null);
+    setNewSessionOpen(true);
   };
 
   const onDragTitle = (event: ReactMouseEvent<HTMLElement>) => {
@@ -295,40 +297,8 @@ export function ClassicWindow({ route }: { route: string[] }) {
     window.crossagents?.command?.("drag");
   };
 
-  async function startQuickChat() {
-    const text = quickPrompt.trim();
-    if (!text || quickBusy) return;
-    const offered = (quickPlugins.data ?? []).filter((p) => p.models.length > 0);
-    if (!offered.length) {
-      setQuickError(quickNode ? "该远程节点暂无可用模型插件" : "没有可用的模型插件");
-      return;
-    }
-    setQuickBusy(true);
-    setQuickError(undefined);
-    try {
-      const targetMachine = quickNode || CENTRE_MACHINE;
-      const matchingProj = projects.find(
-        (p) => p.machineKey === targetMachine && (!selectedProject || p.key === selectedProject) && p.path,
-      );
-      const remoteDefault = quickNode ? remoteNodeMap.get(quickNode)?.default_cwd ?? "" : "";
-      const cwd = matchingProj?.path || remoteDefault;
-      const body = newChatRequest({ plugin: offered[0].name, model: offered[0].models[0] }, text, cwd, quickNode || undefined);
-      const created = await api.createAgent(body);
-      void sendMessage(created.id, text).catch(() => {});
-      setQuickPrompt("");
-      setQuickNew(false);
-      setOpenSessionId(created.id);
-      navigate("s", created.id);
-    } catch (err) {
-      setQuickError(errorText(err));
-    } finally {
-      setQuickBusy(false);
-    }
-  }
-
   const activeSession = openSessionId ? agents.find((a) => a.id === openSessionId) : undefined;
   const activeMachine = activeSession ? machineMap.get(agentMachine(activeSession)) : undefined;
-  const localLabel = localMachineLabel(hubInfo?.machine?.hostname).label;
 
   // Global status color for the 6px tucked-in edge peek strip.
   const peekTone =
@@ -424,7 +394,7 @@ export function ClassicWindow({ route }: { route: string[] }) {
       </header>
 
       {/* Compact QQ-style hero: identity strip + floating node popover + search */}
-      {!openSessionId && (
+      {!openSessionId && !newSessionOpen && (
         <div className="classic-hero">
           <div className="classic-profile">
             <div className="classic-profile-avatar">
@@ -532,8 +502,8 @@ export function ClassicWindow({ route }: { route: string[] }) {
                       <button
                         type="button"
                         className="classic-popover-add"
-                        onClick={() => openQuickNewOnNode(m.key)}
-                        title={`在 ${m.label} 快速新建会话`}
+                        onClick={() => openNewSessionView(m.key)}
+                        title={`在 ${m.label} 新建会话`}
                         aria-label={`在 ${m.label} 新建`}
                       >
                         <Plus size={13} />
@@ -562,71 +532,60 @@ export function ClassicWindow({ route }: { route: string[] }) {
             </label>
             <button
               type="button"
-              className={`classic-add-btn ${quickNew ? "on" : ""}`}
-              onClick={() => {
-                setQuickNew((v) => !v);
-                if (!quickNew && selectedNode !== "all" && selectedNode !== CENTRE_MACHINE) {
-                  setQuickNode(selectedNode);
-                }
-              }}
-              title="快速发起一个新会话"
+              className={`classic-add-btn ${newSessionOpen ? "on" : ""}`}
+              onClick={() => openNewSessionView()}
+              title="新建会话（完整配置：节点、目录、模型、推理强度、Worktree、附件、Work）"
               aria-label="新建会话"
             >
               <Plus size={15} />
             </button>
           </div>
-
-          {quickNew && (
-            <div className="classic-quick-new">
-              {hasMultipleNodes && (
-                <div className="classic-quick-node-row">
-                  <span className="muted tiny">执行节点</span>
-                  <select
-                    className="classic-quick-select"
-                    value={quickNode}
-                    onChange={(e) => setQuickNode(e.target.value)}
-                    aria-label="选择执行节点"
-                  >
-                    <option value="">{localLabel}（中心）</option>
-                    {remoteNodes.map((n) => (
-                      <option key={n.id} value={n.id} disabled={!n.online}>
-                        {n.name}
-                        {n.online ? "" : "（离线）"}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              <textarea
-                rows={2}
-                value={quickPrompt}
-                onChange={(e) => setQuickPrompt(e.target.value)}
-                placeholder="输入任务直接启动新会话（Enter 发送）"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void startQuickChat();
-                  } else if (e.key === "Escape") {
-                    setQuickNew(false);
-                  }
-                }}
-              />
-              {quickError && <div className="small danger">{quickError}</div>}
-              <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
-                <button type="button" className="ghost small" onClick={() => setQuickNew(false)}>
-                  取消
-                </button>
-                <button type="button" className="primary small" disabled={quickBusy || !quickPrompt.trim()} onClick={() => void startQuickChat()}>
-                  {quickBusy ? "启动中…" : "发送"}
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
-      {/* Main body: either QQ-style rail (+ vertical Node Dock) + list, or in-pane compact chat */}
-      {openSessionId ? (
+      {/* Main body: either in-pane New Session, in-pane compact chat, or QQ-style rail + list */}
+      {newSessionOpen ? (
+        <div className="classic-chat-wrap">
+          <div className="classic-chat-bar">
+            <button type="button" className="classic-back-btn" onClick={() => setNewSessionOpen(false)} title="返回会话列表">
+              <ArrowLeft size={14} />
+              <span>返回</span>
+            </button>
+            <div className="classic-chat-title">
+              <div className="classic-chat-name">新建会话</div>
+              <div className="classic-chat-meta">支持全部模型、目录、Worktree、附件与 Work</div>
+            </div>
+            <button
+              type="button"
+              className="classic-back-btn"
+              onClick={() => {
+                setNewSessionOpen(false);
+                navigate("");
+                void setWindowMode("efficiency");
+              }}
+              title="在完整效率窗口打开新建页"
+            >
+              <Maximize2 size={12} />
+              <span>大窗</span>
+            </button>
+          </div>
+          <div className="classic-chat-body classic-new-body">
+            <HomeView
+              compact
+              onStarted={(target) => {
+                setNewSessionOpen(false);
+                if (target.kind === "session") {
+                  setOpenSessionId(target.id);
+                  navigate("s", target.id);
+                } else {
+                  navigate("runs", target.id);
+                  void setWindowMode("efficiency");
+                }
+              }}
+            />
+          </div>
+        </div>
+      ) : openSessionId ? (
         <div className="classic-chat-wrap">
           <div className="classic-chat-bar">
             <button type="button" className="classic-back-btn" onClick={() => setOpenSessionId(null)} title="返回会话列表">

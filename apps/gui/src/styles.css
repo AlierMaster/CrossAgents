@@ -3385,19 +3385,25 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 }
 .classic-scope-clear:hover { text-decoration: underline; }
 
-.classic-quick-new {
-  margin: 0 10px 8px; padding: 8px 9px; border-radius: 9px; background: var(--surface);
-  border: 1px solid var(--border-strong); display: flex; flex-direction: column; gap: 6px;
+.classic-new-body { overflow-y: auto; background: var(--page); }
+.home-compact-page { height: 100%; padding: 0; }
+.home-compact {
+  max-width: none; min-height: 0; justify-content: flex-start;
+  padding: 12px 10px 20px; gap: 8px;
 }
-.classic-quick-node-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.classic-quick-select {
-  font-size: 11.5px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border-strong);
-  background: var(--surface-sunk); color: var(--text); max-width: 180px;
+.home-compact .hero { margin-bottom: 10px; gap: 6px; }
+.home-compact .home-composer { padding: 10px 10px 8px; border-radius: 12px; gap: 8px; }
+.home-compact .home-composer textarea { font-size: 13.5px; min-height: 76px; }
+.home-compact .home-composer .bar { flex-direction: column; align-items: stretch; gap: 8px; }
+.home-compact .home-composer .bar-chips {
+  flex-wrap: wrap; overflow: visible; gap: 5px;
 }
-.classic-quick-new textarea {
-  width: 100%; border: none; resize: none; background: transparent; color: var(--text); font-size: 12.5px; padding: 0;
-}
-.classic-quick-new textarea:focus { outline: none; }
+.home-compact .home-composer .bar-chips > .chip-menu { max-width: 100%; }
+.home-compact .home-composer .bar-actions { justify-content: flex-end; margin-left: 0; }
+.home-compact .home-path { flex-wrap: wrap; }
+.home-compact .home-note { margin-top: 8px; font-size: 11.5px; }
+.home-compact .home-options { margin-top: 8px; padding: 10px; }
+.home-compact .home-options .row { flex-direction: column; align-items: stretch; gap: 10px; }
 
 .classic-body {
   flex: 1; min-height: 0; display: flex; border-top: 1px solid var(--border); overflow: hidden;
@@ -3631,12 +3637,13 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .mini-item-sub { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mini-time { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .mini-node-chip {
-  display: inline-flex; align-items: center; gap: 2px; font-size: 9.5px; padding: 0 4px; line-height: 15px;
+  display: inline-flex; align-items: center; gap: 3px; font-size: 9.5px; padding: 0 5px; line-height: 15px;
   border-radius: 4px; background: color-mix(in srgb, var(--accent) 14%, var(--surface-sunk));
-  color: var(--accent-text); flex-shrink: 0; max-width: 68px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--accent-text); flex-shrink: 0; max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .mini-node-chip.offline { background: var(--surface-sunk); color: var(--muted); }
 .mini-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; font-weight: 600; flex-shrink: 0; }
+.mini-tag.live { background: var(--accent-bg); color: var(--accent-text); }
 .mini-tag.ok { background: var(--ok-bg); color: var(--ok-text); }
 .mini-tag.danger { background: var(--danger-bg); color: var(--danger-text); }
 
