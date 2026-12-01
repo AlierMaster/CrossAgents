@@ -21,11 +21,32 @@ export function prettyModel(model: string): string {
 }
 
 /** Vendors whose name is not just their plugin capitalised. */
-const VENDOR_LABELS: Record<string, string> = { codebuddy: "CodeBuddy" };
+const VENDOR_LABELS: Record<string, string> = { codebuddy: "CodeBuddy", "qoder-cn": "Qoder CN" };
 
 /** "claude" → "Claude", "codebuddy" → "CodeBuddy"; unknown plugins are capitalised. */
 export function vendorLabel(plugin: string): string {
   return VENDOR_LABELS[plugin] ?? (plugin ? plugin[0].toUpperCase() + plugin.slice(1) : plugin);
+}
+
+/** A vendor that has separate regional services. The plugin name is what routes to each. */
+export type VendorRegion = "china" | "international";
+
+/** "qoder-cn" → "china", "qoder" → "international"; one service per region for other vendors. */
+export function vendorRegion(plugin: string): VendorRegion | undefined {
+  if (plugin === "qoder-cn") return "china";
+  if (plugin === "qoder") return "international";
+  return undefined;
+}
+
+/** "中国站" / "国际站". */
+export function regionLabel(region: VendorRegion): string {
+  return region === "china" ? "中国站" : "国际站";
+}
+
+/** "Qoder CN（中国站）", "Qoder（国际站）"; plain vendor names for the rest. */
+export function providerLabel(plugin: string): string {
+  const region = vendorRegion(plugin);
+  return region ? `${vendorLabel(plugin)}（${regionLabel(region)}）` : vendorLabel(plugin);
 }
 
 /** Gateway words as account metadata writes them: "Tokenhub Deepseek V4.1 Flash", "Ext Glm 5.3". */

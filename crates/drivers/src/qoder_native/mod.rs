@@ -29,6 +29,9 @@ use crate::claude_native::wire::{self, Flavor};
 use crate::locate::Cli;
 use crate::process::{check_proxy, hide_console, system_proxy_env, without_internal_env};
 
+mod command;
+pub use command::validate_command;
+
 /// How long `qodercli status -o json` and `qodercli --list-models` may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long [`probe_usage`] waits for `initialize` and `get_usage_info`.
@@ -47,7 +50,7 @@ const PRESETS: [(&str, &str); 5] = [
 const AUTH_ENV_VARS: [&str; 4] = [
     "QODER_PERSONAL_ACCESS_TOKEN",
     "QODER_SERVICE_ACCOUNT_KEY",
-    "QODERCN_SERVICE_ACCOUNT_KEY",
+    wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY,
     "QODER_SDK_ACCESS_TOKEN",
 ];
 
@@ -55,6 +58,7 @@ const AUTH_ENV_VARS: [&str; 4] = [
 pub struct QoderNativeDriver {
     inner: ClaudeNativeDriver,
     cli: Cli,
+    flavor: Flavor,
     /// Models explicitly pinned by configuration: skip replacing with `--list-models`.
     pinned: bool,
     /// Model ids discovered from `qodercli --list-models` during [`Driver::probe_cli`].
@@ -68,11 +72,21 @@ impl QoderNativeDriver {
     /// its native install location (`~/.qoder/bin/qodercli/qodercli.exe` on Windows,
     /// `~/.local/bin/qodercli` on macOS/Linux).
     pub fn new(name: impl Into<String>, cli: Cli, models: Vec<String>) -> Self {
+        Self::with_flavor(name, cli, models, Flavor::Qoder)
+    }
+
+    pub fn with_flavor(
+        name: impl Into<String>,
+        cli: Cli,
+        models: Vec<String>,
+        flavor: Flavor,
+    ) -> Self {
         let name = name.into();
         let missing = cli.missing_message(&name);
         Self {
-            inner: ClaudeNativeDriver::with_flavor(name, cli.clone(), models, Flavor::Qoder),
+            inner: ClaudeNativeDriver::with_flavor(name, cli.clone(), models, flavor),
             cli,
+            flavor,
             pinned: false,
             discovered_models: Mutex::new(None),
             missing,
@@ -85,8 +99,14 @@ impl QoderNativeDriver {
         self
     }
 
+    fn command(&self) -> Option<Vec<String>> {
+        lookup_command(self.flavor, &self.cli)
+    }
+
     fn check(&self, spec: &SessionSpec) -> Result<(), CoreError> {
-        if spec.command.is_none() && !self.inner.installed() {
+        if let Some(argv) = &spec.command {
+            validate_command(self.flavor, argv)?;
+        } else if checked_lookup(self.flavor, &self.cli)?.is_none() {
             let message = self
                 .missing
                 .clone()
@@ -126,23 +146,36 @@ impl Driver for QoderNativeDriver {
     }
 
     fn installed(&self) -> bool {
-        self.inner.installed()
+        self.command().is_some()
     }
 
     async fn cli_status(&self) -> Option<CliStatus> {
+        if self.cli.command().is_some() && self.command().is_none() {
+            return None;
+        }
         Some(self.inner.status().await)
+    }
+
+    async fn terminal_command(&self, command: Option<&[String]>) -> Option<Vec<String>> {
+        let Some(command) = command else {
+            return self.command();
+        };
+        validate_command(self.flavor, command).ok()?;
+        let argv = self.inner.command_for(Some(command));
+        validate_command(self.flavor, &argv).ok()?;
+        Some(argv)
     }
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.
     async fn probe_cli(&self) {
+        let Some(command) = self.command() else {
+            return;
+        };
         self.inner.probe_cli().await;
         if self.pinned {
             return;
         }
-        let Some(command) = self.cli.command() else {
-            return;
-        };
-        if let Ok(models) = list_models(&command, &[]).await
+        if let Ok(models) = list_models_for(self.flavor, &command, &[]).await
             && !models.is_empty()
         {
             let ids = models.into_iter().map(|(id, _)| id).collect();
@@ -186,6 +219,9 @@ impl Driver for QoderNativeDriver {
         turn_running: bool,
         spec: SessionSpec,
     ) -> Result<Option<Box<dyn DriverSession>>, CoreError> {
+        if let Some(command) = &spec.command {
+            validate_command(self.flavor, command)?;
+        }
         self.inner.adopt(session_id, turn_running, spec).await
     }
 }
@@ -194,8 +230,18 @@ impl Driver for QoderNativeDriver {
 /// `<QODER_CONFIG_DIR>/projects/<project_folder(cwd)>/<session_id>.jsonl`, so resuming or
 /// forking into another working directory (such as a run worktree) may not find a transcript
 /// written in the original directory. Copy it into the new directory's folder when absent.
-pub(crate) fn adopt_transcript(session_id: &str, cwd: &Path, env: &[(String, String)]) {
-    let Some(projects) = home(env).map(|home| home.join("projects")) else {
+#[cfg(test)]
+fn adopt_transcript(session_id: &str, cwd: &Path, env: &[(String, String)]) {
+    adopt_transcript_for(Flavor::Qoder, session_id, cwd, env);
+}
+
+pub(crate) fn adopt_transcript_for(
+    flavor: Flavor,
+    session_id: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) {
+    let Some(projects) = home_for(flavor, env).map(|home| home.join("projects")) else {
         return;
     };
     let target = projects
@@ -231,20 +277,29 @@ fn find_transcript(projects: &Path, session_id: &str) -> Option<PathBuf> {
 
 /// Qoder's config directory for a session with environment `env`: its `QODER_CONFIG_DIR`,
 /// else `~/.qoder` (under `env`'s `USERPROFILE`/`HOME` when overridden, else [`default_home`]).
-fn home(env: &[(String, String)]) -> Option<PathBuf> {
+pub fn config_root(flavor: Flavor) -> (&'static str, &'static str) {
+    if flavor == Flavor::QoderCn {
+        ("QODERCN_CONFIG_DIR", ".qoder-cn")
+    } else {
+        ("QODER_CONFIG_DIR", ".qoder")
+    }
+}
+
+pub fn home_for(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> {
+    let (variable, directory) = config_root(flavor);
     let set = |key: &str| {
         env.iter()
             .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .find(|(k, _)| k == key || (cfg!(windows) && k.eq_ignore_ascii_case(key)))
             .map(|(_, v)| PathBuf::from(v))
             .filter(|v| !v.as_os_str().is_empty())
     };
-    if let Some(dir) = set("QODER_CONFIG_DIR") {
+    if let Some(dir) = set(variable) {
         return Some(dir);
     }
     match set(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        Some(user) => Some(user.join(".qoder")),
-        None => default_home(),
+        Some(user) => Some(user.join(directory)),
+        None => default_home_for(flavor),
     }
 }
 
@@ -252,23 +307,42 @@ fn home(env: &[(String, String)]) -> Option<PathBuf> {
 /// Does not read an inherited `QODER_CONFIG_DIR` because a hub started inside another Qoder
 /// session withholds enclosing `QODER_*` runtime variables.
 pub fn default_home() -> Option<PathBuf> {
-    let user = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(user).join(".qoder"))
+    default_home_for(Flavor::Qoder)
+}
+
+pub fn default_home_for(flavor: Flavor) -> Option<PathBuf> {
+    let user = if flavor == Flavor::QoderCn && !cfg!(windows) {
+        std::env::var_os("HOME")
+    } else {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    }?;
+    Some(PathBuf::from(user).join(config_root(flavor).1))
 }
 
 /// The inherited variables a Qoder process is started without (see [`Flavor::withholds`]).
-pub fn withheld_env() -> Vec<String> {
+fn withheld_env(flavor: Flavor) -> Vec<String> {
     std::env::vars_os()
         .map(|(key, _)| key.to_string_lossy().into_owned())
-        .filter(|key| Flavor::Qoder.withholds(key))
+        .filter(|key| flavor.withholds(key))
         .collect()
 }
 
 /// Prepare a Qoder child's environment: withhold enclosing `QODER_*` session variables and
 /// convert empty credential overrides into `env_remove` so saved logins win cleanly.
 pub fn prepare_env(env: &mut Vec<(String, String)>) -> Vec<String> {
-    let mut remove = withheld_env();
+    prepare_env_for(Flavor::Qoder, env)
+}
+
+pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<String> {
+    let mut remove = withheld_env(flavor);
     env.retain(|(key, value)| {
+        let upper = key.to_ascii_uppercase();
+        let withheld = match flavor {
+            Flavor::QoderCn => flavor.withholds(key) && upper != config_root(flavor).0,
+            _ => {
+                upper.starts_with("QODERCN_") && upper != wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY
+            }
+        };
         let empty_auth = value.is_empty()
             && AUTH_ENV_VARS
                 .iter()
@@ -276,9 +350,26 @@ pub fn prepare_env(env: &mut Vec<(String, String)>) -> Vec<String> {
         if empty_auth {
             remove.push(key.clone());
         }
-        !empty_auth
+        !withheld && !empty_auth
     });
     remove
+}
+
+pub fn lookup_command(flavor: Flavor, cli: &Cli) -> Option<Vec<String>> {
+    checked_lookup(flavor, cli).ok().flatten()
+}
+
+fn checked_lookup(flavor: Flavor, cli: &Cli) -> Result<Option<Vec<String>>, CoreError> {
+    let Some(path) = cli.path() else {
+        return Ok(None);
+    };
+    // Validate the entry point too, since an npm shim may unwrap to a generic cli.js.
+    validate_command(flavor, &[path.display().to_string()])?;
+    let command = cli.command();
+    if let Some(command) = &command {
+        validate_command(flavor, command)?;
+    }
+    Ok(command)
 }
 
 /// The folder name `qodercli` uses under `projects/` for `cwd`: matches `tf(cwd)` in
@@ -318,11 +409,16 @@ fn base36(mut n: u64) -> String {
 
 /// Runs `qodercli status -o json` for an account's environment. `None` when `qodercli`
 /// cannot run or prints non-JSON output.
-pub async fn auth_status(command: &[String], env: &[(String, String)]) -> Option<Value> {
+pub async fn auth_status_for(
+    flavor: Flavor,
+    command: &[String],
+    env: &[(String, String)],
+) -> Option<Value> {
+    validate_command(flavor, command).ok()?;
     let (program, extra) = command.split_first()?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
-    let remove = prepare_env(&mut process_env);
+    let remove = prepare_env_for(flavor, &mut process_env);
     let mut cmd = Command::new(program);
     for key in remove {
         cmd.env_remove(key);
@@ -340,20 +436,25 @@ pub async fn auth_status(command: &[String], env: &[(String, String)]) -> Option
         .await
         .ok()?
         .ok()?;
+    if flavor == Flavor::QoderCn && !output.status.success() {
+        return None;
+    }
     serde_json::from_slice(&output.stdout).ok()
 }
 
 /// Runs `qodercli --list-models` and parses `(model_id, display_name)` pairs.
-pub async fn list_models(
+pub async fn list_models_for(
+    flavor: Flavor,
     command: &[String],
     env: &[(String, String)],
 ) -> Result<Vec<(String, String)>, CoreError> {
+    validate_command(flavor, command)?;
     let (program, extra) = command
         .split_first()
-        .ok_or_else(|| CoreError::Agent("empty qodercli launch command".into()))?;
+        .ok_or_else(|| CoreError::Agent("empty Qoder launch command".into()))?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
-    let remove = prepare_env(&mut process_env);
+    let remove = prepare_env_for(flavor, &mut process_env);
     let mut cmd = Command::new(program);
     for key in remove {
         cmd.env_remove(key);
@@ -372,6 +473,9 @@ pub async fn list_models(
         .map_err(|_| CoreError::Agent("qodercli --list-models timed out".into()))?
         .map_err(|e| CoreError::Agent(format!("cannot run {program}: {e}")))?;
     if !output.status.success() {
+        if flavor == Flavor::QoderCn {
+            return Err(CoreError::Agent("Qoder CN model list unavailable".into()));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -454,6 +558,7 @@ fn strip_ansi(text: &str) -> String {
 /// Queries Qoder's live account quota without starting a conversation: spawns headless
 /// stream-json, sends `initialize` + `get_usage_info`, and returns the `get_usage_info` answer.
 pub async fn probe_usage(command: &[String], env: &[(String, String)]) -> Result<Value, CoreError> {
+    validate_command(Flavor::Qoder, command)?;
     let (program, extra) = command
         .split_first()
         .ok_or_else(|| CoreError::Agent("empty qodercli launch command".into()))?;
@@ -542,6 +647,7 @@ mod tests {
         let mut env = vec![
             ("QODER_PERSONAL_ACCESS_TOKEN".into(), String::new()),
             ("qoder_sdk_access_token".into(), String::new()),
+            ("QODERCN_SERVICE_ACCOUNT_KEY".into(), String::new()),
             ("QODER_CONFIG_DIR".into(), "/private/qoder".into()),
             ("OTHER_EMPTY".into(), String::new()),
         ];
@@ -549,12 +655,17 @@ mod tests {
         let mut command = std::process::Command::new("unused");
         command.env("QODER_PERSONAL_ACCESS_TOKEN", "parent-pat");
         command.env("qoder_sdk_access_token", "parent-sdk");
+        command.env("QODERCN_SERVICE_ACCOUNT_KEY", "parent-legacy-key");
         for key in remove {
             command.env_remove(key);
         }
         command.envs(env);
         let overrides: std::collections::BTreeMap<_, _> = command.get_envs().collect();
-        for key in ["QODER_PERSONAL_ACCESS_TOKEN", "qoder_sdk_access_token"] {
+        for key in [
+            "QODER_PERSONAL_ACCESS_TOKEN",
+            "qoder_sdk_access_token",
+            "QODERCN_SERVICE_ACCOUNT_KEY",
+        ] {
             assert_eq!(overrides.get(std::ffi::OsStr::new(key)), Some(&None));
         }
         assert_eq!(
@@ -571,18 +682,33 @@ mod tests {
     fn explicit_qoder_credentials_are_preserved() {
         let mut env = vec![
             ("QODER_PERSONAL_ACCESS_TOKEN".into(), "pat-123".into()),
+            ("qodercn_service_account_key".into(), "legacy-key".into()),
             ("QODER_REGION".into(), "cn".into()),
         ];
         let original = env.clone();
         let remove = prepare_env(&mut env);
         assert_eq!(env, original);
-        for key in ["QODER_PERSONAL_ACCESS_TOKEN", "QODER_REGION"] {
+        for key in [
+            "QODER_PERSONAL_ACCESS_TOKEN",
+            "QODERCN_SERVICE_ACCOUNT_KEY",
+            "QODER_REGION",
+        ] {
             assert!(
                 !remove
                     .iter()
                     .any(|removed| removed.eq_ignore_ascii_case(key))
             );
         }
+    }
+
+    #[test]
+    fn known_qoder_commands_cannot_be_used_by_the_other_region() {
+        assert!(validate_command(Flavor::QoderCn, &["qodercli.exe".into()]).is_err());
+        assert!(validate_command(Flavor::Qoder, &["qoderclicn.cmd".into()]).is_err());
+        assert!(
+            validate_command(Flavor::Qoder, &["node".into(), "qodercn.mjs".into()]).is_err()
+        );
+        assert!(validate_command(Flavor::QoderCn, &["qoderclicn.exe".into()]).is_ok());
     }
 
     #[test]

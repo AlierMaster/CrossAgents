@@ -1699,6 +1699,9 @@ button.account-who { display: inline-flex; align-items: center; gap: 4px; }
 .account-alert.warn { background: var(--warn-bg); color: var(--warn-text); }
 .account-alert-title { font-weight: 600; }
 .account-alert-text, .account-alert-hint { overflow-wrap: anywhere; }
+/* A sign-in waiting on the vendor page (Qoder CN opens it on the hub machine). */
+.account-login-pending { display: flex; align-items: flex-start; gap: 10px; }
+.account-login-pending > span { flex: 1; min-width: 0; }
 
 .all-usage { display: flex; flex-direction: column; gap: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px 16px; }
 .all-usage h3 { margin: 0; font-size: 13.5px; font-weight: 600; }

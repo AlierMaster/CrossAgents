@@ -65,4 +65,5 @@ export const VENDOR_ICONS: Record<string, BrandIcon> = {
   codex: { src: codex },
   codebuddy: { src: codebuddy },
   qoder: { src: qoder },
+  "qoder-cn": { src: qoder },
 };

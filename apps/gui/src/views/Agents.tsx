@@ -818,7 +818,7 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
         />
       </div>
       <p className="muted small" style={{ margin: 0 }}>
-        @{agent.name} · {agent.plugin}
+        @{agent.name} · {vendorLabel(agent.plugin)}
         {agent.driver ? ` · ${agent.driver}` : ""} · 新的开场说明在它下次开会话时生效；模型从下一轮起生效。
       </p>
 

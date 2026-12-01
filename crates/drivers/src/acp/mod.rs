@@ -21,6 +21,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use self::wire::{method, *};
+use crate::claude_native::wire::Flavor;
 use crate::jsonrpc::{RpcError, RpcHandler, RpcPeer};
 use crate::process::resolve_program;
 
@@ -83,8 +84,11 @@ impl Driver for AcpDriver {
     }
 
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
-        let command = spec.command.clone().unwrap_or_else(|| self.command.clone());
-        let mut launch = AcpLaunch::from_command(&command, spec.agent.cwd.clone())?;
+        let command = spec.command.as_deref().unwrap_or(&self.command);
+        if self.name == "qoder" {
+            crate::qoder_native::validate_command(Flavor::Qoder, command)?;
+        }
+        let mut launch = AcpLaunch::from_command(command, spec.agent.cwd.clone())?;
         if let (Some(var), Some(model)) = (&self.model_env, &spec.agent.model) {
             launch.env.push((var.clone(), model.clone()));
         }

@@ -80,7 +80,7 @@ fn reads_itself(agent: &Agent, path: &Path, file: &str) -> bool {
         // still need `AGENTS.md` injected by the hub.
         "AGENTS.md" => match agent.plugin.as_str() {
             "codex" | "with" | "antigravity" | "cursor" => true,
-            "qoder" => project_settings_enabled(agent),
+            "qoder" | "qoder-cn" => project_settings_enabled(agent),
             "codebuddy" => {
                 project_settings_enabled(agent)
                     && path.parent().is_none_or(|dir| {
@@ -139,7 +139,15 @@ mod tests {
         // AGENTS.md wins over CLAUDE.md; Codex, With, Antigravity, Cursor, Qoder and CodeBuddy
         // (unless shadowed by CODEBUDDY.md) read it themselves; Claude and Gemini do not.
         std::fs::write(repo.path().join("AGENTS.md"), "Run cargo test.").unwrap();
-        for native in ["codex", "with", "antigravity", "cursor", "qoder", "codebuddy"] {
+        for native in [
+            "codex",
+            "with",
+            "antigravity",
+            "cursor",
+            "qoder",
+            "qoder-cn",
+            "codebuddy",
+        ] {
             assert_eq!(
                 for_agent(&agent(native, &sub, json!({}))),
                 None,
@@ -147,7 +155,7 @@ mod tests {
             );
         }
         // Qoder and CodeBuddy skip project rules when `setting_sources` excludes `project`.
-        for scoped in ["qoder", "codebuddy"] {
+        for scoped in ["qoder", "qoder-cn", "codebuddy"] {
             assert!(
                 for_agent(&agent(scoped, &sub, json!({ "setting_sources": "" })))
                     .unwrap()

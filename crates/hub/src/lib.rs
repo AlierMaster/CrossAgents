@@ -28,6 +28,7 @@ pub mod install;
 pub mod jobs;
 pub mod lessons;
 pub mod link;
+mod local_login;
 pub mod media;
 pub mod models;
 pub mod notices;
@@ -187,6 +188,11 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
                     .map(|exe| vec![exe.display().to_string(), command.to_owned()])
             })
     };
+    let (plugins, plugin_warnings) = PluginRegistry::load(&config.plugins, &paths.plugins());
+    for warning in &plugin_warnings {
+        tracing::warn!("skipping plugin: {warning}");
+    }
+    let qoder_cn = plugins.config("qoder-cn").map(|config| config.cli());
     let accounts = Arc::new(
         Accounts::new(
             bus.clone(),
@@ -198,6 +204,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
                 Arc::new(GeminiAccounts::with_login(login_helper("gemini-login"))),
                 Arc::new(AntigravityAccounts::with_login(login_helper("agy-login"))),
                 Arc::new(QoderAccounts::default()),
+                Arc::new(QoderAccounts::cn(qoder_cn)),
             ],
             paths.accounts(),
         )
@@ -214,10 +221,6 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
     );
     accounts.watch();
     let tokens = Arc::new(AgentTokens::load(paths.agent_tokens()));
-    let (plugins, plugin_warnings) = PluginRegistry::load(&config.plugins, &paths.plugins());
-    for warning in &plugin_warnings {
-        tracing::warn!("skipping plugin: {warning}");
-    }
     // B1.2: with the built-in node on, every driver the hub uses runs on it; off, the
     // registry hands out its drivers directly (the path before the node).
     let plugins = match config.builtin_node {
@@ -492,6 +495,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         let stop_agents = stop_agents.clone();
         let stopping_runner = extension_runner.clone();
         let stopping_hooks = extension_hooks.clone();
+        let stopping_accounts = accounts.clone();
         // Tool calls end the moment the hub is told to stop, not after the HTTP server has
         // drained: a request waiting for a tool's result would hold the drain up.
         tokio::spawn({
@@ -502,11 +506,15 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
             }
         });
         async move {
-            let served = axum::serve(listener, api::router(state))
-                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-                .await;
+            let served = axum::serve(
+                listener,
+                api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .await;
             // Make sure SSE streams end even if serve failed.
             shutdown.cancel();
+            stopping_accounts.shutdown_local_logins().await;
             jobs.shutdown_all().await;
             webrtc.stop_all().await;
             link.stop().await;

@@ -75,7 +75,7 @@ pub(crate) fn build(
             continue;
         };
         for session in sessions {
-            let group = session_group(query.group, session, owners);
+            let group = session_group(query.group, session, &source.provider, owners);
             let mut counted = false;
             if detailed {
                 for request in &session.requests {
@@ -246,10 +246,11 @@ fn used(totals: &TokenTotals) -> u64 {
 fn session_group(
     group: UsageSeriesGroup,
     session: &SessionUsage,
+    provider: &str,
     owners: &HashMap<String, Owner>,
 ) -> Option<(String, String)> {
     let ours = session.originator.as_deref() == Some(ORIGIN_CROSSAGENTS);
-    let owner = owners.get(&session.session_id);
+    let owner = crate::accounts::session_owner(owners, provider, &session.session_id);
     let outside = || {
         if ours {
             (

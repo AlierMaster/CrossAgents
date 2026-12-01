@@ -361,6 +361,16 @@ pub trait AccountProvider: Send + Sync {
     async fn models(&self, account: &Account) -> Vec<ModelInfo>;
     /// The command that logs this account in (interactive, usually opens a browser).
     fn login_command(&self, account: &Account) -> LoginCommand;
+    /// If set, the hub opens this exact HTTPS host on the execution machine. The login
+    /// command's output is private and its URL never goes in API responses or events.
+    fn local_login_host(&self) -> Option<&'static str> {
+        None
+    }
+    /// Verify the credentials after a local browser login tool exits successfully.
+    async fn confirm_login(&self, account: &Account) -> AccountStatus {
+        self.forget_status(account);
+        self.status(account).await
+    }
     /// For a login no command can carry out for the user (it happens inside the vendor's
     /// interactive CLI): what to type in a terminal, step by step. The hub then shows these
     /// instead of running [`Self::login_command`].

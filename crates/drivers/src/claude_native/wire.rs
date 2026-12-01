@@ -69,6 +69,7 @@ pub enum Flavor {
     /// `--permission-prompt-tool stdio`, `--replay-user-messages`), with `--reasoning-effort`
     /// instead of `--effort`, snake_case `--permission-mode`, and no `--verbose`.
     Qoder,
+    QoderCn,
 }
 
 /// `CODEBUDDY_*` variables a session keeps when started from inside another CodeBuddy or
@@ -79,12 +80,17 @@ const CODEBUDDY_KEPT_ENV: [&str; 3] = [
     "CODEBUDDY_INTERNET_ENVIRONMENT",
 ];
 
-/// `QODER_*` variables a session keeps when started from inside another Qoder session:
+/// A historical authentication variable also recognized by the international CLI.
+pub(crate) const QODER_LEGACY_SERVICE_ACCOUNT_KEY: &str = "QODERCN_SERVICE_ACCOUNT_KEY";
+
+pub const QODER_CN_ENV_PREFIXES: &[&str] = &["QODERCN_", "QODER_", "QODERCLI_"];
+
+/// Variables an international Qoder session keeps from another Qoder session:
 /// credentials and region selection, never the enclosing session's id or runtime role.
 const QODER_KEPT_ENV: [&str; 5] = [
     "QODER_PERSONAL_ACCESS_TOKEN",
     "QODER_SERVICE_ACCOUNT_KEY",
-    "QODERCN_SERVICE_ACCOUNT_KEY",
+    QODER_LEGACY_SERVICE_ACCOUNT_KEY,
     "QODER_SDK_ACCESS_TOKEN",
     "QODER_REGION",
 ];
@@ -96,7 +102,12 @@ impl Flavor {
             Self::Claude => "claude",
             Self::Codebuddy => "codebuddy",
             Self::Qoder => "qodercli",
+            Self::QoderCn => "qodercn",
         }
+    }
+
+    pub fn is_qoder(self) -> bool {
+        matches!(self, Self::Qoder | Self::QoderCn)
     }
 
     /// Whether an inherited variable is withheld from the CLI. A hub started from a
@@ -112,11 +123,15 @@ impl Flavor {
                         .iter()
                         .any(|kept| kept.eq_ignore_ascii_case(key))
             }
+            Self::QoderCn => {
+                let upper = key.to_ascii_uppercase();
+                QODER_CN_ENV_PREFIXES
+                    .iter()
+                    .any(|prefix| upper.starts_with(prefix))
+            }
             Self::Qoder => {
                 let upper = key.to_ascii_uppercase();
-                (upper.starts_with("QODER_")
-                    || upper.starts_with("QODERCLI_")
-                    || upper.starts_with("QODERCN_"))
+                (international_qoder_env(&upper) || upper.starts_with("QODERCN_"))
                     && !QODER_KEPT_ENV
                         .iter()
                         .any(|kept| kept.eq_ignore_ascii_case(key))
@@ -134,10 +149,14 @@ impl Flavor {
     /// login talks to `www.workbuddy.cn` or `www.codebuddy.ai`, and Qoder CLI talks to
     /// `api.qoder.sh` (or `gateway.qoder.com.cn` for the mainland site).
     pub fn api_host(self, env: &[(String, String)]) -> String {
+        if self == Self::QoderCn {
+            return "gateway.qoder.cn".to_owned();
+        }
         if let Some(host) = base_url_host(env) {
             return host;
         }
         match self {
+            Self::QoderCn => unreachable!(),
             Self::Claude => "api.anthropic.com".to_owned(),
             Self::Codebuddy => {
                 let region = env
@@ -172,6 +191,10 @@ impl Flavor {
     }
 }
 
+pub(crate) fn international_qoder_env(upper: &str) -> bool {
+    upper.starts_with("QODER_") || upper.starts_with("QODERCLI_")
+}
+
 /// The host of `ANTHROPIC_BASE_URL`, taken from the agent's own environment first and the
 /// hub's second: a child inherits both.
 fn base_url_host(env: &[(String, String)]) -> Option<String> {
@@ -204,7 +227,7 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    if flavor != Flavor::Qoder {
+    if !flavor.is_qoder() {
         args.push("--verbose".into());
     }
     args.push("--include-partial-messages".into());
@@ -217,7 +240,7 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     // Only `--mcp-config` counts, so nothing from the CLI's own settings arrives with the
     // session. Claude Code and Qoder need that; CodeBuddy reads its own `mcp.json` and loading
     // it twice would start those servers twice (docs/research/multica.md §2.10).
-    if matches!(flavor, Flavor::Claude | Flavor::Qoder) {
+    if flavor == Flavor::Claude || flavor.is_qoder() {
         args.push("--strict-mcp-config".into());
         args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
         // A steered/replayed message is echoed with `isReplay` and the uuid we gave it.
@@ -236,7 +259,7 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     }
     if let Some(effort) = &launch.effort {
         args.push(match flavor {
-            Flavor::Qoder => "--reasoning-effort".into(),
+            Flavor::Qoder | Flavor::QoderCn => "--reasoning-effort".into(),
             Flavor::Claude | Flavor::Codebuddy => "--effort".into(),
         });
         args.push(effort.clone());
@@ -244,7 +267,7 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     if let Some(mode) = &launch.permission_mode {
         args.push("--permission-mode".into());
         args.push(match flavor {
-            Flavor::Qoder => qoder_permission_mode(mode),
+            Flavor::Qoder | Flavor::QoderCn => qoder_permission_mode(mode),
             Flavor::Claude | Flavor::Codebuddy => mode.clone(),
         });
     }
@@ -339,7 +362,7 @@ pub fn set_effort(flavor: Flavor, effort: &str) -> Value {
         Flavor::Codebuddy => {
             json!({ "subtype": "set_config", "config": { "reasoningEffort": effort } })
         }
-        Flavor::Qoder => {
+        Flavor::Qoder | Flavor::QoderCn => {
             json!({ "subtype": "apply_flag_settings", "settings": { "model": { "reasoningEffort": effort } } })
         }
     }
@@ -772,7 +795,7 @@ impl Translator {
     /// `result.usage`. Invert the ratio against a single request's raw `input_tokens`
     /// (never the multi-request turn sum) to recover the window size.
     fn note_qoder_ratio(&mut self, usage: &Value, single_request: bool) {
-        if self.flavor != Flavor::Qoder {
+        if !self.flavor.is_qoder() {
             return;
         }
         if let Some(ratio) = usage.get("context_usage_ratio").and_then(Value::as_f64)
@@ -851,7 +874,7 @@ impl Translator {
             Some("stream_event") => self.stream_event(message.get("event").unwrap_or(&Value::Null)),
             Some("assistant") => self.assistant(message.get("message").unwrap_or(&Value::Null)),
             Some("user") => self.tool_results(message),
-            Some("rate_limit_event") => message
+            Some("rate_limit_event") if self.flavor != Flavor::QoderCn => message
                 .get("rate_limit_info")
                 .map(|info| {
                     vec![SessionEventKind::RateLimits {
@@ -918,7 +941,7 @@ impl Translator {
                     }
                     // Already the whole prompt; adding the cache fields doubled it.
                     Flavor::Codebuddy => num("input_tokens"),
-                    Flavor::Qoder => {
+                    Flavor::Qoder | Flavor::QoderCn => {
                         self.note_qoder_ratio(usage, true);
                         qoder_input_tokens(usage).0
                     }
@@ -1101,7 +1124,7 @@ impl Translator {
                 let turn = self.codebuddy_turn(usage);
                 (turn.input, turn.cached, 0, turn.output)
             }
-            Flavor::Qoder => {
+            Flavor::Qoder | Flavor::QoderCn => {
                 self.note_qoder_ratio(usage, false);
                 let (input, cached, cache_write) = qoder_input_tokens(usage);
                 (input, cached, cache_write, num(usage, "output_tokens"))
@@ -1987,6 +2010,8 @@ mod tests {
         assert!(Flavor::Qoder.withholds("QODER_CONFIG_DIR"));
         assert!(Flavor::Qoder.withholds("QODERCLI_SESSION_ID"));
         assert!(Flavor::Qoder.withholds("QODERCN_RUNTIME"));
+        assert!(!Flavor::Qoder.withholds("qodercn_service_account_key"));
+        assert!(Flavor::QoderCn.withholds("QODERCN_SERVICE_ACCOUNT_KEY"));
         assert!(!Flavor::Qoder.withholds("QODER_PERSONAL_ACCESS_TOKEN"));
         assert!(!Flavor::Qoder.withholds("QODER_REGION"));
         assert!(!Flavor::Qoder.withholds("HTTPS_PROXY"));

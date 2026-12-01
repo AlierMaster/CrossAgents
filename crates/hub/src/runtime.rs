@@ -1122,7 +1122,13 @@ impl Runtime {
         }
         let mcp_supported = resolved.driver.capabilities().mcp;
         let extras = match &self.setup {
-            Some(setup) => setup.prepare(&agent, mcp_supported).await?,
+            Some(setup) => match setup.prepare(&agent, mcp_supported).await {
+                Ok(extras) => extras,
+                Err(err) => {
+                    set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                    return Err(err);
+                }
+            },
             None => SessionExtras::default(),
         };
         let (mut events_tx, mut events_rx) = mpsc::unbounded_channel();
@@ -3065,31 +3071,33 @@ impl Runtime {
         let resolved = if external {
             None
         } else {
+            // The built-in node wraps this same driver for session traffic. Terminal
+            // commands are resolved on the hub machine, after excluding remote agents.
             self.plugins
-                .driver(&agent.plugin, agent.driver.as_deref())
+                .local_driver(&agent.plugin, agent.driver.as_deref())
                 .ok()
         };
-        let kind = resolved.as_ref().map(|r| r.driver.kind());
+        let kind = resolved.as_ref().map(|driver| driver.kind());
         let resumes = self.capabilities(&agent).await.is_some_and(|c| c.resume);
         let session_id = self.store().last_session_id(agent.id).await?;
+        let command = command_of(&agent);
         let program = match &resolved {
-            Some(r) => r
-                .driver
-                .cli_status()
-                .await
-                .and_then(|s| s.located)
-                .map(|l| l.argv),
+            Some(driver) => driver.terminal_command(command.as_deref()).await,
             None => None,
         };
         // The account's environment, as the session gets it; `resume::build` keeps only the
         // config directories and proxies of it.
         let mut env = match &self.setup {
+            Some(setup) if matches!(agent.plugin.as_str(), "qoder" | "qoder-cn") => {
+                setup.environment(&agent).await?
+            }
             Some(setup) if !external => setup.environment(&agent).await.unwrap_or_default(),
             _ => Vec::new(),
         };
         env.extend(resume::proxy_env(kind));
+        let qoder_cn = agent.plugin == "qoder-cn";
         let session_file = match (kind, &session_id) {
-            (Some(kind), Some(id)) => resume::claude_config_dir(kind, &env)
+            (Some(kind), Some(id)) => resume::claude_config_dir(kind, qoder_cn, &env)
                 .and_then(|dir| resume::find_session_file(&dir, id)),
             _ => None,
         };
@@ -3097,6 +3105,7 @@ impl Runtime {
             name: agent.name.clone(),
             external,
             kind,
+            qoder_cn,
             resumes,
             session_id,
             context_lost: agent.context_lost().map(str::to_owned),

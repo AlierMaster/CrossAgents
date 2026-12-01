@@ -697,6 +697,11 @@ pub trait Driver: Send + Sync {
     async fn cli_status(&self) -> Option<crate::CliStatus> {
         None
     }
+    /// The argv for opening the session in a terminal. Drivers that support a per-agent
+    /// command here resolve it as they do when launching a session.
+    async fn terminal_command(&self, _command: Option<&[String]>) -> Option<Vec<String>> {
+        self.cli_status().await?.located.map(|cli| cli.argv)
+    }
     /// Asks the program its version, so that a later [`Self::cli_status`] can report it.
     /// The hub runs this in the background at startup, never on a request's path: the answer
     /// costs a subprocess, and `GET /v1/plugins` must not wait for one.

@@ -1007,6 +1007,7 @@ dependencies = [
  "uuid",
  "vt100",
  "web-push-native",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
