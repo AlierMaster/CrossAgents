@@ -13,6 +13,7 @@ import { ApiError, api, errorText } from "../api";
 import { ErrorBox } from "../components";
 import { onHubEvent, useHubData } from "../hub";
 import { normalizeNodeOs, useNodes } from "../nodes";
+import { vendorLabel } from "../lib/models";
 import { isOnline, isRevoked, isThisWindow, KIND_LABELS, LEVEL_LABELS, OS_UNKNOWN_HINT, sortDevices } from "../lib/devices";
 import { OsIcon, osName } from "../osIcon";
 import { useConnectionState } from "../lib/useConnection";
@@ -157,8 +158,8 @@ function RemoteNodeRow({ node }: { node: RemoteNodeInfo }) {
           )}
           {node.shell && <span className="chip small">{node.shell}</span>}
           {installedPlugins.map((p) => (
-            <span key={p.name} className="chip small accent" title={p.models.join(", ") || p.name}>
-              {p.name}
+            <span key={p.name} className="chip small accent" title={`已发现 CLI${p.models.length ? `；模型: ${p.models.join(", ")}` : ""}（账号是否已登录要看账号状态）`}>
+              {vendorLabel(p.name)}
               {p.models.length > 0 ? ` · ${p.models.length}` : ""}
             </span>
           ))}

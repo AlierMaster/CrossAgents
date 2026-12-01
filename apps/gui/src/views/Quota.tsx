@@ -12,9 +12,9 @@ import type { TokenTotals } from "@bindings/TokenTotals";
 import { api, errorText } from "../api";
 import { DayColumns, RankBars, compact, dailySeries } from "../charts";
 import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../components";
-import { useHubData } from "../hub";
+import { onHubEvent, useHubData, usePlugins } from "../hub";
 import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
-import { prettyModel } from "../lib/models";
+import { prettyModel, providerLabel, regionLabel, vendorRegion } from "../lib/models";
 import { cursorMode, usesVariantReasoning } from "../lib/reasoning";
 import { EgressPicker } from "../egressPicks";
 import { useConnectionState } from "../lib/useConnection";
@@ -198,7 +198,14 @@ function AccountRow({
   const { account, status, at_risk: atRisk, egress_block: blocked } = quota;
   const [login, setLogin] = useState<LoginStarted>();
   const [error, setError] = useState<string>();
+  const [cancelling, setCancelling] = useState(false);
   const remove = useArmed();
+  const plugins = usePlugins();
+  // A discovered CLI only means the program is there; whether the account is signed in is
+  // `status`, never `cli.installed` (docs: Qoder CN regions).
+  const cli = plugins.data?.find((p) => p.name === account.provider)?.cli;
+  const cliMissing = !!cli && !cli.installed;
+  const region = vendorRegion(account.provider);
   const name = account.label || account.id;
   const plan = planLabel(status.plan);
   const credits = status.credits;
@@ -222,12 +229,39 @@ function AccountRow({
     wasLoggedIn.current = status.logged_in;
   }, [status.logged_in]);
 
+  // The sign-in runs on the hub machine: its end (done, cancelled, failed) arrives here.
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type === "account.login_finished" && e.data.id === account.id) {
+          setLogin(undefined);
+          setCancelling(false);
+          if (!e.data.ok) setError(e.data.message ?? "登录没有完成");
+          onChange();
+        }
+      }),
+    [account.id, onChange],
+  );
+
   async function startLogin() {
     setError(undefined);
     try {
       setLogin(await api.login(account.id));
     } catch (err) {
       setError(errorText(err));
+    }
+  }
+
+  async function cancelLogin() {
+    setCancelling(true);
+    setError(undefined);
+    try {
+      await api.cancelLogin(account.id);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setCancelling(false);
+      setLogin(undefined);
     }
   }
 
@@ -242,6 +276,7 @@ function AccountRow({
             <h3 className="account-name" title={name}>{name}</h3>
             <p className="account-meta">
               {vendorName(account.provider)}
+              {region && ` · ${regionLabel(region)}`}
               {account.codebuddy_site && ` · ${account.codebuddy_site === "china" ? "国内站" : "国际站"}`}
               {plan && ` · ${plan}`}
             </p>
@@ -291,8 +326,14 @@ function AccountRow({
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk}
-              title={atRisk ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停" : undefined}
+              disabled={!!atRisk || cliMissing}
+              title={
+                atRisk
+                  ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
+                  : cliMissing
+                    ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                    : undefined
+              }
             >
               {status.logged_in ? "重新登录" : "登录"}
             </button>
@@ -348,9 +389,16 @@ function AccountRow({
                   ，登录好后这里会自动变成已登录。
                 </>
               ) : (
-                <span title={login.command}>
-                  已在你的浏览器里打开授权页，完成授权后这里会自动变成已登录。
-                </span>
+                <div className="account-login-pending">
+                  <span title={login.command}>
+                    {region === "china"
+                      ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权；CrossAgents 不接收密码或令牌。"
+                      : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动变成已登录。"}
+                  </span>
+                  <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
+                    {cancelling ? "正在取消…" : "取消登录"}
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -591,6 +639,7 @@ function TokenUsage({ id }: { id: string }) {
 function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => void }) {
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
+  const plugins = usePlugins();
   const [provider, setProvider] = useState("");
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
@@ -600,10 +649,17 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [waiting, setWaiting] = useState<{ id: string; region: "china" | "international" | undefined }>();
   const chosen = provider || providers[0] || "";
   const sharedLogin = chosen === "antigravity";
-  const source = sharedLogin ? "local" : selectedSource;
+  const isQoderCn = chosen === "qoder-cn";
+  // Qoder CN and the international service need separate config directories, so CN is always
+  // its own login; copying a Codex/Claude login into it would be the wrong vendor anyway.
+  const source = sharedLogin ? "local" : isQoderCn ? (selectedSource === "local" ? "local" : "new") : selectedSource;
   const candidate = candidates?.find((c) => c.provider === chosen);
+  const cnCli = plugins.data?.find((p) => p.name === "qoder-cn")?.cli;
+  const cnCliMissing = isQoderCn && !!cnCli && !cnCli.installed;
+  const cnRemote = isQoderCn && isRemote;
 
   // The logins this machine has are only needed once copying is picked.
   useEffect(() => {
@@ -617,6 +673,16 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       live = false;
     };
   }, [source, candidates]);
+
+  // While waiting on the vendor page, close this form once the hub says the sign-in ended.
+  useEffect(() => {
+    if (!waiting) return;
+    return onHubEvent((e) => {
+      if (e.type !== "account.login_finished" || e.data.id !== waiting.id) return;
+      if (e.data.ok) onDone();
+      else setError(e.data.message ?? "登录没有完成");
+    });
+  }, [waiting, onDone]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -641,9 +707,16 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
         await api.deleteAccount(account.id);
         throw new Error("当前 hub 不支持独立站点登录；请同时更新 hub 和 GUI。此次未启动登录，刚登记的账号已撤回。");
       }
-      // A fresh login home starts logged out: open the login right away.
-      if (source === "new") {
+      // A fresh login home starts logged out: open the login right away. With the CN CLI
+      // missing there is nothing to start; the account's detail says how to install it.
+      if (source === "new" && !(isQoderCn && cnCliMissing)) {
         const started = await api.login(account.id);
+        if (started.local_browser) {
+          // The hub machine opens the vendor page itself; wait here for it to finish.
+          setWaiting({ id: account.id, region: vendorRegion(chosen) });
+          setBusy(false);
+          return;
+        }
         if (started.url) window.open(started.url, "_blank");
       }
       onDone();
@@ -652,6 +725,31 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
     } finally {
       setBusy(false);
     }
+  }
+
+  if (waiting) {
+    return (
+      <div className="card form">
+        <div className="notice">
+          {waiting.region === "china"
+            ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权。完成后账号会自动变成已登录。"
+            : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后账号会自动变成已登录。"}
+        </div>
+        <div className="row">
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => api.cancelLogin(waiting.id).then(onDone, (err) => setError(errorText(err)))}
+          >
+            取消登录
+          </button>
+          <button type="button" className="primary" onClick={onDone}>
+            完成
+          </button>
+        </div>
+        <ErrorBox error={error} />
+      </div>
+    );
   }
 
   return (
@@ -671,7 +769,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
             }}
           >
             {providers.map((p) => (
-              <option key={p}>{p}</option>
+              <option key={p} value={p}>{providerLabel(p)}</option>
             ))}
           </select>
         </Field>
@@ -682,17 +780,43 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
           <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="工作账号" />
         </Field>
       </div>
-      <div className="choice">
-        {!sharedLogin && <label>
-          <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（会打开浏览器登录）
-        </label>}
-        <label>
-          <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的登录（与本机共用）
-        </label>
-        {!sharedLogin && <label>
-          <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} /> 从本机登录复制一份到独立目录
-        </label>}
-      </div>
+      {isQoderCn ? (
+        <div className="choice">
+          <label>
+            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（Hub 所在电脑会打开 Qoder CN 授权页）
+          </label>
+          <label>
+            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的 Qoder CN 登录（与本机 CLI 共用）
+          </label>
+        </div>
+      ) : (
+        <div className="choice">
+          {!sharedLogin && <label>
+            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（会打开浏览器登录）
+          </label>}
+          <label>
+            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的登录（与本机共用）
+          </label>
+          {!sharedLogin && <label>
+            <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} /> 从本机登录复制一份到独立目录
+          </label>}
+        </div>
+      )}
+      {isQoderCn && (
+        <div className="notice">
+          Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。
+        </div>
+      )}
+      {cnRemote && (
+        <div className="notice">
+          当前是远程连接。Qoder CN 授权需要在本机（Hub 所在电脑）的桌面上完成，请到中心电脑上添加；这里只显示中心已有的账号。
+        </div>
+      )}
+      {cnCliMissing && (
+        <div className="notice">
+          本机没有检测到 Qoder CN CLI。可以先登记账号，再到「本机的 CLI」安装；装好后在账号详情里点「登录」。
+        </div>
+      )}
       {sharedLogin && <p className="muted small">Antigravity 的登录保存在系统钥匙串中，与本机 CLI 共用。添加后可点击「登录」或「重新登录」；重新登录会同时切换本机 CLI 使用的账号。</p>}
       {source === "copy" && (
         <div className="choice">
@@ -726,7 +850,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       )}
       <ErrorBox error={error} />
       <div className="row">
-        <button type="submit" className="primary" disabled={busy || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
+        <button type="submit" className="primary" disabled={busy || cnRemote || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
           添加
         </button>
         <button type="button" className="ghost" onClick={onDone}>

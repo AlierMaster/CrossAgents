@@ -1476,6 +1476,70 @@ export class MockBridge implements CrossAgentsBridge {
         });
       }
       if (p === "/v1/plugins/refresh") return this.refreshClis();
+      if (p === "/v1/accounts") {
+        const req = body as import("@bindings/CreateAccountRequest").CreateAccountRequest;
+        const id = req.id.trim();
+        if (s.quota.accounts.some((a) => a.account.id === id))
+          return json(409, { error: { code: "conflict", message: `account ${id} already exists` } });
+        const account: Account = {
+          codebuddy_site: req.codebuddy_site,
+          id,
+          provider: req.provider,
+          label: req.label || id,
+          home: `C:/Users/me/.crossagents/accounts/${id}`,
+          created_at: new Date().toISOString(),
+        };
+        s.quota.accounts = [
+          ...s.quota.accounts,
+          {
+            account,
+            status: {
+              logged_in: false,
+              auth_mode: null,
+              email: null,
+              plan: null,
+              subscription_until: null,
+              rate_limits: [],
+              limit_reached: false,
+              credits: null,
+              limits: [],
+              reset_credits: [],
+              source: null,
+              as_of: null,
+              note: null,
+            },
+            models: [],
+            agents: [],
+          },
+        ];
+        this.emit({ type: "account.created", data: { account } });
+        return json(201, account);
+      }
+      if ((m = p.match(/^\/v1\/accounts\/([^/]+)\/login$/))) {
+        const id = decodeURIComponent(m[1]);
+        const row = s.quota.accounts.find((a) => a.account.id === id);
+        if (!row) return notFound("account");
+        const cn = row.account.provider === "qoder-cn";
+        // The hub machine opens the vendor page itself for Qoder CN: no URL to the GUI.
+        this.emit({ type: "account.login_pending", data: { id, url: null } });
+        window.setTimeout(() => {
+          row.status = {
+            ...row.status,
+            logged_in: true,
+            auth_mode: cn ? "sso" : "oauth",
+            source: "live",
+            as_of: new Date().toISOString(),
+            note: null,
+          };
+          this.emit({ type: "account.login_finished", data: { id, ok: true, message: null } });
+          this.emit({ type: "account.quota_updated", data: { id } });
+        }, 1200);
+        return json(200, {
+          url: cn ? null : "https://example.com/login",
+          command: cn ? "Qoder CN CLI login" : "login",
+          ...(cn ? { local_browser: true } : {}),
+        });
+      }
       if (p === "/v1/accounts/import") {
         const req = body as ImportAccountRequest;
         if (!req.confirm)
@@ -1552,6 +1616,11 @@ export class MockBridge implements CrossAgentsBridge {
         // Idempotent: revoking a revoked device answers it unchanged (crates/hub/src/api.rs).
         if (!device.revoked_at) device.revoked_at = new Date().toISOString();
         return json(200, device);
+      }
+      if ((m = p.match(/^\/v1\/accounts\/([^/]+)\/login$/))) {
+        const id = decodeURIComponent(m[1]);
+        this.emit({ type: "account.login_finished", data: { id, ok: false, message: "Qoder CN sign-in cancelled" } });
+        return json(204);
       }
       if ((m = p.match(/^\/v1\/background\/reminders\/([^/]+)$/))) {
         const id = decodeURIComponent(m[1]);

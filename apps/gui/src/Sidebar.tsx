@@ -2003,12 +2003,13 @@ function Machine({
     const online = node?.online ?? false;
     const os = normalizeNodeOs(node?.os);
     const name = node?.name || machine.key;
-    const installed = (node?.plugins ?? []).filter((p) => p.installed).map((p) => p.name);
+    const installed = (node?.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
     const title = [
       node?.hostname && node.hostname !== name ? `${name} (${node.hostname})` : name,
       online ? "在线节点" : "离线节点",
       node?.os && node.os !== "unknown" ? (node.arch ? `${node.os}/${node.arch}` : node.os) : undefined,
-      installed.length ? `可用 CLI: ${installed.join(", ")}` : undefined,
+      // `installed` is only that the CLI was found; the account may still be signed out.
+      installed.length ? `已发现 CLI: ${installed.join(", ")}` : undefined,
       node?.default_cwd || undefined,
     ]
       .filter(Boolean)

@@ -395,6 +395,87 @@ export const SCENARIOS: Scenario[] = [
       { at: 800, act: () => document.querySelector(".card.form")?.scrollIntoView({ block: "start" }) },
     ] };
   } },
+  { key: "qoder-regions", label: "Qoder 双地区账号", hint: "国际站与中国站各一个账号，模型和节点按地区标注；添加账号里两个入口都在", build: () => {
+    const state = usageScene();
+    const base = state.plugins.find((p) => p.name === "claude")!;
+    const models = ["qwen3-coder-plus", "deepseek-v3.2"];
+    const intl: PluginInfo = {
+      ...base,
+      name: "qoder",
+      driver: "qoder-native",
+      capabilities: capabilitiesOf("qoder"),
+      models,
+      all_models: models,
+      efforts: [],
+      efforts_by_model: {},
+      cli: { ...base.cli!, installed: true, version: "1.1.103", below_minimum: false, verified: [], unverified: true },
+    };
+    const cn: PluginInfo = { ...intl, name: "qoder-cn" };
+    state.plugins = [...state.plugins.filter((p) => p.name !== "qoder" && p.name !== "qoder-cn"), intl, cn];
+    state.quota.providers = ["qoder", "qoder-cn"];
+    const template = state.quota.accounts[0];
+    const modelsOf = (ids: string[]) => ids.map((id) => ({ id, name: id, description: null, context_window: null }));
+    state.quota.accounts = [
+      {
+        ...template,
+        account: { ...template.account, id: "qoder-intl", provider: "qoder", label: "Qoder 国际站" },
+        status: { ...template.status, logged_in: true, plan: null, note: null, rate_limits: [], limits: [], limit_reached: false },
+        models: modelsOf(models),
+        agents: [],
+      },
+      {
+        ...template,
+        account: { ...template.account, id: "qoder-cn", provider: "qoder-cn", label: "Qoder 中国站" },
+        status: { ...template.status, logged_in: false, plan: null, note: "用企业邮箱/SSO 或管理员启用的 RAM 成员在 Qoder CN 页面完成授权", rate_limits: [], limits: [], limit_reached: false },
+        models: [],
+        agents: [],
+      },
+    ];
+    state.nodes = [
+      {
+        id: "local",
+        name: "中心电脑",
+        os: "windows",
+        arch: "x86_64",
+        hostname: "DESKTOP-LINK",
+        shell: "powershell",
+        default_cwd: REPO,
+        version: "0.3.7",
+        connected_at: ago(0),
+        local: true,
+        online: true,
+        // `installed` only means the CLI was found; the CN account above is still signed out.
+        plugins: [intl, cn].map((p) => ({
+          name: p.name,
+          installed: true,
+          driver: p.driver,
+          models: p.models,
+          efforts: p.efforts,
+          efforts_by_model: p.efforts_by_model,
+        })),
+      },
+    ];
+    return { state, route: "#/usage", script: [
+      { at: 400, act: () => [...document.querySelectorAll("button")].find((b) => b.textContent === "添加账号")?.click() },
+      { at: 800, act: () => {
+        const select = document.querySelector<HTMLSelectElement>(".card.form select");
+        if (!select) throw new Error("add account form missing");
+        const labels = [...select.options].map((o) => o.textContent);
+        if (!labels.includes("Qoder（国际站）") || !labels.includes("Qoder CN（中国站）")) throw new Error(`both Qoder regions should be offered: ${labels.join(", ")}`);
+        select.value = "qoder-cn";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      } },
+      { at: 1100, act: () => {
+        if (!document.body.textContent?.includes("中国站的独立服务")) throw new Error("Qoder CN guidance missing");
+        document.querySelector(".card.form")?.scrollIntoView({ block: "start" });
+      } },
+      { at: 1400, act: () => { location.hash = "#/settings/agents"; } },
+      { at: 1900, act: () => {
+        const text = document.body.textContent ?? "";
+        if (!text.includes("Qoder CN") || !text.includes("Qoder")) throw new Error("both Qoder regions should show in the CLI list");
+      } },
+    ] };
+  } },
   { key: "cursor-account", label: "Cursor 账号", hint: "登录后读状态、邮箱和模型；额度留空，显示暂无额度数据", build: () => {
     const state = usageScene();
     return { state, route: "#/usage", script: [
