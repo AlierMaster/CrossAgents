@@ -17,6 +17,7 @@ export interface LoadedMedia {
 
 const CHUNK_BYTES = 3 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 48;
+const MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const TEXT_PREVIEW_LIMIT = 512 * 1024;
 
 const cache = new Map<string, LoadedMedia>();
@@ -31,6 +32,12 @@ export function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function cachedBytes(): number {
+  let sum = 0;
+  for (const v of cache.values()) sum += v.size || v.blob.size;
+  return sum;
+}
+
 function storeCache(key: string, entry: LoadedMedia) {
   if (cache.has(key)) {
     const prev = cache.get(key)!;
@@ -38,7 +45,7 @@ function storeCache(key: string, entry: LoadedMedia) {
     cache.delete(key);
   }
   cache.set(key, entry);
-  while (cache.size > MAX_CACHE_ENTRIES) {
+  while (cache.size > MAX_CACHE_ENTRIES || (cache.size > 1 && cachedBytes() > MAX_CACHE_BYTES)) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey === undefined) break;
     const oldest = cache.get(oldestKey);

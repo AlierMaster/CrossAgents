@@ -114,6 +114,10 @@ export function MobileMediaCard({
 
   const pct =
     progress && progress.total > 0 ? Math.min(100, Math.round((progress.loaded / progress.total) * 100)) : undefined;
+  const progressText =
+    progress && progress.total > 0
+      ? ` ${pct}%（${formatBytes(Math.min(progress.loaded, progress.total))} / ${formatBytes(progress.total)}）`
+      : "…";
 
   if (mediaKind === "image") {
     if (loaded) {
@@ -186,7 +190,7 @@ export function MobileMediaCard({
         {loading && (
           <div className="m-media-status">
             <Loader2 size={13} className="spin" />
-            <span>加载音频{pct !== undefined ? ` ${pct}%` : "…"}</span>
+            <span>加载音频{progressText}</span>
             {pct !== undefined && (
               <span className="m-media-bar">
                 <span style={{ width: `${pct}%` }} />
@@ -241,7 +245,7 @@ export function MobileMediaCard({
         {loading && (
           <div className="m-media-status">
             <Loader2 size={13} className="spin" />
-            <span>加载视频{pct !== undefined ? ` ${pct}%` : "…"}</span>
+            <span>加载视频{progressText}</span>
             {pct !== undefined && (
               <span className="m-media-bar">
                 <span style={{ width: `${pct}%` }} />

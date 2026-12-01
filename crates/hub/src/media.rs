@@ -16,8 +16,10 @@ use base64::engine::general_purpose::STANDARD;
 use crossagents_api_types::{MediaContent, MediaKind};
 use crossagents_orchestrator::files::FileError;
 
-/// Maximum media/document size served through this endpoint (50 MiB).
-pub const MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum media/document size served through this endpoint (256 MiB).
+/// Served incrementally via `?offset=&limit=` chunks (bounded by [`MAX_CHUNK_BYTES`]) so raising
+/// this cap does not increase hub per-request memory usage.
+pub const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 /// Default max bytes returned in one unchunked request before callers paginate with `offset`.
 pub const DEFAULT_SINGLE_CHUNK_BYTES: u64 = 12 * 1024 * 1024;
 /// Hard cap for one chunk response (12 MiB raw ≈ 16 MiB base64).

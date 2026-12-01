@@ -1,4 +1,4 @@
-import { TransportError, type EventHandle, type HubTransport, type HttpReply } from "./transport";
+import { TransportError, type EventHandle, type HubTransport, type HttpReply, type RequestOptions } from "./transport";
 
 export const WEBRTC_CHANNEL_LABEL = "crossagents-rpc";
 
@@ -12,6 +12,9 @@ const ICE_GATHER_HARD_TIMEOUT_MS = 3600;
 const ICE_GATHER_SETTLE_MS = 650;
 const CHANNEL_OPEN_TIMEOUT_MS = 7000;
 const REQUEST_TIMEOUT_MS = 35_000;
+const MEDIA_RESPONSE_TIMEOUT_MS = 60_000;
+const LARGE_UPLOAD_RESPONSE_TIMEOUT_MS = 90_000;
+const BACKPRESSURE_STALL_TIMEOUT_MS = 25_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
 const KEEPALIVE_TIMEOUT_MS = 4500;
 const OUTBOUND_CHUNK_CHARS = 12_000;
@@ -30,7 +33,7 @@ export interface WebRtcInfo {
 interface PendingReq {
   resolve: (reply: HttpReply) => void;
   reject: (err: TransportError) => void;
-  timer: number;
+  timer: number | null;
   status?: number;
   chunks?: string[];
 }
@@ -391,7 +394,7 @@ export class WebRtcTransport implements HubTransport {
     }
     const err = new TransportError("transport", reason);
     for (const [, p] of this.pending) {
-      window.clearTimeout(p.timer);
+      if (p.timer !== null) window.clearTimeout(p.timer);
       p.reject(err);
     }
     this.pending.clear();
@@ -441,7 +444,7 @@ export class WebRtcTransport implements HubTransport {
         const entry = this.pending.get(frame.id);
         if (!entry) return;
         this.pending.delete(frame.id);
-        window.clearTimeout(entry.timer);
+        if (entry.timer !== null) window.clearTimeout(entry.timer);
         if (frame.s === 401) {
           entry.reject(new TransportError("unauthorized", "设备授权已失效或被中心吊销", 401));
         } else {
@@ -468,7 +471,7 @@ export class WebRtcTransport implements HubTransport {
         const entry = this.pending.get(frame.id);
         if (!entry) return;
         this.pending.delete(frame.id);
-        window.clearTimeout(entry.timer);
+        if (entry.timer !== null) window.clearTimeout(entry.timer);
         const status = entry.status ?? 200;
         const body = entry.chunks ? entry.chunks.join("") : "";
         if (status === 401) {
@@ -482,7 +485,7 @@ export class WebRtcTransport implements HubTransport {
         const entry = this.pending.get(frame.id);
         if (!entry) return;
         this.pending.delete(frame.id);
-        window.clearTimeout(entry.timer);
+        if (entry.timer !== null) window.clearTimeout(entry.timer);
         entry.reject(new TransportError(mapErrorCode(frame.c), frame.m));
         break;
       }
@@ -525,6 +528,10 @@ export class WebRtcTransport implements HubTransport {
     }
     if (this.dc.bufferedAmount > OUTBOUND_HIGH_WATER) {
       await new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          cleanup();
+          reject(new TransportError("transport", "P2P 发送通道停滞超时"));
+        }, BACKPRESSURE_STALL_TIMEOUT_MS);
         const onLow = () => {
           cleanup();
           resolve();
@@ -534,6 +541,7 @@ export class WebRtcTransport implements HubTransport {
           reject(new TransportError("transport", "P2P 通道在发送期间关闭"));
         };
         const cleanup = () => {
+          window.clearTimeout(timer);
           this.dc.removeEventListener("bufferedamountlow", onLow);
           this.dc.removeEventListener("close", onClose);
         };
@@ -571,23 +579,29 @@ export class WebRtcTransport implements HubTransport {
     });
   }
 
-  async request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<HttpReply> {
+  async request(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: RequestOptions,
+  ): Promise<HttpReply> {
     if (this.closed || this.dc.readyState !== "open") {
       throw new TransportError("transport", "P2P 通道未打开");
     }
     const id = this.nextId++;
     const bodyStr = body === undefined ? undefined : JSON.stringify(body);
+    const bodyLen = bodyStr?.length ?? 0;
 
+    // Register pending entry before sending so a fast response cannot race,
+    // but only start the response wait timer AFTER all outbound chunks finish uploading.
+    let pendingEntry!: PendingReq;
     const promise = new Promise<HttpReply>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.pending.delete(id);
-        reject(new TransportError("transport", `P2P 请求超时 (${method} ${path})`));
-      }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve, reject, timer });
+      pendingEntry = { resolve, reject, timer: null };
+      this.pending.set(id, pendingEntry);
     });
 
     try {
-      if (bodyStr === undefined || bodyStr.length <= OUTBOUND_CHUNK_CHARS) {
+      if (bodyStr === undefined || bodyLen <= OUTBOUND_CHUNK_CHARS) {
         await this.sendWithBackpressure(
           JSON.stringify(
             bodyStr === undefined
@@ -595,12 +609,20 @@ export class WebRtcTransport implements HubTransport {
               : { t: "req", id, m: method, p: path, b: bodyStr },
           ),
         );
+        if (bodyLen > 0) opts?.onProgress?.(bodyLen, bodyLen);
       } else {
+        opts?.onProgress?.(0, bodyLen);
         await this.sendWithBackpressure(JSON.stringify({ t: "req_s", id, m: method, p: path }));
-        for (let i = 0; i < bodyStr.length; i += OUTBOUND_CHUNK_CHARS) {
+        let lastReported = 0;
+        for (let i = 0; i < bodyLen; i += OUTBOUND_CHUNK_CHARS) {
+          const end = Math.min(i + OUTBOUND_CHUNK_CHARS, bodyLen);
           await this.sendWithBackpressure(
-            JSON.stringify({ t: "req_c", id, d: bodyStr.slice(i, i + OUTBOUND_CHUNK_CHARS) }),
+            JSON.stringify({ t: "req_c", id, d: bodyStr.slice(i, end) }),
           );
+          if (opts?.onProgress && (end === bodyLen || end - lastReported >= 128 * 1024)) {
+            lastReported = end;
+            opts.onProgress(end, bodyLen);
+          }
         }
         await this.sendWithBackpressure(JSON.stringify({ t: "req_e", id }));
       }
@@ -608,11 +630,31 @@ export class WebRtcTransport implements HubTransport {
       const entry = this.pending.get(id);
       if (entry) {
         this.pending.delete(id);
-        window.clearTimeout(entry.timer);
+        if (entry.timer !== null) window.clearTimeout(entry.timer);
       }
       throw err instanceof TransportError
         ? err
         : new TransportError("transport", err instanceof Error ? err.message : String(err));
+    }
+
+    // Start response wait timer only if the reply hasn't already arrived while sending.
+    if (this.pending.get(id) === pendingEntry) {
+      const responseTimeoutMs =
+        bodyLen > 256 * 1024
+          ? LARGE_UPLOAD_RESPONSE_TIMEOUT_MS
+          : path.includes("/files/media") || path.includes("/attachments/")
+            ? MEDIA_RESPONSE_TIMEOUT_MS
+            : REQUEST_TIMEOUT_MS;
+      pendingEntry.timer = window.setTimeout(() => {
+        if (this.pending.delete(id)) {
+          pendingEntry.reject(
+            new TransportError(
+              "transport",
+              `P2P 等待响应超时（${Math.round(responseTimeoutMs / 1000)}s，${method} ${path}）`,
+            ),
+          );
+        }
+      }, responseTimeoutMs);
     }
 
     return promise;

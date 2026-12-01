@@ -33,16 +33,18 @@ impl std::fmt::Display for SseError {
     }
 }
 
-/// Serializes an HTTP/1.1 request carrying CrossAgents Bearer authentication and client OS header.
-pub fn build_http1_request(
+/// Serializes only the HTTP/1.1 request line and headers (no body bytes copied), allowing
+/// large upload bodies to be streamed directly in chunks over QUIC without duplicating
+/// multi-megabyte buffers in browser WASM linear memory.
+pub fn build_http1_head(
     method: &str,
     path: &str,
     token: &str,
     client_os: &str,
-    body: Option<&str>,
+    body_len: Option<usize>,
     accept: Option<&str>,
 ) -> Vec<u8> {
-    let mut out = String::with_capacity(256 + body.map_or(0, str::len));
+    let mut out = String::with_capacity(256);
     out.push_str(method);
     out.push(' ');
     out.push_str(path);
@@ -65,15 +67,43 @@ pub fn build_http1_request(
         out.push_str("Accept-Encoding: gzip\r\n");
     }
     out.push_str("Connection: close\r\n");
-    if let Some(body) = body {
+    if let Some(len) = body_len {
         out.push_str("Content-Type: application/json\r\n");
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        out.push_str("\r\n");
-        out.push_str(body);
-    } else {
-        out.push_str("\r\n");
+        out.push_str(&format!("Content-Length: {len}\r\n"));
     }
+    out.push_str("\r\n");
     out.into_bytes()
+}
+
+/// Serializes an HTTP/1.1 request carrying CrossAgents Bearer authentication and client OS header.
+pub fn build_http1_request(
+    method: &str,
+    path: &str,
+    token: &str,
+    client_os: &str,
+    body: Option<&str>,
+    accept: Option<&str>,
+) -> Vec<u8> {
+    let mut bytes = build_http1_head(method, path, token, client_os, body.map(str::len), accept);
+    if let Some(body) = body {
+        bytes.extend_from_slice(body.as_bytes());
+    }
+    bytes
+}
+
+/// Chooses the response-wait timeout (in seconds) once the request headers/body have been sent.
+/// - Normal API requests fail fast in 25s.
+/// - Media/attachment chunk downloads get 60s for slow mobile relays.
+/// - Large uploads (>256 KiB) get 90s so the hub can finish draining QUIC buffers, decoding base64,
+///   hashing, and persisting up to 40 MiB of attachments to disk.
+pub fn response_timeout_secs(path: &str, body_len: usize) -> u64 {
+    if body_len > 256 * 1024 {
+        90
+    } else if path.contains("/files/media") || path.contains("/attachments/") {
+        60
+    } else {
+        25
+    }
 }
 
 struct ParsedHeaders {
@@ -499,5 +529,28 @@ mod tests {
         let res = read_http1_response(&wire[..]).await.unwrap();
         assert_eq!(res.status, 200);
         assert_eq!(res.body, payload);
+    }
+
+    #[test]
+    fn builds_head_without_body_and_scales_response_timeouts() {
+        let head = build_http1_head(
+            "POST",
+            "/v1/agents/a1/messages",
+            "cad_abc",
+            "ios",
+            Some(28_000_000),
+            None,
+        );
+        let text = String::from_utf8(head).unwrap();
+        assert!(text.starts_with("POST /v1/agents/a1/messages HTTP/1.1\r\n"));
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("Content-Length: 28000000\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+
+        assert_eq!(response_timeout_secs("/v1/agents", 0), 25);
+        assert_eq!(response_timeout_secs("/v1/agents/a1/messages", 1024), 25);
+        assert_eq!(response_timeout_secs("/v1/agents/a1/files/media?path=x", 0), 60);
+        assert_eq!(response_timeout_secs("/v1/agents/a1/attachments/abc", 0), 60);
+        assert_eq!(response_timeout_secs("/v1/agents/a1/messages", 512 * 1024), 90);
     }
 }
