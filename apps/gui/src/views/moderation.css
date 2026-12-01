@@ -2,7 +2,7 @@
 
 .moderation-bar {
   max-width: 780px;
-  width: calc(100% - 48px);
+  width: calc(100% - var(--pane-gutter) * 2);
   margin: 0 auto 8px;
   padding: 10px 14px;
   border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);

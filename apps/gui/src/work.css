@@ -384,7 +384,7 @@
 /* The same chevron as the other folds, not the browser's text triangle, and room around it. */
 
 .app .session-work-context {
-  padding: 8px 20px 6px;
+  padding: 6px 20px 2px;
 }
 .app .session-work-context summary {
   display: inline-flex;
