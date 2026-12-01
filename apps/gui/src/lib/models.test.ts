@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentNameFor, chatNameFor, chatTitle, effortLabel, effortLevels, effortOf, groupModels, modelFamily, onlyModels, prettyModel, shortModelLabel, switchModels, vendorLabel, workerModelFor } from "./models.ts";
+import { agentNameFor, chatNameFor, chatTitle, effortLabel, effortLevels, effortOf, groupModels, modelFamily, onlyModels, prettyModel, providerLabel, regionLabel, shortModelLabel, switchModels, vendorLabel, vendorRegion, workerModelFor } from "./models.ts";
 
 test("models fall into their family, whatever gateway prefix they carry", () => {
   const family = (m: string) => modelFamily(m).key;
@@ -51,6 +51,20 @@ test("model ids read like names", () => {
   assert.equal(prettyModel("gpt-5-mini"), "GPT-5 Mini");
   assert.equal(prettyModel("opus"), "Opus");
   assert.equal(vendorLabel("codex"), "Codex");
+});
+
+test("Qoder CN is its own service, separate from the international one", () => {
+  // Two plugins, one driver: the plugin name is what routes to each region.
+  assert.equal(vendorLabel("qoder"), "Qoder");
+  assert.equal(vendorLabel("qoder-cn"), "Qoder CN");
+  assert.equal(vendorRegion("qoder"), "international");
+  assert.equal(vendorRegion("qoder-cn"), "china");
+  assert.equal(vendorRegion("claude"), undefined);
+  assert.equal(regionLabel("china"), "中国站");
+  assert.equal(regionLabel("international"), "国际站");
+  assert.equal(providerLabel("qoder"), "Qoder（国际站）");
+  assert.equal(providerLabel("qoder-cn"), "Qoder CN（中国站）");
+  assert.equal(providerLabel("claude"), "Claude");
 });
 
 test("workers get the cheap sibling when there is one", () => {

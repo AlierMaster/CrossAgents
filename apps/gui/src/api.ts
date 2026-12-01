@@ -630,6 +630,8 @@ export const api = {
   accountUsage: (id: string, by: AccountUsageGroup) =>
     request<AccountUsageResponse>("GET", `/v1/accounts/${enc(id)}/usage?by=${by}`),
   login: (id: string) => request<LoginStarted>("POST", `/v1/accounts/${enc(id)}/login`),
+  /** Stops a sign-in this desktop started on the hub machine (Qoder CN opens its page locally). */
+  cancelLogin: (id: string) => request<void>("DELETE", `/v1/accounts/${enc(id)}/login`),
   setAccountEgress: (id: string, req: SetAccountEgressRequest) =>
     request<Account>("POST", `/v1/accounts/${enc(id)}/egress`, req),
   egressCandidates: () => request<EgressCandidatesResponse>("GET", "/v1/egress/candidates"),

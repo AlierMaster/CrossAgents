@@ -96,7 +96,7 @@ const CAPS: Record<DriverKind, Capabilities> = {
 
 export const capabilitiesOf = (plugin: string): Capabilities => CAPS[driverOf(plugin)];
 export const driverOf = (plugin: string): DriverKind =>
-  plugin === "codex" ? "codex-native" : plugin === "claude" ? "claude-native" : plugin === "codebuddy" ? "codebuddy-native" : plugin === "with" ? "with-native" : plugin === "cursor" ? "cursor-native" : plugin === "gemini" ? "gemini-native" : plugin === "antigravity" ? "antigravity-native" : plugin === "qoder" ? "qoder-native" : "acp-generic";
+  plugin === "codex" ? "codex-native" : plugin === "claude" ? "claude-native" : plugin === "codebuddy" ? "codebuddy-native" : plugin === "with" ? "with-native" : plugin === "cursor" ? "cursor-native" : plugin === "gemini" ? "gemini-native" : plugin === "antigravity" ? "antigravity-native" : plugin === "qoder" || plugin === "qoder-cn" ? "qoder-native" : "acp-generic";
 
 type AgentInit = {
   name: string;

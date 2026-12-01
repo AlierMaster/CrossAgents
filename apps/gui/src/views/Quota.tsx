@@ -12,9 +12,9 @@ import type { TokenTotals } from "@bindings/TokenTotals";
 import { api, errorText } from "../api";
 import { DayColumns, RankBars, compact, dailySeries } from "../charts";
 import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../components";
-import { useHubData } from "../hub";
+import { onHubEvent, useHubData, usePlugins } from "../hub";
 import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
-import { prettyModel } from "../lib/models";
+import { prettyModel, providerLabel, regionLabel, vendorRegion } from "../lib/models";
 import { cursorMode, usesVariantReasoning } from "../lib/reasoning";
 import { EgressPicker } from "../egressPicks";
 import { useConnectionState } from "../lib/useConnection";
@@ -69,6 +69,21 @@ export function QuotaSection() {
   const [meterMode, setMeterMode] = useState<MeterMode>("remain");
   const [statusFilter, setStatusFilter] = useState<AccountHealth | "all">("all");
   const [vendorFilter, setVendorFilter] = useState("all");
+  // Accounts whose sign-in is running on the hub, tracked from before their row exists: the
+  // add form starts a login for an account the list only picks up a moment later, and the row
+  // must not offer to start a second one (the hub answers `already running`).
+  const [signingIn, setSigningIn] = useState<string[]>([]);
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type === "account.login_pending") {
+          setSigningIn((ids) => (ids.includes(e.data.id) ? ids : [...ids, e.data.id]));
+        } else if (e.type === "account.login_finished") {
+          setSigningIn((ids) => ids.filter((id) => id !== e.data.id));
+        }
+      }),
+    [],
+  );
   const accounts = quota.data?.accounts ?? [];
   const vendors = [...new Set(accounts.map(({ account }) => account.provider))];
   const vendor = vendors.includes(vendorFilter) ? vendorFilter : "all";
@@ -127,6 +142,7 @@ export function QuotaSection() {
                   color={seriesColor(accounts.indexOf(a))}
                   meterMode={meterMode}
                   open={open === a.account.id}
+                  signingIn={signingIn.includes(a.account.id)}
                   onToggle={() => setOpen(open === a.account.id ? undefined : a.account.id)}
                   onChange={quota.reload}
                 />
@@ -185,6 +201,7 @@ function AccountRow({
   color,
   meterMode,
   open,
+  signingIn,
   onToggle,
   onChange,
 }: {
@@ -192,13 +209,25 @@ function AccountRow({
   color: string;
   meterMode: MeterMode;
   open: boolean;
+  signingIn: boolean;
   onToggle: () => void;
   onChange: () => void;
 }) {
   const { account, status, at_risk: atRisk, egress_block: blocked } = quota;
   const [login, setLogin] = useState<LoginStarted>();
   const [error, setError] = useState<string>();
+  const [cancelling, setCancelling] = useState(false);
   const remove = useArmed();
+  const plugins = usePlugins();
+  const connection = useConnectionState();
+  // A discovered CLI only means the program is there; whether the account is signed in is
+  // `status`, never `cli.installed` (docs: Qoder CN regions).
+  const cli = plugins.data?.find((p) => p.name === account.provider)?.cli;
+  const cliMissing = !!cli && !cli.installed;
+  const region = vendorRegion(account.provider);
+  // Qoder CN signs in on the hub machine only, and only once its CLI is installed.
+  const cnLocalOnly = region === "china";
+  const remoteCn = cnLocalOnly && connection?.mode === "remote";
   const name = account.label || account.id;
   const plan = planLabel(status.plan);
   const credits = status.credits;
@@ -216,18 +245,77 @@ function AccountRow({
     : status.limit_reached ? "已达限额" : health === "danger" ? "快用完" : health === "warn" ? "偏紧" : undefined;
   const detailId = `quota-detail-${account.id}`;
 
+  // 1 while a sign-in this row started is in flight, else 0. The hub can publish
+  // `login_finished` before the POST answer comes back (a CLI that fails at once, or one
+  // already signed in); the finished handler clears this flag so the late answer cannot put
+  // the waiting card back.
+  const attempt = useRef(0);
+  const cancelRequested = useRef(false);
+  // The POST that starts a sign-in, before its answer arrives: a second click must not start
+  // another one (the hub would answer `already running`) and steal this row's attempt flag.
+  const [starting, setStarting] = useState(false);
+  // A Qoder CN sign-in is already under way for this account (started here, or by the add
+  // form): starting another is refused by the hub, so the button waits instead.
+  const cnSigningIn = cnLocalOnly && (starting || !!login || signingIn);
+
   const wasLoggedIn = useRef(status.logged_in);
   useEffect(() => {
     if (status.logged_in && !wasLoggedIn.current) setLogin(undefined);
     wasLoggedIn.current = status.logged_in;
   }, [status.logged_in]);
 
+  // The sign-in runs on the hub machine: its end (done, cancelled, failed) arrives here.
+  // Only a sign-in this row started counts; another window or the add form may own the event.
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type !== "account.login_finished" || e.data.id !== account.id) return;
+        if (attempt.current === 0) return;
+        attempt.current = 0;
+        setLogin(undefined);
+        setCancelling(false);
+        if (!e.data.ok && !cancelRequested.current) setError(e.data.message ?? "登录没有完成，可以重试。");
+        cancelRequested.current = false;
+        onChange();
+      }),
+    [account.id, onChange],
+  );
+
   async function startLogin() {
+    // A second request would race the first for this row's attempt flag.
+    if (attempt.current !== 0) return;
     setError(undefined);
+    cancelRequested.current = false;
+    attempt.current = 1;
+    setStarting(true);
     try {
-      setLogin(await api.login(account.id));
+      const started = await api.login(account.id);
+      // A finish already arrived for this attempt: leave the card down.
+      if (attempt.current === 1) setLogin(started);
     } catch (err) {
+      if (attempt.current === 1) {
+        attempt.current = 0;
+        setError(errorText(err));
+      }
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function cancelLogin() {
+    setCancelling(true);
+    setError(undefined);
+    cancelRequested.current = true;
+    try {
+      await api.cancelLogin(account.id);
+      // The hub then publishes `login_finished`; the listener above clears the card.
+      setLogin(undefined);
+    } catch (err) {
+      // Keep the waiting card up so the person can cancel again.
+      cancelRequested.current = false;
       setError(errorText(err));
+    } finally {
+      setCancelling(false);
     }
   }
 
@@ -242,6 +330,7 @@ function AccountRow({
             <h3 className="account-name" title={name}>{name}</h3>
             <p className="account-meta">
               {vendorName(account.provider)}
+              {region && ` · ${regionLabel(region)}`}
               {account.codebuddy_site && ` · ${account.codebuddy_site === "china" ? "国内站" : "国际站"}`}
               {plan && ` · ${plan}`}
             </p>
@@ -291,8 +380,18 @@ function AccountRow({
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk}
-              title={atRisk ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停" : undefined}
+              disabled={!!atRisk || remoteCn || (cnLocalOnly && cliMissing) || cnSigningIn}
+              title={
+                atRisk
+                  ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
+                  : remoteCn
+                    ? "Qoder CN 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录"
+                    : cnLocalOnly && cliMissing
+                      ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                      : cnSigningIn
+                        ? "Qoder CN 授权正在进行：请在厂商页面上完成，或先取消当前授权"
+                        : undefined
+              }
             >
               {status.logged_in ? "重新登录" : "登录"}
             </button>
@@ -325,6 +424,16 @@ function AccountRow({
               <span className="account-alert-hint">确认前不会用这个出口启动会话。在通知里选「允许」，再重新启动就能解开。</span>
             </div>
           )}
+          {remoteCn && (
+            <div className="notice">
+              当前是远程连接。Qoder CN 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
+            </div>
+          )}
+          {cnLocalOnly && !remoteCn && signingIn && !login && (
+            <div className="notice">
+              这个账号的 Qoder CN 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
+            </div>
+          )}
 
           {login && (
             <div className="notice">
@@ -348,9 +457,16 @@ function AccountRow({
                   ，登录好后这里会自动变成已登录。
                 </>
               ) : (
-                <span title={login.command}>
-                  已在你的浏览器里打开授权页，完成授权后这里会自动变成已登录。
-                </span>
+                <div className="account-login-pending">
+                  <span title={login.command}>
+                    {region === "china"
+                      ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权；CrossAgents 不接收密码或令牌。"
+                      : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动变成已登录。"}
+                  </span>
+                  <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
+                    {cancelling ? "正在取消…" : "取消登录"}
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -588,9 +704,12 @@ function TokenUsage({ id }: { id: string }) {
   );
 }
 
+type LoginWait = { id: string; region: "china" | "international" | undefined };
+
 function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => void }) {
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
+  const plugins = usePlugins();
   const [provider, setProvider] = useState("");
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
@@ -600,10 +719,27 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  // A waiting sign-in, or the fixed reason it failed (so the person can go retry in the detail).
+  const [waiting, setWaiting] = useState<LoginWait>();
+  const [failed, setFailed] = useState<string>();
+  // Track the account from before the login starts: the hub can publish `login_finished` ahead
+  // of the POST answer, and the late answer must not reopen the waiting card.
+  const waitRef = useRef<LoginWait | null>(null);
+  const waitDone = useRef(false);
+  const cancelRequested = useRef(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   const chosen = provider || providers[0] || "";
   const sharedLogin = chosen === "antigravity";
-  const source = sharedLogin ? "local" : selectedSource;
+  const isQoderCn = chosen === "qoder-cn";
+  // Qoder CN and the international service need separate config directories, so CN is always
+  // its own login; copying a Codex/Claude login into it would be the wrong vendor anyway.
+  const source = sharedLogin ? "local" : isQoderCn ? (selectedSource === "local" ? "local" : "new") : selectedSource;
   const candidate = candidates?.find((c) => c.provider === chosen);
+  const cnCli = plugins.data?.find((p) => p.name === "qoder-cn")?.cli;
+  const cnCliMissing = isQoderCn && !!cnCli && !cnCli.installed;
+  const cnRemote = isQoderCn && isRemote;
 
   // The logins this machine has are only needed once copying is picked.
   useEffect(() => {
@@ -617,6 +753,49 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       live = false;
     };
   }, [source, candidates]);
+
+  // Listen from before a login starts, not after the POST answers: the hub can publish
+  // `login_finished` first (a CLI that fails at once, or one already signed in).
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type !== "account.login_finished") return;
+        const w = waitRef.current;
+        if (!w || e.data.id !== w.id) return;
+        waitDone.current = true;
+        waitRef.current = null;
+        if (e.data.ok || cancelRequested.current) {
+          // Signed in, or cancelled by the person: the account stays, close the form.
+          cancelRequested.current = false;
+          onDoneRef.current();
+          return;
+        }
+        cancelRequested.current = false;
+        // A real failure: leave the waiting card and say why, so the detail can retry.
+        setWaiting(undefined);
+        setFailed(e.data.message ? `Qoder CN 授权没有完成：${e.data.message}` : "Qoder CN 授权没有完成，请到账号详情重新登录。");
+      }),
+    [],
+  );
+
+  async function cancelWait() {
+    const w = waitRef.current;
+    if (!w) return;
+    setCancelling(true);
+    setError(undefined);
+    cancelRequested.current = true;
+    try {
+      await api.cancelLogin(w.id);
+      // The hub answers with `login_finished`; the listener closes the card. If it never
+      // arrives, stay put so the person can try again.
+    } catch (err) {
+      // Keep waiting: cancelling again is the retry.
+      cancelRequested.current = false;
+      setError(errorText(err));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -641,9 +820,30 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
         await api.deleteAccount(account.id);
         throw new Error("当前 hub 不支持独立站点登录；请同时更新 hub 和 GUI。此次未启动登录，刚登记的账号已撤回。");
       }
-      // A fresh login home starts logged out: open the login right away.
-      if (source === "new") {
-        const started = await api.login(account.id);
+      // A fresh login home starts logged out: open the login right away. With the CN CLI
+      // missing there is nothing to start; the account's detail says how to install it.
+      if (source === "new" && !(isQoderCn && cnCliMissing)) {
+        // Track this account before asking the hub to start: the finish may beat the answer.
+        const tracked: LoginWait = { id: account.id, region: vendorRegion(chosen) };
+        waitRef.current = tracked;
+        waitDone.current = false;
+        cancelRequested.current = false;
+        let started: LoginStarted;
+        try {
+          started = await api.login(account.id);
+        } catch (err) {
+          waitRef.current = null;
+          throw err;
+        }
+        // The listener already handled an early finish (closed the form or showed the reason).
+        if (waitDone.current) return;
+        if (started.local_browser) {
+          // The hub machine opens the vendor page itself; wait here for it to finish.
+          setWaiting(tracked);
+          setBusy(false);
+          return;
+        }
+        waitRef.current = null;
         if (started.url) window.open(started.url, "_blank");
       }
       onDone();
@@ -652,6 +852,38 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
     } finally {
       setBusy(false);
     }
+  }
+
+  if (waiting) {
+    return (
+      <div className="card form">
+        <div className="notice">
+          {waiting.region === "china"
+            ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权。完成后这里会自动关闭。"
+            : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动关闭。"}
+        </div>
+        <div className="row">
+          <button type="button" className="ghost" onClick={cancelWait} disabled={cancelling}>
+            {cancelling ? "正在取消…" : "取消登录"}
+          </button>
+        </div>
+        <ErrorBox error={error} />
+      </div>
+    );
+  }
+
+  if (failed) {
+    return (
+      <div className="card form">
+        <div className="notice">{failed}</div>
+        <div className="row">
+          <button type="button" className="primary" onClick={() => { waitRef.current = null; onDone(); }}>
+            关闭，到账号详情重试
+          </button>
+        </div>
+        <ErrorBox error={error} />
+      </div>
+    );
   }
 
   return (
@@ -671,7 +903,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
             }}
           >
             {providers.map((p) => (
-              <option key={p}>{p}</option>
+              <option key={p} value={p}>{providerLabel(p)}</option>
             ))}
           </select>
         </Field>
@@ -682,17 +914,43 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
           <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="工作账号" />
         </Field>
       </div>
-      <div className="choice">
-        {!sharedLogin && <label>
-          <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（会打开浏览器登录）
-        </label>}
-        <label>
-          <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的登录（与本机共用）
-        </label>
-        {!sharedLogin && <label>
-          <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} /> 从本机登录复制一份到独立目录
-        </label>}
-      </div>
+      {isQoderCn ? (
+        <div className="choice">
+          <label>
+            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（Hub 所在电脑会打开 Qoder CN 授权页）
+          </label>
+          <label>
+            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的 Qoder CN 登录（与本机 CLI 共用）
+          </label>
+        </div>
+      ) : (
+        <div className="choice">
+          {!sharedLogin && <label>
+            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（会打开浏览器登录）
+          </label>}
+          <label>
+            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的登录（与本机共用）
+          </label>
+          {!sharedLogin && <label>
+            <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} /> 从本机登录复制一份到独立目录
+          </label>}
+        </div>
+      )}
+      {isQoderCn && (
+        <div className="notice">
+          Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。
+        </div>
+      )}
+      {cnRemote && (
+        <div className="notice">
+          当前是远程连接。Qoder CN 授权需要在本机（Hub 所在电脑）的桌面上完成，请到中心电脑上添加；这里只显示中心已有的账号。
+        </div>
+      )}
+      {cnCliMissing && (
+        <div className="notice">
+          本机没有检测到 Qoder CN CLI。可以先登记账号，再到「本机的 CLI」安装；装好后在账号详情里点「登录」。
+        </div>
+      )}
       {sharedLogin && <p className="muted small">Antigravity 的登录保存在系统钥匙串中，与本机 CLI 共用。添加后可点击「登录」或「重新登录」；重新登录会同时切换本机 CLI 使用的账号。</p>}
       {source === "copy" && (
         <div className="choice">
@@ -726,7 +984,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       )}
       <ErrorBox error={error} />
       <div className="row">
-        <button type="submit" className="primary" disabled={busy || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
+        <button type="submit" className="primary" disabled={busy || cnRemote || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
           添加
         </button>
         <button type="button" className="ghost" onClick={onDone}>

@@ -10,7 +10,7 @@ import type { RunDetail } from "@bindings/RunDetail";
 import type { TranscriptUsage } from "@bindings/TranscriptUsage";
 import { Avatar, Dot, Icon, VendorMark, agentTone, displayName, sessionHref, statusLabel } from "./components";
 import { ContextUsageButton } from "./contextusage";
-import { effortLabel, effortOf } from "./lib/models";
+import { effortLabel, effortOf, vendorLabel } from "./lib/models";
 import { taskState } from "./lib/taskState";
 import { openTool } from "./panes";
 import { StateWord } from "./parts";
@@ -221,7 +221,7 @@ export function InfoRail({
             <a key={a.id} className="rail-line link" href={sessionHref(a)} title={`${displayName(a)} · ${a.plugin}${a.model ? " · " + a.model : ""} · ${statusLabel(a.status)}`}>
               <Avatar agent={a} size={16} />
               <span className="rail-main">
-                {displayName(a)} <span className="rail-dim">{a.model ?? a.plugin}</span>
+                {displayName(a)} <span className="rail-dim">{a.model ?? vendorLabel(a.plugin)}</span>
               </span>
               <Dot tone={agentTone(a.status)} title={statusLabel(a.status)} />
             </a>

@@ -746,13 +746,13 @@ export function HomeView({
             kind: "item",
             key: "node:local",
             label: centreLabel,
-            sub: `中心 · 在线${localNode?.plugins?.filter((p) => p.installed).length ? ` · ${localNode.plugins.filter((p) => p.installed).map((p) => p.name).join(" / ")}` : ""}`,
+            sub: `中心 · 在线${localNode?.plugins?.filter((p) => p.installed).length ? ` · ${localNode.plugins.filter((p) => p.installed).map((p) => vendorLabel(p.name)).join(" / ")}` : ""}`,
             icon: <OsIcon os={normalizeNodeOs(localNode?.os)} size={14} />,
             on: !isRemoteNode,
             onPick: () => switchTargetNode(""),
           },
           ...remoteNodes.map((n): MenuItem => {
-            const installed = (n.plugins ?? []).filter((p) => p.installed).map((p) => p.name);
+            const installed = (n.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
             return {
               kind: "item",
               key: `node:${n.id}`,
