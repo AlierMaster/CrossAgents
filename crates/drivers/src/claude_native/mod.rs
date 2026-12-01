@@ -216,10 +216,13 @@ impl Driver for ClaudeNativeDriver {
         turn_running: bool,
         spec: SessionSpec,
     ) -> Result<Option<Box<dyn DriverSession>>, CoreError> {
+        let command = self.command_for(spec.command.as_deref());
+        if self.flavor.is_qoder() {
+            crate::qoder_native::validate_command(self.flavor, &command)?;
+        }
         let Some(launched) = launch::adopt(&owner_of(self.flavor, session_id)).await else {
             return Ok(None);
         };
-        let command = self.command_for(spec.command.as_deref());
         Ok(Some(Box::new(ClaudeSession::adopt(
             launched?,
             session_id.to_owned(),

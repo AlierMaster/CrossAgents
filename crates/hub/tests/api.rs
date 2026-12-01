@@ -412,6 +412,16 @@ if (args.includes("--version")) {
       : method === "session/new" ? {sessionId: "mock-acp-session"} : {};
     console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
   }
+} else if (args.includes("--output-format")) {
+  fs.appendFileSync(new URL("./acp.jsonl", import.meta.url),
+    JSON.stringify(process.env.QODERCN_CONFIG_DIR ?? process.env.QODER_CONFIG_DIR) + "\n");
+  for await (const line of readline.createInterface({input: process.stdin})) {
+    const frame = JSON.parse(line);
+    if (frame.type === "control_request") {
+      console.log(JSON.stringify({type: "control_response",
+        response: {subtype: "success", request_id: frame.request_id, response: {}}}));
+    }
+  }
 }
 "#;
 
@@ -600,99 +610,234 @@ async fn qoder_acp_validates_the_effective_cli_region_before_launch() {
             "--acp".into(),
         ]
     };
+    let script_command = |name: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, "void import('./acp.mjs');").unwrap();
+        vec!["node".into(), file.display().to_string()]
+    };
+    let npm_shim = |name: &str| {
+        let file = dir.path().join(if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.into()
+        });
+        #[cfg(windows)]
+        std::fs::write(&file, "@node \"%~dp0acp.mjs\" %*\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(
+                &file,
+                "#!/bin/sh\nexec node \"$(dirname \"$0\")/acp.mjs\" \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(&file)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1.1.103");
+        file.display().to_string()
+    };
+    let append = |mut command: Vec<String>, args: &[&str]| {
+        command.extend(args.iter().map(|arg| (*arg).to_owned()));
+        command
+    };
     let cn = make_command("qodercn");
-    let legacy_cn = make_command("qoderclicn");
     let intl = make_command("qodercli");
-    let intl_home = crossagents_drivers::qoder_native::default_home().unwrap();
-    let mut expected_launches = 0;
-    for (default, cases) in [
-        (&cn, [("cn-default", None), ("intl-override", Some(&intl))]),
-        (
-            &legacy_cn,
-            [("legacy-default", None), ("intl-override", Some(&intl))],
-        ),
-        (
-            &intl,
-            [
-                ("cn-override", Some(&cn)),
-                ("legacy-override", Some(&legacy_cn)),
+    let intl_alias = make_command("qoder");
+    let npx = npm_shim("npx");
+    let npm = npm_shim("npm");
+    let cn_dispatch = script_command("qodercn-npm-dispatcher.cjs");
+    let intl_dispatch = script_command("qoder-npm-dispatcher.cjs");
+    let cn_npm = vec![
+        npx.clone(),
+        "-y".into(),
+        "@qodercn-ai/qoderclicn@1.1.103".into(),
+    ];
+    let intl_npm = vec![
+        npm.clone(),
+        "exec".into(),
+        "--yes".into(),
+        "--".into(),
+        "@qoder-ai/qodercli@1.1.103".into(),
+    ];
+    let cn_acp_commands = [
+        cn.clone(),
+        make_command("qoderclicn"),
+        append(cn_dispatch.clone(), &["--acp"]),
+        append(cn_npm.clone(), &["--acp"]),
+        append(
+            vec![npm],
+            &[
+                "x",
+                "--package",
+                "@qodercn-ai/qoderclicn",
+                "--",
+                "qodercn",
+                "--acp",
             ],
         ),
-    ] {
-        let t = TestHub::start_with(|config| {
-            config.detect_accounts = false;
-            config.plugins.insert(
-                "qoder".into(),
-                crossagents_plugins::PluginConfig {
-                    command: default.clone(),
-                    native_command: intl[..2].to_vec(),
-                    ..Default::default()
-                },
+    ];
+    let intl_acp_commands = [
+        intl.clone(),
+        append(intl_dispatch.clone(), &["--acp"]),
+        append(intl_npm.clone(), &["--acp"]),
+    ];
+    let intl_home = crossagents_drivers::qoder_native::default_home().unwrap();
+    let cn_home = crossagents_drivers::qoder_native::default_home_for(
+        crossagents_drivers::claude_native::wire::Flavor::QoderCn,
+    )
+    .unwrap();
+
+    let run = async |hub: &TestHub,
+                     name: &str,
+                     plugin: &str,
+                     command: Option<&Vec<String>>,
+                     expected_home: Option<&Path>| {
+        let before = std::fs::read_to_string(&acp_log).unwrap_or_default();
+        let driver = if plugin == "qoder" {
+            "acp-generic"
+        } else {
+            "qoder-native"
+        };
+        let agent: Agent = hub
+            .post("/v1/agents")
+            .json(&json!({"name": name, "plugin": plugin, "driver": driver,
+                "cwd": dir.path(), "config": {"command": command, "proxy": "direct"}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let start = format!("/v1/agents/{}/start", agent.id);
+        let response = hub.post(&start).send().await.unwrap();
+        if let Some(home) = expected_home {
+            let status = response.status();
+            assert!(
+                status.is_success(),
+                "{name}: {status} {}",
+                response.text().await.unwrap()
             );
-        })
-        .await;
-        for (name, command) in cases {
-            let previous_launches = std::fs::read(&acp_log).unwrap_or_default();
-            let agent: Agent = t
-                .post("/v1/agents")
-                .json(
-                    &json!({"name": name, "plugin": "qoder", "driver": "acp-generic",
-                    "cwd": dir.path(), "config": {"command": command, "proxy": "direct"}}),
-                )
+            hub.post(&format!("/v1/agents/{}/stop", agent.id))
                 .send()
                 .await
                 .unwrap()
                 .error_for_status()
-                .unwrap()
-                .json()
-                .await
                 .unwrap();
-            let endpoint = format!("/v1/agents/{}", agent.id);
-            let response = t.post(&format!("{endpoint}/start")).send().await.unwrap();
-            if name == "intl-override" {
-                response.error_for_status().unwrap();
-                t.post(&format!("{endpoint}/stop"))
-                    .send()
-                    .await
+            let after = std::fs::read_to_string(&acp_log).unwrap();
+            let new_lines = after.strip_prefix(&before).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(new_lines).unwrap(),
+                json!(home)
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{name}");
+            let error: Value = response.json().await.unwrap();
+            assert!(
+                error["error"]["message"]
+                    .as_str()
                     .unwrap()
-                    .error_for_status()
-                    .unwrap();
-                let resume: crossagents_api_types::ResumeCommandResponse = t
-                    .get(&format!("{endpoint}/resume-command"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                assert!(resume.command.is_none());
-                let observed: Vec<Value> = std::fs::read_to_string(&acp_log)
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                expected_launches += 1;
-                assert_eq!(observed, vec![json!(intl_home); expected_launches]);
-            } else {
-                assert_eq!(response.status(), StatusCode::CONFLICT);
-                let error: Value = response.json().await.unwrap();
-                assert!(
-                    error["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("Qoder CLI executable belongs to the other region")
-                );
-                assert_eq!(
-                    std::fs::read(&acp_log).unwrap_or_default(),
-                    previous_launches
-                );
-            }
+                    .contains("Qoder CLI executable belongs to the other region"),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&acp_log).unwrap_or_default(),
+                before,
+                "{name}"
+            );
         }
-        t.hub.shutdown();
-        t.hub.wait().await.unwrap();
+    };
+    let configure = |config: &mut HubConfig, acp: &Vec<String>| {
+        config.detect_accounts = false;
+        config.plugins.insert(
+            "qoder".into(),
+            crossagents_plugins::PluginConfig {
+                command: acp.clone(),
+                native_command: intl_dispatch.clone(),
+                ..Default::default()
+            },
+        );
+        config.plugins.insert(
+            "qoder-cn".into(),
+            crossagents_plugins::PluginConfig {
+                native_command: cn_dispatch.clone(),
+                ..Default::default()
+            },
+        );
+    };
+    for command in &cn_acp_commands {
+        let hub = TestHub::start_with(|config| configure(config, command)).await;
+        run(&hub, "cn-default", "qoder", None, None).await;
+        run(
+            &hub,
+            "intl-override",
+            "qoder",
+            Some(&intl),
+            Some(&intl_home),
+        )
+        .await;
+        hub.hub.shutdown();
+        hub.hub.wait().await.unwrap();
     }
+
+    let hub = TestHub::start_with(|config| {
+        configure(config, &intl);
+        // A native plugin default must pass the same guard as an agent override.
+        config.plugins.get_mut("qoder-cn").unwrap().native_command = intl_dispatch.clone();
+    })
+    .await;
+    run(&hub, "intl-default", "qoder", None, Some(&intl_home)).await;
+    for (index, command) in cn_acp_commands.iter().enumerate() {
+        run(
+            &hub,
+            &format!("cn-override-{index}"),
+            "qoder",
+            Some(command),
+            None,
+        )
+        .await;
+    }
+    for (index, command) in intl_acp_commands.iter().enumerate() {
+        run(
+            &hub,
+            &format!("intl-override-{index}"),
+            "qoder",
+            Some(command),
+            Some(&intl_home),
+        )
+        .await;
+    }
+    for (index, command) in [&intl_alias, &intl_dispatch, &intl_npm]
+        .into_iter()
+        .enumerate()
+    {
+        run(
+            &hub,
+            &format!("intl-in-cn-{index}"),
+            "qoder-cn",
+            Some(command),
+            None,
+        )
+        .await;
+    }
+    run(&hub, "intl-native-default-in-cn", "qoder-cn", None, None).await;
+    run(
+        &hub,
+        "cn-native",
+        "qoder-cn",
+        Some(&cn_dispatch),
+        Some(&cn_home),
+    )
+    .await;
+    run(&hub, "cn-npm", "qoder-cn", Some(&cn_npm), Some(&cn_home)).await;
+    hub.hub.shutdown();
+    hub.hub.wait().await.unwrap();
 }
 
 #[tokio::test]

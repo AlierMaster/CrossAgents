@@ -29,6 +29,9 @@ use crate::claude_native::wire::{self, Flavor};
 use crate::locate::Cli;
 use crate::process::{check_proxy, hide_console, system_proxy_env, without_internal_env};
 
+mod command;
+pub use command::validate_command;
+
 /// How long `qodercli status -o json` and `qodercli --list-models` may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long [`probe_usage`] waits for `initialize` and `get_usage_info`.
@@ -103,7 +106,7 @@ impl QoderNativeDriver {
     fn check(&self, spec: &SessionSpec) -> Result<(), CoreError> {
         if let Some(argv) = &spec.command {
             validate_command(self.flavor, argv)?;
-        } else if !self.installed() {
+        } else if checked_lookup(self.flavor, &self.cli)?.is_none() {
             let message = self
                 .missing
                 .clone()
@@ -352,43 +355,21 @@ pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<S
     remove
 }
 
-/// Reject a known executable from the other region even when explicitly configured.
-pub fn validate_command(flavor: Flavor, argv: &[String]) -> Result<(), CoreError> {
-    let command_path = |arg: &String| {
-        Path::new(arg)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-    };
-    let Some(program) = argv.first().map(command_path) else {
-        return Err(CoreError::Agent("empty Qoder CLI command".into()));
-    };
-    let script = (program == "node")
-        .then(|| argv.get(1).map(command_path))
-        .flatten();
-    if std::iter::once(program.as_str())
-        .chain(script.as_deref())
-        .any(|name| {
-            if flavor == Flavor::QoderCn {
-                name == "qodercli"
-            } else {
-                matches!(name, "qodercn" | "qoderclicn")
-            }
-        })
-    {
-        return Err(CoreError::Conflict(
-            "Qoder CLI executable belongs to the other region".into(),
-        ));
-    }
-    Ok(())
+pub fn lookup_command(flavor: Flavor, cli: &Cli) -> Option<Vec<String>> {
+    checked_lookup(flavor, cli).ok().flatten()
 }
 
-pub fn lookup_command(flavor: Flavor, cli: &Cli) -> Option<Vec<String>> {
-    let path = cli.path()?;
+fn checked_lookup(flavor: Flavor, cli: &Cli) -> Result<Option<Vec<String>>, CoreError> {
+    let Some(path) = cli.path() else {
+        return Ok(None);
+    };
     // Validate the entry point too, since an npm shim may unwrap to a generic cli.js.
-    validate_command(flavor, &[path.display().to_string()]).ok()?;
-    cli.command().filter(|argv| validate_command(flavor, argv).is_ok())
+    validate_command(flavor, &[path.display().to_string()])?;
+    let command = cli.command();
+    if let Some(command) = &command {
+        validate_command(flavor, command)?;
+    }
+    Ok(command)
 }
 
 /// The folder name `qodercli` uses under `projects/` for `cwd`: matches `tf(cwd)` in
