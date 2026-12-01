@@ -92,6 +92,7 @@ const EXT_MIME: Record<string, string> = {
 
 const CHUNK_BYTES = 1536 * 1024; // 1.5 MiB chunks for smooth WebRTC/iroh mobile transfers
 const MAX_CACHE = 32;
+const MAX_CACHE_BYTES = 160 * 1024 * 1024; // 160 MiB blob budget to prevent iOS Safari OOM
 const TEXT_PREVIEW_CAP = 384 * 1024;
 
 const cache = new Map<string, LoadedMobileMedia>();
@@ -160,6 +161,12 @@ function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function cachedBytes(): number {
+  let sum = 0;
+  for (const v of cache.values()) sum += v.size || v.blob.size;
+  return sum;
+}
+
 function putCache(key: string, entry: LoadedMobileMedia) {
   const prev = cache.get(key);
   if (prev) {
@@ -167,7 +174,7 @@ function putCache(key: string, entry: LoadedMobileMedia) {
     cache.delete(key);
   }
   cache.set(key, entry);
-  while (cache.size > MAX_CACHE) {
+  while (cache.size > MAX_CACHE || (cache.size > 1 && cachedBytes() > MAX_CACHE_BYTES)) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey === undefined) break;
     const old = cache.get(oldestKey);
