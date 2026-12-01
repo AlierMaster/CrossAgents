@@ -257,6 +257,8 @@ export class MockBridge implements CrossAgentsBridge {
   private events = new Set<(data: string) => void>();
   private statuses = new Set<(status: string) => void>();
   private timers: ReturnType<typeof setTimeout>[] = [];
+  /** Pending Qoder CN sign-in timers, keyed by account, so a cancel can stop the late finish. */
+  private loginTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private started = false;
   /** The mock desktop's `bridge.connection`; a scenario's `connection` decides what it says. */
   readonly connection: MockConnection;
@@ -589,8 +591,32 @@ export class MockBridge implements CrossAgentsBridge {
   }
 
   private play(step: Step) {
-    step.act?.(this.state, this);
-    if (step.event) this.emit(step.event);
+    try {
+      step.act?.(this.state, this);
+      if (step.event) this.emit(step.event);
+    } catch (err) {
+      // A scenario's own assertion failed: leave it for the screenshot run to report.
+      const w = window as unknown as { __scenarioError?: string };
+      if (!w.__scenarioError) w.__scenarioError = err instanceof Error ? err.message : String(err);
+      console.error("scenario step failed:", err);
+    }
+  }
+
+  /** Ends a Qoder CN sign-in the way the hub does: status first, then `account.login_finished`. */
+  private finishLogin(id: string, ok: boolean, message: string | null) {
+    const row = this.state.quota.accounts.find((a) => a.account.id === id);
+    if (ok && row) {
+      row.status = {
+        ...row.status,
+        logged_in: true,
+        auth_mode: row.account.provider === "qoder-cn" ? "sso" : "oauth",
+        source: "live",
+        as_of: new Date().toISOString(),
+        note: null,
+      };
+    }
+    this.emit({ type: "account.login_finished", data: { id, ok, message } });
+    if (ok) this.emit({ type: "account.quota_updated", data: { id } });
   }
 
   /** Numbers and stamps an event, folds it into the state, and streams it. */
@@ -1522,18 +1548,24 @@ export class MockBridge implements CrossAgentsBridge {
         const cn = row.account.provider === "qoder-cn";
         // The hub machine opens the vendor page itself for Qoder CN: no URL to the GUI.
         this.emit({ type: "account.login_pending", data: { id, url: null } });
-        window.setTimeout(() => {
-          row.status = {
-            ...row.status,
-            logged_in: true,
-            auth_mode: cn ? "sso" : "oauth",
-            source: "live",
-            as_of: new Date().toISOString(),
-            note: null,
-          };
-          this.emit({ type: "account.login_finished", data: { id, ok: true, message: null } });
-          this.emit({ type: "account.quota_updated", data: { id } });
-        }, 1200);
+        // Deterministic flows the scenarios drive. `fail-` / `ready-` publish `login_finished`
+        // before the POST answer — the exact race the GUI must win. `cancelfail-` stays pending
+        // (a very late finish) so a cancel that fails keeps the card up.
+        if (id.startsWith("fail-")) {
+          this.finishLogin(id, false, "Qoder CN CLI did not confirm sign-in");
+        } else if (id.startsWith("ready-")) {
+          this.finishLogin(id, true, null);
+        } else if (id.startsWith("cancelfail-")) {
+          this.loginTimers.set(id, setTimeout(() => this.finishLogin(id, true, null), 60_000));
+        } else {
+          this.loginTimers.set(
+            id,
+            setTimeout(() => {
+              this.loginTimers.delete(id);
+              this.finishLogin(id, true, null);
+            }, 1200),
+          );
+        }
         return json(200, {
           url: cn ? null : "https://example.com/login",
           command: cn ? "Qoder CN CLI login" : "login",
@@ -1619,6 +1651,15 @@ export class MockBridge implements CrossAgentsBridge {
       }
       if ((m = p.match(/^\/v1\/accounts\/([^/]+)\/login$/))) {
         const id = decodeURIComponent(m[1]);
+        // A cancel that fails keeps the sign-in waiting, so the GUI can offer a retry.
+        if (id.startsWith("cancelfail-")) {
+          return json(500, { error: { code: "internal", message: "mock: could not cancel the sign-in" } });
+        }
+        const timer = this.loginTimers.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          this.loginTimers.delete(id);
+        }
         this.emit({ type: "account.login_finished", data: { id, ok: false, message: "Qoder CN sign-in cancelled" } });
         return json(204);
       }

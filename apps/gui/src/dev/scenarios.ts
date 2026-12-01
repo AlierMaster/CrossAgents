@@ -54,6 +54,92 @@ function showUnavailableSession() {
   panel.querySelector("[data-unusable]")?.scrollIntoView({ block: "center" });
 }
 
+/** Clicks the one button whose text is exactly `text`, else fails the scenario. */
+function clickButton(text: string) {
+  const button = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+  if (!button) throw new Error(`scenario: no button "${text}"`);
+  button.click();
+}
+
+/** Picks a provider in the add-account form's service select. */
+function chooseProvider(value: string) {
+  const select = document.querySelector<HTMLSelectElement>(".card.form select");
+  if (!select) throw new Error("scenario: add account form missing");
+  select.value = value;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+/** Submits the add-account form. */
+function submitAddForm() {
+  const button = document.querySelector<HTMLButtonElement>('.card.form button[type="submit"]');
+  if (!button) throw new Error("scenario: add account submit missing");
+  button.click();
+}
+
+/** Both Qoder regions: the two plugins, both providers, an intl account signed in, a CN one out. */
+function qoderRegionsState(): MockState {
+  const state = usageScene();
+  const base = state.plugins.find((p) => p.name === "claude")!;
+  const models = ["qwen3-coder-plus", "deepseek-v3.2"];
+  const intl: PluginInfo = {
+    ...base,
+    name: "qoder",
+    driver: "qoder-native",
+    capabilities: capabilitiesOf("qoder"),
+    models,
+    all_models: models,
+    efforts: [],
+    efforts_by_model: {},
+    cli: { ...base.cli!, installed: true, version: "1.1.103", below_minimum: false, verified: [], unverified: true },
+  };
+  const cn: PluginInfo = { ...intl, name: "qoder-cn" };
+  state.plugins = [...state.plugins.filter((p) => p.name !== "qoder" && p.name !== "qoder-cn"), intl, cn];
+  state.quota.providers = ["qoder", "qoder-cn"];
+  const template = state.quota.accounts[0];
+  const modelsOf = (ids: string[]) => ids.map((id) => ({ id, name: id, description: null, context_window: null }));
+  state.quota.accounts = [
+    {
+      ...template,
+      account: { ...template.account, id: "qoder-intl", provider: "qoder", label: "Qoder 国际站" },
+      status: { ...template.status, logged_in: true, plan: null, note: null, rate_limits: [], limits: [], limit_reached: false },
+      models: modelsOf(models),
+      agents: [],
+    },
+    {
+      ...template,
+      account: { ...template.account, id: "qoder-cn", provider: "qoder-cn", label: "Qoder 中国站" },
+      status: { ...template.status, logged_in: false, plan: null, note: "用企业邮箱/SSO 或管理员启用的 RAM 成员在 Qoder CN 页面完成授权", rate_limits: [], limits: [], limit_reached: false },
+      models: [],
+      agents: [],
+    },
+  ];
+  state.nodes = [
+    {
+      id: "local",
+      name: "中心电脑",
+      os: "windows",
+      arch: "x86_64",
+      hostname: "DESKTOP-LINK",
+      shell: "powershell",
+      default_cwd: REPO,
+      version: "0.3.7",
+      connected_at: ago(0),
+      local: true,
+      online: true,
+      // `installed` only means the CLI was found; the CN account above is still signed out.
+      plugins: [intl, cn].map((p) => ({
+        name: p.name,
+        installed: true,
+        driver: p.driver,
+        models: p.models,
+        efforts: p.efforts,
+        efforts_by_model: p.efforts_by_model,
+      })),
+    },
+  ];
+  return state;
+}
+
 export const SCENARIOS: Scenario[] = [
   {
     key: "multi-node",
@@ -396,67 +482,9 @@ export const SCENARIOS: Scenario[] = [
     ] };
   } },
   { key: "qoder-regions", label: "Qoder 双地区账号", hint: "国际站与中国站各一个账号，模型和节点按地区标注；添加账号里两个入口都在", build: () => {
-    const state = usageScene();
-    const base = state.plugins.find((p) => p.name === "claude")!;
-    const models = ["qwen3-coder-plus", "deepseek-v3.2"];
-    const intl: PluginInfo = {
-      ...base,
-      name: "qoder",
-      driver: "qoder-native",
-      capabilities: capabilitiesOf("qoder"),
-      models,
-      all_models: models,
-      efforts: [],
-      efforts_by_model: {},
-      cli: { ...base.cli!, installed: true, version: "1.1.103", below_minimum: false, verified: [], unverified: true },
-    };
-    const cn: PluginInfo = { ...intl, name: "qoder-cn" };
-    state.plugins = [...state.plugins.filter((p) => p.name !== "qoder" && p.name !== "qoder-cn"), intl, cn];
-    state.quota.providers = ["qoder", "qoder-cn"];
-    const template = state.quota.accounts[0];
-    const modelsOf = (ids: string[]) => ids.map((id) => ({ id, name: id, description: null, context_window: null }));
-    state.quota.accounts = [
-      {
-        ...template,
-        account: { ...template.account, id: "qoder-intl", provider: "qoder", label: "Qoder 国际站" },
-        status: { ...template.status, logged_in: true, plan: null, note: null, rate_limits: [], limits: [], limit_reached: false },
-        models: modelsOf(models),
-        agents: [],
-      },
-      {
-        ...template,
-        account: { ...template.account, id: "qoder-cn", provider: "qoder-cn", label: "Qoder 中国站" },
-        status: { ...template.status, logged_in: false, plan: null, note: "用企业邮箱/SSO 或管理员启用的 RAM 成员在 Qoder CN 页面完成授权", rate_limits: [], limits: [], limit_reached: false },
-        models: [],
-        agents: [],
-      },
-    ];
-    state.nodes = [
-      {
-        id: "local",
-        name: "中心电脑",
-        os: "windows",
-        arch: "x86_64",
-        hostname: "DESKTOP-LINK",
-        shell: "powershell",
-        default_cwd: REPO,
-        version: "0.3.7",
-        connected_at: ago(0),
-        local: true,
-        online: true,
-        // `installed` only means the CLI was found; the CN account above is still signed out.
-        plugins: [intl, cn].map((p) => ({
-          name: p.name,
-          installed: true,
-          driver: p.driver,
-          models: p.models,
-          efforts: p.efforts,
-          efforts_by_model: p.efforts_by_model,
-        })),
-      },
-    ];
+    const state = qoderRegionsState();
     return { state, route: "#/usage", script: [
-      { at: 400, act: () => [...document.querySelectorAll("button")].find((b) => b.textContent === "添加账号")?.click() },
+      { at: 400, act: () => clickButton("添加账号") },
       { at: 800, act: () => {
         const select = document.querySelector<HTMLSelectElement>(".card.form select");
         if (!select) throw new Error("add account form missing");
@@ -473,6 +501,125 @@ export const SCENARIOS: Scenario[] = [
       { at: 1900, act: () => {
         const text = document.body.textContent ?? "";
         if (!text.includes("Qoder CN") || !text.includes("Qoder")) throw new Error("both Qoder regions should show in the CLI list");
+      } },
+    ] };
+  } },
+  // The add-account flow end to end: a real submit, the local-browser wait, then auto-close.
+  { key: "qoder-cn-login", label: "Qoder CN：添加并登录", hint: "真的点添加：选 Qoder CN、填 id、提交 → 本机浏览器授权等待 → 成功后表单自动关闭、账号变成已登录", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.filter((a) => a.account.provider !== "qoder-cn");
+    return { state, route: "#/usage", script: [
+      { at: 300, act: () => clickButton("添加账号") },
+      { at: 700, act: () => chooseProvider("qoder-cn") },
+      { at: 900, act: () => typeInto(".card.form input", "cn-demo") },
+      { at: 1100, act: () => submitAddForm() },
+      { at: 1500, act: () => {
+        const form = document.querySelector(".card.form");
+        if (!form) throw new Error("the form should stay open while the vendor page is up");
+        if (!form.textContent?.includes("已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页")) throw new Error("waiting card missing");
+        if (![...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "取消登录")) throw new Error("cancel button missing");
+        if ([...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "完成")) throw new Error("the waiting card should not offer 完成");
+      } },
+      { at: 3200, act: () => {
+        if (document.querySelector(".card.form")) throw new Error("the form should close once the sign-in succeeds");
+        if (!document.body.textContent?.includes("cn-demo")) throw new Error("the new account should show in the list");
+      } },
+    ] };
+  } },
+  // An instant failure: the hub publishes `login_finished` before the POST answer.
+  { key: "qoder-cn-login-fail", label: "Qoder CN：立即失败", hint: "授权在 POST 返回前就失败：显示固定原因并退出等待，晚到的响应不会把等待卡片又放回来", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.filter((a) => a.account.provider !== "qoder-cn");
+    return { state, route: "#/usage", script: [
+      { at: 300, act: () => clickButton("添加账号") },
+      { at: 700, act: () => chooseProvider("qoder-cn") },
+      { at: 900, act: () => typeInto(".card.form input", "fail-cn") },
+      { at: 1100, act: () => submitAddForm() },
+      { at: 1600, act: () => {
+        const form = document.querySelector(".card.form");
+        if (!form?.textContent?.includes("授权没有完成")) throw new Error("the fixed failure reason should show");
+        if (form.textContent.includes("取消登录")) throw new Error("the waiting card should be gone after a failure");
+      } },
+      { at: 2400, act: () => {
+        const form = document.querySelector(".card.form");
+        if (!form?.textContent?.includes("授权没有完成")) throw new Error("the late POST answer reopened the failure card");
+        if (form.textContent.includes("取消登录")) throw new Error("the late POST answer restored the waiting card");
+      } },
+    ] };
+  } },
+  // Cancelling succeeds: the form closes and the account stays (signed out).
+  { key: "qoder-cn-login-cancel", label: "Qoder CN：取消登录", hint: "等待时点取消：DELETE 结束授权，表单关闭，账号保留为未登录", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.filter((a) => a.account.provider !== "qoder-cn");
+    return { state, route: "#/usage", script: [
+      { at: 300, act: () => clickButton("添加账号") },
+      { at: 700, act: () => chooseProvider("qoder-cn") },
+      { at: 900, act: () => typeInto(".card.form input", "cn-cancel") },
+      { at: 1100, act: () => submitAddForm() },
+      { at: 1500, act: () => { if (!document.querySelector(".card.form")?.textContent?.includes("取消登录")) throw new Error("no waiting card to cancel"); clickButton("取消登录"); } },
+      { at: 2400, act: () => {
+        if (document.querySelector(".card.form")) throw new Error("the form should close after a successful cancel");
+        if (!document.body.textContent?.includes("cn-cancel")) throw new Error("the account should stay after cancelling");
+      } },
+    ] };
+  } },
+  // Cancelling fails: the wait stays and cancelling again is the retry.
+  { key: "qoder-cn-login-cancel-fail", label: "Qoder CN：取消失败", hint: "取消请求失败：保留等待卡片、显示原因，可再次取消", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.filter((a) => a.account.provider !== "qoder-cn");
+    return { state, route: "#/usage", script: [
+      { at: 300, act: () => clickButton("添加账号") },
+      { at: 700, act: () => chooseProvider("qoder-cn") },
+      { at: 900, act: () => typeInto(".card.form input", "cancelfail-cn") },
+      { at: 1100, act: () => submitAddForm() },
+      { at: 1500, act: () => clickButton("取消登录") },
+      { at: 2400, act: () => {
+        const form = document.querySelector(".card.form");
+        if (!form?.textContent?.includes("已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页")) throw new Error("the waiting card should stay after a failed cancel");
+        if (!form.textContent.includes("could not cancel the sign-in")) throw new Error("the cancel failure reason should show");
+        if (![...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "取消登录")) throw new Error("cancelling again should be offered");
+      } },
+    ] };
+  } },
+  // A CN account seen over a remote connection: its detail explains local-only and disables login.
+  { key: "qoder-cn-remote", label: "Qoder CN：远程查看", hint: "远程连到中心时，CN 账号详情写明授权只能在本机完成，并禁用「登录」", build: () => {
+    const state = qoderRegionsState();
+    state.connection = { paired: { host: "centre.example", user: "me" } };
+    return { state, route: "#/usage", script: [
+      { at: 500, act: () => {
+        const row = [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("Qoder 中国站"));
+        row?.querySelector<HTMLButtonElement>(".account-who")?.click();
+      } },
+      { at: 900, act: () => {
+        const row = [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("Qoder 中国站"));
+        if (!row?.textContent?.includes("Qoder CN 授权只能在 Hub 所在电脑的桌面上完成")) throw new Error("the remote CN notice is missing");
+        const login = [...(row.querySelectorAll(".account-detail button"))].find((b) => b.textContent?.trim() === "登录" || b.textContent?.trim() === "重新登录") as HTMLButtonElement | undefined;
+        if (!login) throw new Error("the login button is missing");
+        if (!login.disabled) throw new Error("the remote CN login button should be disabled");
+      } },
+    ] };
+  } },
+  // The detail's own sign-in, failing before the POST answer: the waiting card must not come back.
+  { key: "qoder-cn-detail-fail", label: "Qoder CN：详情立即失败", hint: "在账号详情点「登录」，授权在 POST 返回前就失败：显示原因，晚到的响应不会把等待卡片放回来", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.map((a) =>
+      a.account.provider === "qoder-cn" ? { ...a, account: { ...a.account, id: "fail-detail", label: "Qoder 中国站" } } : a,
+    );
+    const cnRow = () => [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("Qoder 中国站"));
+    return { state, route: "#/usage", script: [
+      { at: 500, act: () => { cnRow()?.querySelector<HTMLButtonElement>(".account-who")?.click(); } },
+      { at: 900, act: () => {
+        const login = [...(cnRow()?.querySelectorAll(".account-detail button") ?? [])].find((b) => b.textContent?.trim() === "登录") as HTMLButtonElement | undefined;
+        if (!login) throw new Error("the login button is missing");
+        login.click();
+      } },
+      { at: 1500, act: () => {
+        const detail = cnRow()?.querySelector(".account-detail");
+        if (!detail?.textContent?.includes("did not confirm sign-in")) throw new Error("the failure reason should show in the detail");
+        if (detail.textContent.includes("已在 Hub 所在电脑")) throw new Error("the late POST answer restored the waiting card");
+      } },
+      { at: 2200, act: () => {
+        if (cnRow()?.querySelector(".account-detail")?.textContent?.includes("已在 Hub 所在电脑")) throw new Error("the waiting card came back after a failure");
       } },
     ] };
   } },

@@ -201,11 +201,15 @@ function AccountRow({
   const [cancelling, setCancelling] = useState(false);
   const remove = useArmed();
   const plugins = usePlugins();
+  const connection = useConnectionState();
   // A discovered CLI only means the program is there; whether the account is signed in is
   // `status`, never `cli.installed` (docs: Qoder CN regions).
   const cli = plugins.data?.find((p) => p.name === account.provider)?.cli;
   const cliMissing = !!cli && !cli.installed;
   const region = vendorRegion(account.provider);
+  // Qoder CN signs in on the hub machine only, and only once its CLI is installed.
+  const cnLocalOnly = region === "china";
+  const remoteCn = cnLocalOnly && connection?.mode === "remote";
   const name = account.label || account.id;
   const plan = planLabel(status.plan);
   const credits = status.credits;
@@ -223,6 +227,13 @@ function AccountRow({
     : status.limit_reached ? "已达限额" : health === "danger" ? "快用完" : health === "warn" ? "偏紧" : undefined;
   const detailId = `quota-detail-${account.id}`;
 
+  // 1 while a sign-in this row started is in flight, else 0. The hub can publish
+  // `login_finished` before the POST answer comes back (a CLI that fails at once, or one
+  // already signed in); the finished handler clears this flag so the late answer cannot put
+  // the waiting card back.
+  const attempt = useRef(0);
+  const cancelRequested = useRef(false);
+
   const wasLoggedIn = useRef(status.logged_in);
   useEffect(() => {
     if (status.logged_in && !wasLoggedIn.current) setLogin(undefined);
@@ -230,38 +241,52 @@ function AccountRow({
   }, [status.logged_in]);
 
   // The sign-in runs on the hub machine: its end (done, cancelled, failed) arrives here.
+  // Only a sign-in this row started counts; another window or the add form may own the event.
   useEffect(
     () =>
       onHubEvent((e) => {
-        if (e.type === "account.login_finished" && e.data.id === account.id) {
-          setLogin(undefined);
-          setCancelling(false);
-          if (!e.data.ok) setError(e.data.message ?? "登录没有完成");
-          onChange();
-        }
+        if (e.type !== "account.login_finished" || e.data.id !== account.id) return;
+        if (attempt.current === 0) return;
+        attempt.current = 0;
+        setLogin(undefined);
+        setCancelling(false);
+        if (!e.data.ok && !cancelRequested.current) setError(e.data.message ?? "登录没有完成，可以重试。");
+        cancelRequested.current = false;
+        onChange();
       }),
     [account.id, onChange],
   );
 
   async function startLogin() {
     setError(undefined);
+    cancelRequested.current = false;
+    attempt.current = 1;
     try {
-      setLogin(await api.login(account.id));
+      const started = await api.login(account.id);
+      // A finish already arrived for this attempt: leave the card down.
+      if (attempt.current === 1) setLogin(started);
     } catch (err) {
-      setError(errorText(err));
+      if (attempt.current === 1) {
+        attempt.current = 0;
+        setError(errorText(err));
+      }
     }
   }
 
   async function cancelLogin() {
     setCancelling(true);
     setError(undefined);
+    cancelRequested.current = true;
     try {
       await api.cancelLogin(account.id);
+      // The hub then publishes `login_finished`; the listener above clears the card.
+      setLogin(undefined);
     } catch (err) {
+      // Keep the waiting card up so the person can cancel again.
+      cancelRequested.current = false;
       setError(errorText(err));
     } finally {
       setCancelling(false);
-      setLogin(undefined);
     }
   }
 
@@ -326,13 +351,15 @@ function AccountRow({
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk || cliMissing}
+              disabled={!!atRisk || remoteCn || (cnLocalOnly && cliMissing)}
               title={
                 atRisk
                   ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
-                  : cliMissing
-                    ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
-                    : undefined
+                  : remoteCn
+                    ? "Qoder CN 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录"
+                    : cnLocalOnly && cliMissing
+                      ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                      : undefined
               }
             >
               {status.logged_in ? "重新登录" : "登录"}
@@ -364,6 +391,11 @@ function AccountRow({
               </span>
               <span className="account-alert-text">{blocked}</span>
               <span className="account-alert-hint">确认前不会用这个出口启动会话。在通知里选「允许」，再重新启动就能解开。</span>
+            </div>
+          )}
+          {remoteCn && (
+            <div className="notice">
+              当前是远程连接。Qoder CN 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
             </div>
           )}
 
@@ -636,6 +668,8 @@ function TokenUsage({ id }: { id: string }) {
   );
 }
 
+type LoginWait = { id: string; region: "china" | "international" | undefined };
+
 function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => void }) {
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
@@ -649,7 +683,17 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [waiting, setWaiting] = useState<{ id: string; region: "china" | "international" | undefined }>();
+  const [cancelling, setCancelling] = useState(false);
+  // A waiting sign-in, or the fixed reason it failed (so the person can go retry in the detail).
+  const [waiting, setWaiting] = useState<LoginWait>();
+  const [failed, setFailed] = useState<string>();
+  // Track the account from before the login starts: the hub can publish `login_finished` ahead
+  // of the POST answer, and the late answer must not reopen the waiting card.
+  const waitRef = useRef<LoginWait | null>(null);
+  const waitDone = useRef(false);
+  const cancelRequested = useRef(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   const chosen = provider || providers[0] || "";
   const sharedLogin = chosen === "antigravity";
   const isQoderCn = chosen === "qoder-cn";
@@ -674,15 +718,48 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
     };
   }, [source, candidates]);
 
-  // While waiting on the vendor page, close this form once the hub says the sign-in ended.
-  useEffect(() => {
-    if (!waiting) return;
-    return onHubEvent((e) => {
-      if (e.type !== "account.login_finished" || e.data.id !== waiting.id) return;
-      if (e.data.ok) onDone();
-      else setError(e.data.message ?? "登录没有完成");
-    });
-  }, [waiting, onDone]);
+  // Listen from before a login starts, not after the POST answers: the hub can publish
+  // `login_finished` first (a CLI that fails at once, or one already signed in).
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type !== "account.login_finished") return;
+        const w = waitRef.current;
+        if (!w || e.data.id !== w.id) return;
+        waitDone.current = true;
+        waitRef.current = null;
+        if (e.data.ok || cancelRequested.current) {
+          // Signed in, or cancelled by the person: the account stays, close the form.
+          cancelRequested.current = false;
+          onDoneRef.current();
+          return;
+        }
+        cancelRequested.current = false;
+        // A real failure: leave the waiting card and say why, so the detail can retry.
+        setWaiting(undefined);
+        setFailed(e.data.message ? `Qoder CN 授权没有完成：${e.data.message}` : "Qoder CN 授权没有完成，请到账号详情重新登录。");
+      }),
+    [],
+  );
+
+  async function cancelWait() {
+    const w = waitRef.current;
+    if (!w) return;
+    setCancelling(true);
+    setError(undefined);
+    cancelRequested.current = true;
+    try {
+      await api.cancelLogin(w.id);
+      // The hub answers with `login_finished`; the listener closes the card. If it never
+      // arrives, stay put so the person can try again.
+    } catch (err) {
+      // Keep waiting: cancelling again is the retry.
+      cancelRequested.current = false;
+      setError(errorText(err));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -710,13 +787,27 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       // A fresh login home starts logged out: open the login right away. With the CN CLI
       // missing there is nothing to start; the account's detail says how to install it.
       if (source === "new" && !(isQoderCn && cnCliMissing)) {
-        const started = await api.login(account.id);
+        // Track this account before asking the hub to start: the finish may beat the answer.
+        const tracked: LoginWait = { id: account.id, region: vendorRegion(chosen) };
+        waitRef.current = tracked;
+        waitDone.current = false;
+        cancelRequested.current = false;
+        let started: LoginStarted;
+        try {
+          started = await api.login(account.id);
+        } catch (err) {
+          waitRef.current = null;
+          throw err;
+        }
+        // The listener already handled an early finish (closed the form or showed the reason).
+        if (waitDone.current) return;
         if (started.local_browser) {
           // The hub machine opens the vendor page itself; wait here for it to finish.
-          setWaiting({ id: account.id, region: vendorRegion(chosen) });
+          setWaiting(tracked);
           setBusy(false);
           return;
         }
+        waitRef.current = null;
         if (started.url) window.open(started.url, "_blank");
       }
       onDone();
@@ -732,19 +823,30 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
       <div className="card form">
         <div className="notice">
           {waiting.region === "china"
-            ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权。完成后账号会自动变成已登录。"
-            : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后账号会自动变成已登录。"}
+            ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权。完成后这里会自动关闭。"
+            : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动关闭。"}
         </div>
         <div className="row">
-          <button
-            type="button"
-            className="ghost"
-            onClick={() => api.cancelLogin(waiting.id).then(onDone, (err) => setError(errorText(err)))}
-          >
-            取消登录
+          <button type="button" className="ghost" onClick={cancelWait} disabled={cancelling}>
+            {cancelling ? "正在取消…" : "取消登录"}
           </button>
-          <button type="button" className="primary" onClick={onDone}>
-            完成
+          <button type="button" className="ghost" onClick={() => { waitRef.current = null; onDone(); }}>
+            关闭
+          </button>
+        </div>
+        <p className="muted small">关闭后仍可在账号详情里查看授权状态、取消或重新登录。</p>
+        <ErrorBox error={error} />
+      </div>
+    );
+  }
+
+  if (failed) {
+    return (
+      <div className="card form">
+        <div className="notice">{failed}</div>
+        <div className="row">
+          <button type="button" className="primary" onClick={() => { waitRef.current = null; onDone(); }}>
+            关闭，到账号详情重试
           </button>
         </div>
         <ErrorBox error={error} />

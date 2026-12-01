@@ -84,6 +84,9 @@ async function main() {
     // Ensure focus-gated polling (like quota) runs even in headless mode.
     await page.evaluate(`document.hasFocus = () => true; window.dispatchEvent(new Event("focus"));`);
     await sleep(opts.wait);
+    // A scenario's own `act` steps may assert on the flow (a login that should have closed).
+    const scenarioError = await page.evaluate("window.__scenarioError ?? null");
+    if (scenarioError) throw new Error(`scenario check failed: ${scenarioError}`);
     if (opts.click) {
       // A state only a click reaches (a confirmation's answer from the hub): click, settle.
       const clicked = await page.evaluate(
