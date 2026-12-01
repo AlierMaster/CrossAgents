@@ -69,6 +69,21 @@ export function QuotaSection() {
   const [meterMode, setMeterMode] = useState<MeterMode>("remain");
   const [statusFilter, setStatusFilter] = useState<AccountHealth | "all">("all");
   const [vendorFilter, setVendorFilter] = useState("all");
+  // Accounts whose sign-in is running on the hub, tracked from before their row exists: the
+  // add form starts a login for an account the list only picks up a moment later, and the row
+  // must not offer to start a second one (the hub answers `already running`).
+  const [signingIn, setSigningIn] = useState<string[]>([]);
+  useEffect(
+    () =>
+      onHubEvent((e) => {
+        if (e.type === "account.login_pending") {
+          setSigningIn((ids) => (ids.includes(e.data.id) ? ids : [...ids, e.data.id]));
+        } else if (e.type === "account.login_finished") {
+          setSigningIn((ids) => ids.filter((id) => id !== e.data.id));
+        }
+      }),
+    [],
+  );
   const accounts = quota.data?.accounts ?? [];
   const vendors = [...new Set(accounts.map(({ account }) => account.provider))];
   const vendor = vendors.includes(vendorFilter) ? vendorFilter : "all";
@@ -127,6 +142,7 @@ export function QuotaSection() {
                   color={seriesColor(accounts.indexOf(a))}
                   meterMode={meterMode}
                   open={open === a.account.id}
+                  signingIn={signingIn.includes(a.account.id)}
                   onToggle={() => setOpen(open === a.account.id ? undefined : a.account.id)}
                   onChange={quota.reload}
                 />
@@ -185,6 +201,7 @@ function AccountRow({
   color,
   meterMode,
   open,
+  signingIn,
   onToggle,
   onChange,
 }: {
@@ -192,6 +209,7 @@ function AccountRow({
   color: string;
   meterMode: MeterMode;
   open: boolean;
+  signingIn: boolean;
   onToggle: () => void;
   onChange: () => void;
 }) {
@@ -233,6 +251,12 @@ function AccountRow({
   // the waiting card back.
   const attempt = useRef(0);
   const cancelRequested = useRef(false);
+  // The POST that starts a sign-in, before its answer arrives: a second click must not start
+  // another one (the hub would answer `already running`) and steal this row's attempt flag.
+  const [starting, setStarting] = useState(false);
+  // A Qoder CN sign-in is already under way for this account (started here, or by the add
+  // form): starting another is refused by the hub, so the button waits instead.
+  const cnSigningIn = cnLocalOnly && (starting || !!login || signingIn);
 
   const wasLoggedIn = useRef(status.logged_in);
   useEffect(() => {
@@ -258,9 +282,12 @@ function AccountRow({
   );
 
   async function startLogin() {
+    // A second request would race the first for this row's attempt flag.
+    if (attempt.current !== 0) return;
     setError(undefined);
     cancelRequested.current = false;
     attempt.current = 1;
+    setStarting(true);
     try {
       const started = await api.login(account.id);
       // A finish already arrived for this attempt: leave the card down.
@@ -270,6 +297,8 @@ function AccountRow({
         attempt.current = 0;
         setError(errorText(err));
       }
+    } finally {
+      setStarting(false);
     }
   }
 
@@ -351,7 +380,7 @@ function AccountRow({
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk || remoteCn || (cnLocalOnly && cliMissing)}
+              disabled={!!atRisk || remoteCn || (cnLocalOnly && cliMissing) || cnSigningIn}
               title={
                 atRisk
                   ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
@@ -359,7 +388,9 @@ function AccountRow({
                     ? "Qoder CN 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录"
                     : cnLocalOnly && cliMissing
                       ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
-                      : undefined
+                      : cnSigningIn
+                        ? "Qoder CN 授权正在进行：请在厂商页面上完成，或先取消当前授权"
+                        : undefined
               }
             >
               {status.logged_in ? "重新登录" : "登录"}
@@ -396,6 +427,11 @@ function AccountRow({
           {remoteCn && (
             <div className="notice">
               当前是远程连接。Qoder CN 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
+            </div>
+          )}
+          {cnLocalOnly && !remoteCn && signingIn && !login && (
+            <div className="notice">
+              这个账号的 Qoder CN 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
             </div>
           )}
 
@@ -830,11 +866,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
           <button type="button" className="ghost" onClick={cancelWait} disabled={cancelling}>
             {cancelling ? "正在取消…" : "取消登录"}
           </button>
-          <button type="button" className="ghost" onClick={() => { waitRef.current = null; onDone(); }}>
-            关闭
-          </button>
         </div>
-        <p className="muted small">关闭后仍可在账号详情里查看授权状态、取消或重新登录。</p>
         <ErrorBox error={error} />
       </div>
     );

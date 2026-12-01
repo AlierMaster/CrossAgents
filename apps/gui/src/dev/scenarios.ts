@@ -519,6 +519,20 @@ export const SCENARIOS: Scenario[] = [
         if (!form.textContent?.includes("已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页")) throw new Error("waiting card missing");
         if (![...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "取消登录")) throw new Error("cancel button missing");
         if ([...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "完成")) throw new Error("the waiting card should not offer 完成");
+        if ([...form.querySelectorAll("button")].some((b) => b.textContent?.trim() === "关闭")) throw new Error("the waiting card must keep its cancel entry instead of a close that drops it");
+      } },
+      // The new account is in the list while its sign-in runs: its detail must not start another.
+      { at: 1700, act: () => {
+        const row = [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("cn-demo"));
+        if (!row) throw new Error("the new account should appear while signing in");
+        row.querySelector<HTMLButtonElement>(".account-who")?.click();
+      } },
+      { at: 1950, act: () => {
+        const row = [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("cn-demo"));
+        const login = [...(row?.querySelectorAll(".account-detail button") ?? [])].find((b) => b.textContent?.trim() === "登录") as HTMLButtonElement | undefined;
+        if (!login) throw new Error("the detail login button is missing");
+        if (!login.disabled) throw new Error("the detail must not start a second sign-in while one runs");
+        if (!row?.querySelector(".account-detail")?.textContent?.includes("Qoder CN 授权正在进行")) throw new Error("the detail should say the sign-in is already running");
       } },
       { at: 3200, act: () => {
         if (document.querySelector(".card.form")) throw new Error("the form should close once the sign-in succeeds");
@@ -620,6 +634,44 @@ export const SCENARIOS: Scenario[] = [
       } },
       { at: 2200, act: () => {
         if (cnRow()?.querySelector(".account-detail")?.textContent?.includes("已在 Hub 所在电脑")) throw new Error("the waiting card came back after a failure");
+      } },
+    ] };
+  } },
+  // Starting a second sign-in from the detail while one is waiting is refused by the hub, so
+  // the button must be disabled until this one ends.
+  { key: "qoder-cn-detail-busy", label: "Qoder CN：详情等待时不重复发起", hint: "在账号详情点「登录」后，等待期间「登录」被禁用；再点不会发出第二个请求，成功后恢复", build: () => {
+    const state = qoderRegionsState();
+    state.quota.accounts = state.quota.accounts.map((a) =>
+      a.account.provider === "qoder-cn" ? { ...a, account: { ...a.account, id: "busy-detail", label: "Qoder 中国站" } } : a,
+    );
+    const cnRow = () => [...document.querySelectorAll(".account-row")].find((r) => r.textContent?.includes("Qoder 中国站"));
+    const loginButton = () => [...(cnRow()?.querySelectorAll(".account-detail button") ?? [])].find((b) => b.textContent?.trim() === "登录" || b.textContent?.trim() === "重新登录") as HTMLButtonElement | undefined;
+    return { state, route: "#/usage", script: [
+      { at: 500, act: () => { cnRow()?.querySelector<HTMLButtonElement>(".account-who")?.click(); } },
+      { at: 900, act: () => {
+        const login = loginButton();
+        if (!login) throw new Error("the login button is missing");
+        login.click();
+      } },
+      { at: 1300, act: () => {
+        const detail = cnRow()?.querySelector(".account-detail");
+        if (!detail?.textContent?.includes("已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页")) throw new Error("the waiting card should show in the detail");
+        if (!detail.textContent.includes("取消登录")) throw new Error("the cancel entry should stay available");
+        const login = loginButton();
+        if (!login?.disabled) throw new Error("the login button should be disabled while the sign-in waits");
+        login.click();
+      } },
+      { at: 1700, act: () => {
+        const detail = cnRow()?.querySelector(".account-detail");
+        if (detail?.textContent?.includes("already running")) throw new Error("a second sign-in request was sent");
+        if (!detail?.textContent?.includes("已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页")) throw new Error("the second click disturbed the waiting card");
+      } },
+      { at: 2700, act: () => {
+        const detail = cnRow()?.querySelector(".account-detail");
+        if (detail?.textContent?.includes("已在 Hub 所在电脑")) throw new Error("the waiting card should clear once the sign-in succeeds");
+        const login = loginButton();
+        if (!login || login.disabled) throw new Error("login should be offered again after the sign-in ends");
+        if (login.textContent?.trim() !== "重新登录") throw new Error("the account should now be signed in");
       } },
     ] };
   } },

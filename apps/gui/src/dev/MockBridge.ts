@@ -1545,6 +1545,10 @@ export class MockBridge implements CrossAgentsBridge {
         const id = decodeURIComponent(m[1]);
         const row = s.quota.accounts.find((a) => a.account.id === id);
         if (!row) return notFound("account");
+        // The hub refuses a second sign-in for an account that is already signing in.
+        if (this.loginTimers.has(id)) {
+          return json(409, { error: { code: "conflict", message: `Qoder CN sign-in is already running for ${id}` } });
+        }
         const cn = row.account.provider === "qoder-cn";
         // The hub machine opens the vendor page itself for Qoder CN: no URL to the GUI.
         this.emit({ type: "account.login_pending", data: { id, url: null } });
