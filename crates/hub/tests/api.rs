@@ -126,6 +126,103 @@ async fn health_is_public_and_everything_else_needs_the_token() {
 }
 
 #[tokio::test]
+async fn qoder_cn_login_uses_the_local_admin_api_and_hides_cli_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("qodercn.mjs");
+    std::fs::write(
+        &cli,
+        r#"
+const args = process.argv.slice(2);
+if (args[0] === "--version") console.log("1.1.103");
+else if (args[0] === "status") console.log(JSON.stringify({logged_in: false}));
+else if (args[0] === "login") console.log("https://other.example/?mock-private-challenge");
+"#,
+    )
+    .unwrap();
+    let t = TestHub::start_with(|config| {
+        config.detect_accounts = false;
+        config.plugins.insert(
+            "qoder-cn".into(),
+            crossagents_plugins::PluginConfig {
+                native_command: vec!["node".into(), cli.display().to_string()],
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let plugin_list: ListPluginsResponse = t
+        .get("/v1/plugins")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(plugin_list.plugins.iter().any(|p| p.name == "qoder"));
+    let cn = plugin_list
+        .plugins
+        .iter()
+        .find(|p| p.name == "qoder-cn")
+        .unwrap();
+    assert_eq!(cn.driver, crossagents_core::DriverKind::QoderNative);
+    assert!(!cn.capabilities.rate_limits);
+    assert!(cn.cli.as_ref().unwrap().installed);
+    let nodes: crossagents_api_types::ListNodesResponse = t
+        .get("/v1/nodes")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local = nodes.nodes.iter().find(|node| node.local).unwrap();
+    assert!(
+        local
+            .plugins
+            .iter()
+            .any(|p| p.name == "qoder-cn" && p.installed)
+    );
+    assert!(local.plugins.iter().any(|p| p.name == "qoder"));
+    let created = t
+        .post("/v1/accounts")
+        .json(&json!({ "provider": "qoder-cn", "id": "cn-test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let endpoint = "/v1/accounts/cn-test/login";
+    let started: crossagents_api_types::LoginStarted = t
+        .post(endpoint)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started.local_browser, Some(true));
+    assert_eq!(started.url, None);
+    assert_eq!(
+        t.delete(endpoint).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        t.client
+            .delete(t.url(endpoint))
+            .bearer_auth(&t.hub.read_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
+
+
+#[tokio::test]
 async fn create_agent_cursor_permission() {
     let t = TestHub::start().await;
     let cwd = t._home.path().display().to_string();

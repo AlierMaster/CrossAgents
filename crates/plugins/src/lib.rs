@@ -214,6 +214,11 @@ impl Profile {
     }
 
     fn resolve(&self, kind: DriverKind) -> Result<Resolved, CoreError> {
+        if self.name == "qoder-cn" && kind != DriverKind::QoderNative {
+            return Err(CoreError::Conflict(
+                "the selected driver belongs to a different Qoder plugin".into(),
+            ));
+        }
         let warning = None;
         let mut drivers = self.drivers.lock().expect("driver cache poisoned");
         if let Some(driver) = drivers.get(&kind) {
@@ -271,10 +276,23 @@ impl Profile {
                 self.config.cli(),
                 self.config.models.clone(),
             )),
-            DriverKind::QoderNative => Arc::new(
-                QoderNativeDriver::new(&self.name, self.config.cli(), self.config.models.clone())
+            DriverKind::QoderNative => {
+                use crossagents_drivers::claude_native::wire::Flavor;
+                let flavor = if self.name == "qoder-cn" {
+                    Flavor::QoderCn
+                } else {
+                    Flavor::Qoder
+                };
+                Arc::new(
+                    QoderNativeDriver::with_flavor(
+                        &self.name,
+                        self.config.cli(),
+                        self.config.models.clone(),
+                        flavor,
+                    )
                     .pinned(self.pinned_models),
-            ),
+                )
+            }
         };
         drivers.insert(kind, driver.clone());
         Ok(Resolved { driver, warning })
@@ -449,7 +467,7 @@ mod tests {
     /// here changes behaviour, not formatting.
     #[test]
     fn the_built_in_descriptions_say_what_the_functions_said() {
-        assert_eq!(builtin::all().len(), 8);
+        assert_eq!(builtin::all().len(), 9);
 
         let claude = builtin::config("claude").unwrap();
         assert_eq!(
@@ -604,6 +622,7 @@ mod tests {
                 "gemini",
                 "mock",
                 "qoder",
+                "qoder-cn",
                 "with"
             ]
         );

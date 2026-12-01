@@ -2,13 +2,14 @@
 //! call these routes.
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Extension;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::{MatchedPath, Path, Query, Request, State};
+use axum::extract::{ConnectInfo as Peer, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -244,7 +245,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/accounts/{id}/status", get(account_status))
         .route("/v1/accounts/{id}/usage", get(account_usage))
         .route("/v1/accounts/{id}/models", get(account_models))
-        .route("/v1/accounts/{id}/login", post(account_login))
+        .route(
+            "/v1/accounts/{id}/login",
+            post(account_login).delete(account_login_cancel),
+        )
         .route("/v1/accounts/{id}/egress", post(set_account_egress))
         .route("/v1/egress/candidates", get(egress_candidates))
         .route("/v1/egress/proxies", post(save_egress_proxy))
@@ -2407,7 +2411,10 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         verified: config
             .map(|config| config.verified.clone())
             .filter(|series| !series.is_empty()),
-        unverified: config.is_some_and(|config| config.unverified(found.as_deref())),
+        unverified: config.is_some_and(|config| {
+            (name == "qoder-cn" && config.verified.is_empty() && found.is_some())
+                || config.unverified(found.as_deref())
+        }),
         version_status: standing.as_ref().map(|s| s.status.to_owned()),
         last_ok_at: standing.as_ref().and_then(|s| s.last_ok_at),
         last_protocol_fail_at: standing.as_ref().and_then(|s| s.last_protocol_fail_at),
@@ -4107,8 +4114,34 @@ async fn account_models(
 async fn account_login(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    peer: Option<Extension<Peer<SocketAddr>>>,
+    Extension(grant): Extension<crate::access::Grant>,
 ) -> ApiResult<Json<LoginStarted>> {
-    Ok(Json(state.accounts.login(&id).await?))
+    Ok(Json(state.accounts.login(&id, login_is_local(peer, &grant)).await?))
+}
+
+async fn account_login_cancel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    peer: Option<Extension<Peer<SocketAddr>>>,
+    Extension(grant): Extension<crate::access::Grant>,
+) -> ApiResult<StatusCode> {
+    if !login_is_local(peer, &grant) {
+        return Err(CoreError::Unsupported(
+            "cancel Qoder CN sign-in on the execution machine".into(),
+        )
+        .into());
+    }
+    state.accounts.cancel_local_login(&id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn login_is_local(
+    peer: Option<Extension<Peer<SocketAddr>>>,
+    grant: &crate::access::Grant,
+) -> bool {
+    matches!(grant, crate::access::Grant::Level(crate::access::Level::Admin))
+        && peer.is_some_and(|Extension(Peer(addr))| addr.ip().to_canonical().is_loopback())
 }
 
 async fn set_account_egress(

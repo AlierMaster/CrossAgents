@@ -3084,12 +3084,16 @@ impl Runtime {
         // The account's environment, as the session gets it; `resume::build` keeps only the
         // config directories and proxies of it.
         let mut env = match &self.setup {
+            Some(setup) if matches!(agent.plugin.as_str(), "qoder" | "qoder-cn") => {
+                setup.environment(&agent).await?
+            }
             Some(setup) if !external => setup.environment(&agent).await.unwrap_or_default(),
             _ => Vec::new(),
         };
         env.extend(resume::proxy_env(kind));
+        let qoder_cn = agent.plugin == "qoder-cn";
         let session_file = match (kind, &session_id) {
-            (Some(kind), Some(id)) => resume::claude_config_dir(kind, &env)
+            (Some(kind), Some(id)) => resume::claude_config_dir(kind, qoder_cn, &env)
                 .and_then(|dir| resume::find_session_file(&dir, id)),
             _ => None,
         };
@@ -3097,6 +3101,7 @@ impl Runtime {
             name: agent.name.clone(),
             external,
             kind,
+            qoder_cn,
             resumes,
             session_id,
             context_lost: agent.context_lost().map(str::to_owned),

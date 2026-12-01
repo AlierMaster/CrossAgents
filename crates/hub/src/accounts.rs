@@ -20,6 +20,7 @@ use crossagents_core::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// The `originator` Claude Code and Codex record for a session CrossAgents started.
 pub(crate) const ORIGIN_CROSSAGENTS: &str = "crossagents";
@@ -97,6 +98,9 @@ pub struct Accounts {
     root: PathBuf,
     /// Running login processes by account id.
     logins: Arc<Mutex<HashMap<String, LoginProcess>>>,
+    local_logins: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    local_login_tasks: TaskTracker,
+    local_login_shutdown: CancellationToken,
     /// The quota agents last reported per account, with when.
     observed: std::sync::Mutex<HashMap<String, Observation>>,
     /// Status reads, served at once: a provider read can take seconds (it may start the
@@ -397,6 +401,9 @@ impl Accounts {
                 .collect(),
             root,
             logins: Arc::default(),
+            local_logins: Arc::default(),
+            local_login_tasks: TaskTracker::new(),
+            local_login_shutdown: CancellationToken::new(),
             observed: std::sync::Mutex::default(),
             statuses: Arc::default(),
             model_reads: Arc::default(),
@@ -460,7 +467,9 @@ impl Accounts {
             let Some(home) = provider.default_home() else {
                 continue;
             };
-            if existing.iter().any(|a| same_path(&a.home, &home)) {
+            if existing.iter().any(|a| same_path(&a.home, &home))
+                || self.conflicts_with_qoder_region(name, &home, &existing)
+            {
                 continue;
             }
             let probe = Account {
@@ -481,11 +490,18 @@ impl Accounts {
             if !logged_in || existing.iter().any(|a| same_path(&a.home, &probe.home)) {
                 continue;
             }
-            let id = if existing.iter().any(|a| a.id == *name) {
-                format!("{name}-local")
-            } else {
-                name.clone()
-            };
+            let _creating = self.creating.lock().await;
+            existing = self.store().list_accounts().await?;
+            if existing.iter().any(|a| same_path(&a.home, &probe.home))
+                || self.conflicts_with_qoder_region(name, &probe.home, &existing)
+            {
+                continue;
+            }
+            let id = std::iter::once(name.clone())
+                .chain(std::iter::once(format!("{name}-local")))
+                .chain((2..).map(|n| format!("{name}-local-{n}")))
+                .find(|id| existing.iter().all(|a| a.id != *id))
+                .expect("an unused account id");
             let account = Account {
                 id,
                 label: format!("本机 {} 登录", capitalize(name)),
@@ -597,6 +613,26 @@ impl Accounts {
         })
     }
 
+    fn conflicts_with_qoder_region(
+        &self,
+        provider: &str,
+        home: &Path,
+        accounts: &[Account],
+    ) -> bool {
+        let other = match provider {
+            "qoder" => "qoder-cn",
+            "qoder-cn" => "qoder",
+            _ => return false,
+        };
+        self.providers
+            .get(other)
+            .and_then(|p| p.default_home())
+            .is_some_and(|dir| same_path(&dir, home))
+            || accounts
+                .iter()
+                .any(|a| a.provider == other && same_path(&a.home, home))
+    }
+
     pub async fn create(&self, req: CreateAccountRequest) -> Result<Account, CoreError> {
         let _creating = self.creating.lock().await;
         validate_slug(&req.id)?;
@@ -618,6 +654,17 @@ impl Accounts {
         };
         std::fs::create_dir_all(&home)
             .map_err(|e| CoreError::Storage(format!("cannot create {}: {e}", home.display())))?;
+        let accounts = self.store().list_accounts().await?;
+        if self.conflicts_with_qoder_region(&req.provider, &home, &accounts)
+            || accounts.iter().any(|a| {
+                (req.provider == "qoder-cn" || a.provider == "qoder-cn")
+                    && same_path(&a.home, &home)
+            })
+        {
+            return Err(CoreError::Conflict(
+                "Qoder CN and other accounts require separate config directories".into(),
+            ));
+        }
         let home = if req.codebuddy_site.is_some() {
             let home = dunce::canonicalize(&home)
                 .map_err(|e| CoreError::Storage(format!("cannot resolve account home: {e}")))?;
@@ -665,7 +712,9 @@ impl Accounts {
 
     /// Forgets the account. Its files stay on disk (they may be the user's own `~/.codex`).
     pub async fn remove(&self, id: &str) -> Result<(), CoreError> {
+        let _creating = self.creating.lock().await;
         self.store().delete_account(id).await?;
+        self.cancel_local_login(id).await;
         self.statuses.lock().unwrap().remove(id);
         self.model_reads.lock().unwrap().entries.remove(id);
         self.egress_blocks.lock().unwrap().remove(id);
@@ -1139,6 +1188,11 @@ impl Accounts {
         let mut env = match account_of(agent) {
             Some(id) => {
                 let account = self.store().get_account(&id).await?;
+                if matches!(agent.plugin.as_str(), "qoder" | "qoder-cn")
+                    || matches!(account.provider.as_str(), "qoder" | "qoder-cn")
+                {
+                    check_account_provider(&agent.plugin, &account)?;
+                }
                 let mut env = self.provider(&account.provider)?.agent_env(&account);
                 if agent_proxy.is_none()
                     && let Some(proxy) = account.proxy.as_deref()
@@ -1153,6 +1207,18 @@ impl Accounts {
             }
             None => {
                 let mut env = Vec::new();
+                if agent.plugin == "qoder-cn" {
+                    let provider = self.provider(&agent.plugin)?;
+                    if let Some(home) = provider.default_home() {
+                        let accounts = self.store().list_accounts().await?;
+                        if self.conflicts_with_qoder_region(&agent.plugin, &home, &accounts) {
+                            return Err(CoreError::Conflict(
+                                "Qoder CN needs a separate config directory".into(),
+                            ));
+                        }
+                        env.push(("QODERCN_CONFIG_DIR".into(), home.display().to_string()));
+                    }
+                }
                 let mut egress = None;
                 if let Some(id) = self.account_for(agent).await
                     && let Ok(account) = self.store().get_account(&id).await
@@ -1194,13 +1260,7 @@ impl Accounts {
         account_id: &str,
     ) -> Result<(), CoreError> {
         let account = self.store().get_account(account_id).await?;
-        if account.provider != agent_plugin {
-            return Err(CoreError::Conflict(format!(
-                "account {account_id:?} is a {} account; it cannot run a {agent_plugin} agent",
-                account.provider
-            )));
-        }
-        Ok(())
+        check_account_provider(agent_plugin, &account)
     }
 
     pub async fn usage(
@@ -1222,7 +1282,7 @@ impl Accounts {
         let mut total = TokenTotals::default();
         for session in &sessions {
             let ours = session.originator.as_deref() == Some(ORIGIN_CROSSAGENTS);
-            let owner = owners.get(&session.session_id);
+            let owner = session_owner(&owners, &account.provider, &session.session_id);
             let key = match by {
                 AccountUsageGroup::Day => session
                     .started_at
@@ -1317,14 +1377,25 @@ impl Accounts {
 
     /// Starts the provider's login tool for this account and returns the page to open.
     /// The outcome arrives later as `account.login_finished`.
-    pub async fn login(&self, id: &str) -> Result<LoginStarted, CoreError> {
+    pub async fn login(&self, id: &str, local: bool) -> Result<LoginStarted, CoreError> {
         let account = self.store().get_account(id).await?;
         let provider = self.provider(&account.provider)?;
+        if let Some(host) = provider.local_login_host() {
+            if !local {
+                return Err(CoreError::Unsupported(
+                    "start Qoder CN sign-in from the desktop on the execution machine".into(),
+                ));
+            }
+            return self
+                .start_local_login(id, host, crate::local_login::open_browser)
+                .await;
+        }
         if let Some(steps) = provider.manual_login(&account) {
             return Ok(LoginStarted {
                 url: None,
                 command: steps.join(" → "),
                 manual: Some(steps),
+                local_browser: None,
             });
         }
         let login = provider.login_command(&account);
@@ -1451,7 +1522,129 @@ impl Accounts {
             url,
             command: display,
             manual: None,
+            local_browser: None,
         })
+    }
+
+    async fn start_local_login<F>(
+        &self,
+        id: &str,
+        host: &'static str,
+        open: impl FnOnce(reqwest::Url) -> F + Send + 'static,
+    ) -> Result<LoginStarted, CoreError>
+    where
+        F: std::future::Future<Output = bool> + Send,
+    {
+        let _creating = self.creating.lock().await;
+        let account = self.store().get_account(id).await?;
+        let provider = self.provider(&account.provider)?.clone();
+        if provider.local_login_host() != Some(host)
+            || self.conflicts_with_qoder_region(
+                &account.provider,
+                &account.home,
+                &self.store().list_accounts().await?,
+            )
+        {
+            return Err(CoreError::Conflict(
+                "Qoder CN needs a separate account configuration".into(),
+            ));
+        }
+        let login = provider.login_command(&account);
+        let (program, args) = login
+            .command
+            .split_first()
+            .ok_or_else(|| CoreError::Agent("Qoder CN CLI is not installed".into()))?;
+        let mut logins = self.local_logins.lock().await;
+        if logins.contains_key(id) || self.local_login_shutdown.is_cancelled() {
+            return Err(CoreError::Conflict(
+                "Qoder CN sign-in is already running or shutting down".into(),
+            ));
+        }
+        let mut command = tokio::process::Command::new(resolve_program(program));
+        command.args(args).current_dir(std::env::temp_dir());
+        for key in &login.env_remove {
+            command.env_remove(key);
+        }
+        command.envs(&login.env);
+        if let Some(proxy) = account.proxy.as_deref() {
+            crossagents_drivers::process::apply_proxy_env(&mut command, Some(proxy));
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let (child, tree) = crossagents_core::process::spawn_tree_strict(&mut command)
+            .map_err(|_| CoreError::Agent("cannot start Qoder CN sign-in".into()))?;
+        let mut process = LoginProcess { child, tree };
+        self.bus
+            .publish(EventKind::AccountLoginPending {
+                id: id.to_owned(),
+                url: None,
+            })
+            .await?;
+        let cancel = self.local_login_shutdown.child_token();
+        logins.insert(id.to_owned(), cancel.clone());
+        let id = id.to_owned();
+        let logins = self.local_logins.clone();
+        let statuses = self.statuses.clone();
+        let model_reads = self.model_reads.clone();
+        let bus = self.bus.clone();
+        self.local_login_tasks.spawn(async move {
+            let sign_in = async {
+                crate::local_login::follow(&mut process.child, host, LOGIN_URL_WAIT, open).await?;
+                let status = provider.confirm_login(&account).await;
+                let ok = status.logged_in;
+                record_status(&statuses, &id, status);
+                if ok {
+                    Ok(())
+                } else {
+                    Err("Qoder CN CLI did not confirm sign-in")
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("Qoder CN sign-in cancelled"),
+                result = tokio::time::timeout(LOGIN_LIMIT, sign_in) =>
+                    result.unwrap_or(Err("Qoder CN sign-in timed out")),
+            };
+            if result.is_err() {
+                process.kill();
+                let _ = process.child.wait().await;
+            }
+            let mut logins = logins.lock().await;
+            model_reads.lock().unwrap().entries.remove(&id);
+            let _ = bus
+                .publish(EventKind::AccountLoginFinished {
+                    id: id.clone(),
+                    ok: result.is_ok(),
+                    message: result.err().map(str::to_owned),
+                })
+                .await;
+            logins.remove(&id);
+        });
+        Ok(LoginStarted {
+            url: None,
+            command: "Qoder CN CLI login".into(),
+            manual: None,
+            local_browser: Some(true),
+        })
+    }
+
+    pub async fn cancel_local_login(&self, id: &str) {
+        if let Some(cancel) = self.local_logins.lock().await.get(id) {
+            cancel.cancel();
+        }
+    }
+
+    pub async fn shutdown_local_logins(&self) {
+        // Synchronize with the region-specific launch before closing the tracker.
+        {
+            let _logins = self.local_logins.lock().await;
+            self.local_login_shutdown.cancel();
+            self.local_login_tasks.close();
+        }
+        self.local_login_tasks.wait().await;
     }
 
     /// A login whose tool serves its page locally ([`LoginCommand::serves`]): waits until
@@ -1567,6 +1760,7 @@ impl Accounts {
             url: page,
             command: display,
             manual: None,
+            local_browser: None,
         })
     }
 }
@@ -1773,6 +1967,16 @@ fn capitalize(word: &str) -> String {
         .unwrap_or_default()
 }
 
+fn check_account_provider(agent_plugin: &str, account: &Account) -> Result<(), CoreError> {
+    if account.provider != agent_plugin {
+        return Err(CoreError::Conflict(format!(
+            "account {:?} is a {} account; it cannot run a {agent_plugin} agent",
+            account.id, account.provider
+        )));
+    }
+    Ok(())
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(a) == canon(b)
@@ -1887,10 +2091,22 @@ pub(crate) struct Owner {
     pub(crate) run: Option<RunId>,
 }
 
+pub(crate) fn session_owner<'a>(
+    owners: &'a HashMap<String, Owner>,
+    provider: &str,
+    session_id: &str,
+) -> Option<&'a Owner> {
+    if matches!(provider, "qoder" | "qoder-cn") {
+        owners.get(&format!("{provider}:{session_id}"))
+    } else {
+        owners.get(session_id)
+    }
+}
+
 async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, CoreError> {
-    let mut agents: HashMap<AgentId, (String, Role)> = HashMap::new();
+    let mut agents: HashMap<AgentId, (String, Role, String)> = HashMap::new();
     let mut runs: HashMap<AgentId, RunId> = HashMap::new();
-    let mut sessions: Vec<(String, AgentId, Option<RunId>)> = Vec::new();
+    let mut sessions: Vec<(String, AgentId)> = Vec::new();
     let mut after = 0;
     loop {
         let page = store.events_since(after, 1000).await?;
@@ -1899,7 +2115,7 @@ async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, Cor
         for event in page {
             match event.kind {
                 EventKind::AgentCreated { agent } => {
-                    agents.insert(agent.id, (agent.name, agent.role));
+                    agents.insert(agent.id, (agent.name, agent.role, agent.plugin));
                 }
                 EventKind::RunCreated { run } => {
                     runs.insert(run.planner, run.id);
@@ -1912,7 +2128,7 @@ async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, Cor
                     runs.insert(agent, run_id);
                 }
                 EventKind::AgentSessionStarted { id, session_id } => {
-                    sessions.push((session_id, id, None));
+                    sessions.push((session_id, id));
                 }
                 _ => {}
             }
@@ -1920,8 +2136,11 @@ async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, Cor
     }
     Ok(sessions
         .into_iter()
-        .filter_map(|(session_id, agent, _)| {
-            let (name, role) = agents.get(&agent)?.clone();
+        .filter_map(|(mut session_id, agent)| {
+            let (name, role, provider) = agents.get(&agent)?.clone();
+            if matches!(provider.as_str(), "qoder" | "qoder-cn") {
+                session_id = format!("{provider}:{session_id}");
+            }
             Some((
                 session_id,
                 Owner {
@@ -2148,6 +2367,212 @@ mod login_tests {
     use crossagents_core::{LoginCommand, ModelInfo, SessionUsage};
     use crossagents_store_sqlite::SqliteStore;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn qoder_regions_coexist_and_cn_sign_in_stays_local_through_start_and_resume() {
+        use crossagents_core::{Driver, NameSource, PermissionPolicy, SessionSpec};
+        use crossagents_drivers::{
+            claude_native::wire::Flavor, locate::Cli, qoder_native::QoderNativeDriver,
+        };
+        use crossagents_plugins::qoder_account::QoderAccounts;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = include_str!("../tests/fixtures/qoder_regions.mjs");
+        let cli = |name: &str| {
+            let path = dir.path().join(format!("{name}.mjs"));
+            std::fs::write(&path, script).unwrap();
+            vec!["node".into(), path.display().to_string()]
+        };
+        let cn_cli = cli("qodercn");
+        let intl_cli = cli("qodercli");
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let accounts = Accounts::new(
+            bus.clone(),
+            vec![
+                Arc::new(QoderAccounts::new(Some(intl_cli.clone()))),
+                Arc::new(QoderAccounts::with_command(
+                    Flavor::QoderCn,
+                    Some(cn_cli.clone()),
+                )),
+            ],
+            dir.path().join("accounts"),
+        );
+        let create = |id: &str, provider: &str, home: Option<&Path>| CreateAccountRequest {
+            id: id.into(),
+            provider: provider.into(),
+            codebuddy_site: None,
+            label: None,
+            home: home.map(|p| p.display().to_string()),
+            import_default: false,
+        };
+        let intl = accounts
+            .create(create("qoder", "qoder", None))
+            .await
+            .unwrap();
+        assert!(
+            accounts
+                .create(create("shared", "qoder-cn", Some(&intl.home)))
+                .await
+                .is_err()
+        );
+        let cn = accounts
+            .create(create("qoder-cn", "qoder-cn", None))
+            .await
+            .unwrap();
+        assert!(
+            accounts
+                .create(create("intl-shared", "qoder", Some(&cn.home)))
+                .await
+                .is_err()
+        );
+        assert!(accounts.check_binding("qoder-cn", &intl.id).await.is_err());
+        assert!(accounts.check_binding("qoder", &cn.id).await.is_err());
+        assert!(accounts.login(&cn.id, false).await.is_err());
+        std::fs::write(intl.home.join("logged-in"), "").unwrap();
+        let before = accounts.status(&cn.id).await.unwrap();
+        assert!(!before.logged_in);
+        assert_eq!(before.note.as_deref(), Some("not logged in"));
+
+        let mut events = bus.subscribe();
+        let next_outcome = async |events: &mut tokio::sync::broadcast::Receiver<Event>| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let EventKind::AccountLoginFinished { ok, message, .. } =
+                        events.recv().await.unwrap().kind
+                    {
+                        break (ok, message);
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        let mode = cn.home.join("login-mode");
+        for (value, expected) in [
+            ("failure", "Qoder CN CLI exited before completing sign-in"),
+            ("no-status", "Qoder CN CLI did not confirm sign-in"),
+        ] {
+            std::fs::write(&mode, value).unwrap();
+            accounts
+                .start_local_login(&cn.id, "qoder.cn", |_| async { true })
+                .await
+                .unwrap();
+            assert_eq!(
+                next_outcome(&mut events).await,
+                (false, Some(expected.into()))
+            );
+        }
+        std::fs::write(&mode, "cancel").unwrap();
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        accounts
+            .start_local_login(&cn.id, "qoder.cn", |_| async move {
+                opened_tx.send(()).unwrap();
+                true
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), opened_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        accounts.cancel_local_login(&cn.id).await;
+        assert_eq!(
+            next_outcome(&mut events).await,
+            (false, Some("Qoder CN sign-in cancelled".into()))
+        );
+
+        let approved = cn.home.join("mock-browser-approved");
+        let started = accounts
+            .start_local_login(&cn.id, "qoder.cn", |url| async move {
+                assert_eq!(url.host_str(), Some("qoder.cn"));
+                std::fs::write(approved, "").unwrap();
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!((started.local_browser, started.url), (Some(true), None));
+        assert_eq!(next_outcome(&mut events).await, (true, None));
+        let recorded = serde_json::to_string(&store.events_since(0, 100).await.unwrap()).unwrap();
+        for private in ["mock-private", "https://qoder.cn"] {
+            assert!(!recorded.contains(private));
+        }
+        let status = accounts.status(&cn.id).await.unwrap();
+        assert!(status.logged_in);
+        assert!(status.credits.is_none() && status.rate_limits.is_empty());
+        assert_eq!(accounts.models(&cn.id).await.unwrap()[0].id, "cn-model");
+        assert_eq!(accounts.models(&intl.id).await.unwrap()[0].id, "intl-model");
+
+        let spec = async |account: &Account, model: &str| {
+            let agent = Agent {
+                node: None,
+                id: AgentId::new(),
+                name_source: NameSource::Chosen,
+                topic: None,
+                archived_at: None,
+                home: PathBuf::new(),
+                name: format!("{}-test", account.id),
+                plugin: account.provider.clone(),
+                driver: None,
+                model: Some(model.into()),
+                role: Role::Worker,
+                cwd: dir.path().to_path_buf(),
+                config: serde_json::json!({ "account": account.id, "proxy": "direct" }),
+                status: AgentStatus::Stopped,
+                created_at: Utc::now(),
+                profile: Default::default(),
+            };
+            let mut env = accounts.agent_env(&agent).await.unwrap();
+            env.extend([
+                (
+                    "QODERCN_PERSONAL_ACCESS_TOKEN".into(),
+                    "mock-cross-account".into(),
+                ),
+                ("QODERCN_MODEL".into(), "mock-cross-account".into()),
+            ]);
+            if account.provider == "qoder-cn" {
+                env.push(("QODER_CONFIG_DIR".into(), intl.home.display().to_string()));
+            }
+            SessionSpec {
+                agent,
+                env,
+                mcp_servers: vec![],
+                permission: PermissionPolicy::Bypass,
+                permissions: None,
+                command: None,
+                instructions: None,
+                events: mpsc::unbounded_channel().0,
+            }
+        };
+        for (flavor, account, command, model) in [
+            (Flavor::Qoder, &intl, intl_cli, "intl-model"),
+            (Flavor::QoderCn, &cn, cn_cli, "cn-model"),
+        ] {
+            let file = serde_json::json!({ "mcpServers": { (model): { "command": "mock-mcp" } } });
+            std::fs::write(account.home.join("settings.json"), file.to_string()).unwrap();
+            let driver =
+                QoderNativeDriver::with_flavor(&account.provider, Cli::at(command), vec![], flavor);
+            let session = driver.open(spec(account, model).await).await.unwrap();
+            let id = session.session_id().to_owned();
+            session.set_model(Some(model), None).await.unwrap();
+            assert_eq!(
+                session.prompt("start").await.unwrap().stop_reason,
+                crossagents_core::StopReason::EndTurn
+            );
+            session.shutdown().await;
+            let resumed = driver
+                .resume(&id, spec(account, model).await)
+                .await
+                .unwrap();
+            assert_eq!(resumed.session_id(), id);
+            assert_eq!(
+                resumed.prompt("continue").await.unwrap().stop_reason,
+                crossagents_core::StopReason::EndTurn
+            );
+            resumed.shutdown().await;
+        }
+        accounts.shutdown_local_logins().await;
+    }
 
     /// A provider whose login tool prints a page and stops, as `agent login` does once the
     /// page is done. `logged_in` is what its account reports afterwards.
@@ -2912,7 +3337,7 @@ mod login_tests {
         })
         .await;
         let mut events = bus.subscribe();
-        let started = accounts.login(&account.id).await.unwrap();
+        let started = accounts.login(&account.id, true).await.unwrap();
         assert_eq!(started.url.as_deref(), Some(url));
         assert!(started.manual.is_none());
         assert!(started.command.contains("cmd.exe") || started.command.contains("sh"));
@@ -2930,7 +3355,7 @@ mod login_tests {
         let provider = BrowserLogin(logged_in.clone());
         let (accounts, bus, _dir, account) = accounts_with_any(Arc::new(provider)).await;
         let mut events = bus.subscribe();
-        let started = accounts.login(&account.id).await.unwrap();
+        let started = accounts.login(&account.id, true).await.unwrap();
         assert!(started.url.is_none(), "nothing to open: the tool did it");
         assert!(started.manual.is_none());
         logged_in.store(true, Ordering::SeqCst);
@@ -3023,7 +3448,7 @@ mod login_tests {
         })
         .await;
         let mut events = bus.subscribe();
-        accounts.login(&account.id).await.unwrap();
+        accounts.login(&account.id, true).await.unwrap();
         assert_eq!(
             wait_for_login(&mut events).await,
             (

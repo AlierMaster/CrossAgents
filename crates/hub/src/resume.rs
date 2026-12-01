@@ -13,11 +13,12 @@ use crossagents_api_types::{ResumeCommandResponse, ResumeEnv};
 use crossagents_core::DriverKind;
 
 /// Where an account keeps its login: the only account variables a command carries.
-const CONFIG_DIRS: [&str; 4] = [
+const CONFIG_DIRS: [&str; 5] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "CODEBUDDY_CONFIG_DIR",
     "QODER_CONFIG_DIR",
+    "QODERCN_CONFIG_DIR",
 ];
 /// Proxies, as the hub hands them to the CLI.
 const PROXIES: [&str; 5] = [
@@ -26,6 +27,19 @@ const PROXIES: [&str; 5] = [
     "HTTP_PROXY",
     "http_proxy",
     "ALL_PROXY",
+];
+/// Ambient credentials and runtime selectors that could override a managed CN session.
+const QODER_CN_RESUME_UNSET: &[&str] = &[
+    "QODER_CONFIG_DIR",
+    "QODER_PERSONAL_ACCESS_TOKEN",
+    "QODER_SERVICE_ACCOUNT_KEY",
+    "QODER_SDK_ACCESS_TOKEN",
+    "QODER_REGION",
+    "QODERCN_PERSONAL_ACCESS_TOKEN",
+    "QODERCN_SERVICE_ACCOUNT_KEY",
+    "QODERCN_MODEL",
+    "QODERCN_SESSION_ID",
+    "QODERCN_WORKING_DIR",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +81,8 @@ pub struct Facts {
     pub external: bool,
     /// `None`: its plugin has no driver here.
     pub kind: Option<DriverKind>,
+    /// Qoder CN shares the driver kind, but uses its own CLI and credential directory.
+    pub qoder_cn: bool,
     /// The driver's `resume` capability.
     pub resumes: bool,
     pub session_id: Option<String>,
@@ -94,7 +110,16 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
         ..ResumeCommandResponse::default()
     };
     let (env, stripped) = printable_env(&f.env);
-    out.env = env;
+    out.env = env
+        .into_iter()
+        .filter(|var| {
+            if f.qoder_cn {
+                !CONFIG_DIRS.contains(&var.name.as_str()) || var.name == "QODERCN_CONFIG_DIR"
+            } else {
+                var.name != "QODERCN_CONFIG_DIR"
+            }
+        })
+        .collect();
     match command(f, shell, &out.env) {
         Ok(command) => out.command = Some(command),
         Err(why) => {
@@ -190,6 +215,7 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
         .collect::<Vec<_>>()
         .join(" ");
     let cwd = f.cwd.display().to_string();
+    let cn = f.qoder_cn;
     Ok(match shell {
         Shell::PowerShell => {
             let mut parts = vec![format!("Set-Location -LiteralPath {}", shell.quote(&cwd))];
@@ -197,7 +223,19 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
                 env.iter()
                     .map(|e| format!("$env:{} = {}", e.name, shell.quote(&e.value))),
             );
-            parts.push(format!("& {args}"));
+            let invoke = if cn {
+                let keys = QODER_CN_RESUME_UNSET
+                    .iter()
+                    .map(|key| shell.quote(key))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "& {{ $saved = @{{}}; try {{ foreach ($key in @({keys})) {{ +                     $saved[$key] = [Environment]::GetEnvironmentVariable($key); +                     [Environment]::SetEnvironmentVariable($key, $null) }}; & {args} +                     }} finally {{ foreach ($key in $saved.Keys) {{ +                     [Environment]::SetEnvironmentVariable($key, $saved[$key]) }} }} }}"
+                )
+            } else {
+                format!("& {args}")
+            };
+            parts.push(invoke);
             parts.join("; ")
         }
         Shell::Sh => {
@@ -205,7 +243,12 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
                 .iter()
                 .map(|e| format!("{}={} ", e.name, shell.quote(&e.value)))
                 .collect();
-            format!("cd {} && {vars}{args}", shell.quote(&cwd))
+            let env = if cn {
+                format!("env -u {} ", QODER_CN_RESUME_UNSET.join(" -u "))
+            } else {
+                String::new()
+            };
+            format!("cd {} && {env}{vars}{args}", shell.quote(&cwd))
         }
     })
 }
@@ -299,11 +342,23 @@ pub fn find_session_file(config: &Path, id: &str) -> Option<PathBuf> {
 
 /// The config directory a Claude-flavoured CLI uses with `env`: the account's, else the one
 /// the hub was started with, else the default under the user's home.
-pub fn claude_config_dir(kind: DriverKind, env: &[(String, String)]) -> Option<PathBuf> {
+pub fn claude_config_dir(
+    kind: DriverKind,
+    qoder_cn: bool,
+    env: &[(String, String)],
+) -> Option<PathBuf> {
+    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
     let (var, default) = match kind {
         DriverKind::ClaudeNative => ("CLAUDE_CONFIG_DIR", ".claude"),
         DriverKind::CodebuddyNative => ("CODEBUDDY_CONFIG_DIR", ".codebuddy"),
-        DriverKind::QoderNative => ("QODER_CONFIG_DIR", ".qoder"),
+        DriverKind::QoderNative => {
+            let flavor = if qoder_cn {
+                Flavor::QoderCn
+            } else {
+                Flavor::Qoder
+            };
+            return qoder_native::home_for(flavor, env);
+        }
         _ => return None,
     };
     env.iter()
@@ -449,6 +504,42 @@ mod tests {
             Some("cd '/w' && QODER_CONFIG_DIR='/h/.qoder-work' 'qodercli' --resume '0b5c-11'")
         );
         assert!(!r.command.unwrap().contains("secret-pat"));
+    }
+
+    #[test]
+    fn qoder_cn_resume_uses_its_executable_and_config_without_leaking_tokens() {
+        let mut f = claude(Path::new("/w"));
+        f.kind = Some(DriverKind::QoderNative);
+        f.qoder_cn = true;
+        f.program = Some(vec!["qoderclicn".into()]);
+        f.env = vec![
+            ("QODERCN_CONFIG_DIR".into(), "/h/.qoder-cn-work".into()),
+            (
+                "QODERCN_PERSONAL_ACCESS_TOKEN".into(),
+                "private-token".into(),
+            ),
+            ("QODER_CONFIG_DIR".into(), "/h/.qoder-work".into()),
+        ];
+        let result = build(&f, Shell::Sh);
+        let command = result.command.unwrap();
+        assert!(
+            command
+                .contains("QODERCN_CONFIG_DIR='/h/.qoder-cn-work' 'qoderclicn' --resume '0b5c-11'")
+        );
+        assert!(!command.contains("private-token"));
+        assert!(command.contains("-u QODERCN_PERSONAL_ACCESS_TOKEN"));
+        assert_eq!(
+            result
+                .env
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["QODERCN_CONFIG_DIR"]
+        );
+        assert_eq!(
+            claude_config_dir(DriverKind::QoderNative, true, &f.env),
+            Some(PathBuf::from("/h/.qoder-cn-work"))
+        );
     }
 
     #[test]
