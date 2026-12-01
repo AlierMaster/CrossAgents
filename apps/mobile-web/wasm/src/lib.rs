@@ -20,7 +20,10 @@ mod wasm_api {
     use tokio::sync::{oneshot, watch};
     use wasm_bindgen::prelude::*;
 
-    use crate::http1::{build_http1_request, read_http1_response, stream_http1_sse};
+    use crate::http1::{
+        build_http1_head, build_http1_request, read_http1_response, response_timeout_secs,
+        stream_http1_sse,
+    };
     use crate::protocol::{
         ALPN, Hello, Invite, Reply, TunnelConfig, candidate_relays, endpoint_addr_for,
     };
@@ -50,9 +53,16 @@ mod wasm_api {
     /// Receive buffer size for pipelined tunnel HTTP/SSE reads (64 KiB reduces read syscalls on
     /// larger `/v1/agents` and `/v1/agents/{id}/transcript` JSON payloads).
     const TUNNEL_READ_BUF: usize = 64 * 1024;
-    /// Per-request timeout over iroh QUIC streams so a rate-limited or half-open relay stream
-    /// fails cleanly instead of hanging session loading forever.
+    /// Per-request timeout for tunnel handshake & normal API calls over iroh QUIC streams.
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+    /// Per-chunk stall watchdog while streaming large upload bodies (>32 KiB).
+    const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+    /// Overall hard ceiling for a single large upload so a near-zero drip cannot hang forever.
+    const MAX_UPLOAD_MS: f64 = 600_000.0;
+    /// Stream request bodies larger than 32 KiB in chunks instead of copying them into `hello`.
+    const LARGE_BODY_THRESHOLD: usize = 32 * 1024;
+    const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+    const PROGRESS_STEP_BYTES: usize = 128 * 1024;
 
     #[wasm_bindgen(start)]
     pub fn init_wasm() {
@@ -543,42 +553,158 @@ mod wasm_api {
             Ok((send, recv))
         }
 
-        /// Executes one HTTP/1.1 REST API request through the encrypted iroh tunnel in 1 RTT.
+        /// Executes one HTTP/1.1 REST API request through the encrypted iroh tunnel.
+        /// Small requests pipeline in 1 RTT; large upload bodies (>32 KiB) stream directly in
+        /// 64 KiB chunks with a per-chunk stall watchdog and optional `on_progress(sent, total)`.
         /// Resolves to JSON `{"status":200,"body":"..."}`.
         pub async fn request(
             &self,
             method: &str,
             path: &str,
             body: Option<String>,
+            on_progress: Option<js_sys::Function>,
         ) -> Result<String, JsValue> {
-            let req_bytes = build_http1_request(
-                method,
-                path,
-                &self.token,
-                &self.client_os,
-                body.as_deref(),
-                None,
-            );
-            let exec = async {
-                let (mut send, mut recv) = self.open_pipelined_tunnel(&req_bytes).await?;
+            let body_len = body.as_deref().map_or(0, str::len);
+            let resp_timeout = Duration::from_secs(response_timeout_secs(path, body_len));
 
-                // Keep `send` open until the hub finishes writing the HTTP response: finishing the
-                // QUIC send stream early causes the hub's `copy_bidirectional` to half-close its
-                // loopback TCP socket, which hyper/axum treats as a client disconnect.
-                let response = read_http1_response(&mut recv)
-                    .await
-                    .map_err(|e| js_err("transport", &e))?;
-                let _ = send.finish();
-                Ok::<_, JsValue>(response)
-            };
-            let response = match time::timeout(REQUEST_TIMEOUT, exec).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    return Err(js_err(
-                        "transport",
-                        &format!("中继请求超时（{}s，{method} {path}）", REQUEST_TIMEOUT.as_secs()),
-                    ));
+            let response = if body_len <= LARGE_BODY_THRESHOLD {
+                let req_bytes = build_http1_request(
+                    method,
+                    path,
+                    &self.token,
+                    &self.client_os,
+                    body.as_deref(),
+                    None,
+                );
+                let exec = async {
+                    let (mut send, mut recv) = self.open_pipelined_tunnel(&req_bytes).await?;
+
+                    // Keep `send` open until the hub finishes writing the HTTP response: finishing
+                    // the QUIC send stream early causes the hub's `copy_bidirectional` to
+                    // half-close its loopback TCP socket, which hyper/axum treats as a disconnect.
+                    let response = read_http1_response(&mut recv)
+                        .await
+                        .map_err(|e| js_err("transport", &e))?;
+                    let _ = send.finish();
+                    Ok::<_, JsValue>(response)
+                };
+                match time::timeout(resp_timeout, exec).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(js_err(
+                            "transport",
+                            &format!(
+                                "中继请求超时（{}s，{method} {path}）",
+                                resp_timeout.as_secs()
+                            ),
+                        ));
+                    }
                 }
+            } else {
+                // 1. Verify tunnel auth + hub TCP reachability in 1 RTT with headers only (~300 B).
+                let req_head = build_http1_head(
+                    method,
+                    path,
+                    &self.token,
+                    &self.client_os,
+                    Some(body_len),
+                    None,
+                );
+                let (mut send, mut recv) = match time::timeout(
+                    REQUEST_TIMEOUT,
+                    self.open_pipelined_tunnel(&req_head),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(js_err(
+                            "transport",
+                            &format!(
+                                "中继握手超时（{}s，{method} {path}）",
+                                REQUEST_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                };
+
+                // 2. Stream the large body directly from the borrowed slice in 64 KiB chunks.
+                let bytes = body.as_deref().unwrap_or("").as_bytes();
+                let total = bytes.len();
+                let started_ms = js_sys::Date::now();
+                let mut sent = 0usize;
+                let mut last_reported = 0usize;
+                if let Some(cb) = &on_progress {
+                    let _ = cb.call2(
+                        &JsValue::NULL,
+                        &JsValue::from_f64(0.0),
+                        &JsValue::from_f64(total as f64),
+                    );
+                }
+                while sent < total {
+                    if js_sys::Date::now() - started_ms > MAX_UPLOAD_MS {
+                        let pct = sent.saturating_mul(100) / total.max(1);
+                        return Err(js_err(
+                            "transport",
+                            &format!("中继上传总耗时过长（已传 {pct}%，{method} {path}）"),
+                        ));
+                    }
+                    let end = (sent + UPLOAD_CHUNK_BYTES).min(total);
+                    match time::timeout(WRITE_STALL_TIMEOUT, send.write_all(&bytes[sent..end]))
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            sent = end;
+                            if sent == total
+                                || sent.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES
+                            {
+                                last_reported = sent;
+                                if let Some(cb) = &on_progress {
+                                    let _ = cb.call2(
+                                        &JsValue::NULL,
+                                        &JsValue::from_f64(sent as f64),
+                                        &JsValue::from_f64(total as f64),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            return Err(js_err(
+                                "disconnected",
+                                &format!("发送附件数据失败：{e}"),
+                            ));
+                        }
+                        Err(_) => {
+                            let pct = sent.saturating_mul(100) / total.max(1);
+                            return Err(js_err(
+                                "transport",
+                                &format!(
+                                    "中继上传停滞超时（已传 {pct}%，{}s 无进展）",
+                                    WRITE_STALL_TIMEOUT.as_secs()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let _ = time::timeout(WRITE_STALL_TIMEOUT, send.flush()).await;
+
+                // 3. Wait for the hub to finish decoding/storing attachments and return HTTP reply.
+                let response =
+                    match time::timeout(resp_timeout, read_http1_response(&mut recv)).await {
+                        Ok(Ok(resp)) => resp,
+                        Ok(Err(e)) => return Err(js_err("transport", &e)),
+                        Err(_) => {
+                            return Err(js_err(
+                                "transport",
+                                &format!(
+                                    "附件已上传，等待中心确认超时（{}s，{method} {path}）",
+                                    resp_timeout.as_secs()
+                                ),
+                            ));
+                        }
+                    };
+                let _ = send.finish();
+                response
             };
             if response.status == 401 {
                 return Err(js_err(

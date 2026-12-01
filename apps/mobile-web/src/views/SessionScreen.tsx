@@ -133,8 +133,15 @@ export function SessionScreen({
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sending, setSending] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ sent: number; total: number } | null>(null);
   const [unarchiving, setUnarchiving] = useState(false);
   const [error, setError] = useState<string>();
+  const [errorKind, setErrorKind] = useState<"load" | "send" | "other">("other");
+
+  const showError = (msg: string | undefined, kind: "load" | "send" | "other" = "other") => {
+    setError(msg);
+    setErrorKind(msg ? kind : "other");
+  };
   const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
   const [toolDetails, setToolDetails] = useState<Record<string, { output?: string; detail?: ToolDetail }>>({});
   const [loadingTools, setLoadingTools] = useState<Record<string, boolean>>({});
@@ -154,7 +161,7 @@ export function SessionScreen({
   const initialScrollDoneRef = useRef(false);
   const isNearBottomRef = useRef(true);
 
-  const sessionRefs = useSessionRefs(setError);
+  const sessionRefs = useSessionRefs((why) => showError(why, "other"));
   const heldRefIds = useMemo(() => new Set(sessionRefs.held.map((r) => r.agentId)), [sessionRefs.held]);
 
   const mention = useSessionAtMention({
@@ -219,10 +226,10 @@ export function SessionScreen({
         if (cancelled) return;
         if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
         onLoadedTranscript(JSON.parse(res.body) as Transcript);
-        setError(undefined);
+        showError(undefined);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) showError(err instanceof Error ? err.message : String(err), "load");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -441,19 +448,29 @@ export function SessionScreen({
     pendingMsgIdRef.current = clientMessageId;
 
     setSending(true);
-    setError(undefined);
+    showError(undefined);
+    setUploadProgress(photos.length > 0 ? { sent: 0, total: 1 } : null);
     mention.close();
     try {
       const canSteer = Boolean(transcript?.delivery?.state === "turn" && transcript?.capabilities?.steer);
       const onlyImages = photos.length > 0 && photos.every((p) => p.upload.mime.startsWith("image/"));
       const fallbackText = photos.length > 0 ? (onlyImages ? "请查看这张图片。" : "请查看我发送的附件。") : "";
-      const res = await transport.request("POST", `/v1/agents/${encodeURIComponent(agentId)}/messages`, {
-        text: text || fallbackText,
-        ...(canSteer ? { steer: true } : {}),
-        ...(photos.length ? { attachments: photos.map((p) => p.upload) } : {}),
-        ...(refInputs.length ? { session_refs: refInputs } : {}),
-        client_message_id: clientMessageId,
-      });
+      const res = await transport.request(
+        "POST",
+        `/v1/agents/${encodeURIComponent(agentId)}/messages`,
+        {
+          text: text || fallbackText,
+          ...(canSteer ? { steer: true } : {}),
+          ...(photos.length ? { attachments: photos.map((p) => p.upload) } : {}),
+          ...(refInputs.length ? { session_refs: refInputs } : {}),
+          client_message_id: clientMessageId,
+        },
+        photos.length > 0
+          ? {
+              onProgress: (sent, total) => setUploadProgress({ sent, total }),
+            }
+          : undefined,
+      );
       if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
       pendingMsgIdRef.current = null;
       setDraft("");
@@ -461,9 +478,10 @@ export function SessionScreen({
       sessionRefs.clear();
       scrollToBottom("smooth");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showError(err instanceof Error ? err.message : String(err), "send");
     } finally {
       setSending(false);
+      setUploadProgress(null);
     }
   }
 
@@ -574,15 +592,34 @@ export function SessionScreen({
       {error && (
         <div className="status-banner danger" style={{ paddingTop: 7 }}>
           <span className="status-banner-msg">{error}</span>
+          {errorKind === "send" ? (
+            <button
+              type="button"
+              className="status-banner-btn"
+              disabled={sending || !transport}
+              onClick={() => void send()}
+            >
+              重试发送
+            </button>
+          ) : errorKind === "load" ? (
+            <button
+              type="button"
+              className="status-banner-btn"
+              onClick={() => {
+                showError(undefined);
+                setManualReload((n) => n + 1);
+              }}
+            >
+              重试
+            </button>
+          ) : null}
           <button
             type="button"
-            className="status-banner-btn"
-            onClick={() => {
-              setError(undefined);
-              setManualReload((n) => n + 1);
-            }}
+            className="status-banner-close"
+            onClick={() => showError(undefined)}
+            aria-label="关闭提示"
           >
-            重试
+            <X size={13} />
           </button>
         </div>
       )}
@@ -849,6 +886,32 @@ export function SessionScreen({
                     </div>
                   ),
                 )}
+              </div>
+            )}
+
+            {sending && uploadProgress && (
+              <div className="composer-upload-bar" role="status" aria-live="polite">
+                <div className="composer-upload-head">
+                  <span>
+                    {uploadProgress.total > 1 && uploadProgress.sent < uploadProgress.total
+                      ? `正在上传附件 ${Math.min(99, Math.round((uploadProgress.sent / uploadProgress.total) * 100))}%（${formatBytes(uploadProgress.sent)} / ${formatBytes(uploadProgress.total)}）`
+                      : uploadProgress.total > 1
+                        ? "附件已上传，等待中心保存…"
+                        : "正在准备上传附件…"}
+                  </span>
+                </div>
+                <div className="m-media-bar">
+                  <span
+                    style={{
+                      width: `${
+                        uploadProgress.total > 1
+                          ? Math.min(100, Math.max(4, Math.round((uploadProgress.sent / uploadProgress.total) * 100)))
+                          : 8
+                      }%`,
+                      transition: "width 0.2s ease",
+                    }}
+                  />
+                </div>
               </div>
             )}
 

@@ -317,6 +317,22 @@ a {
   flex: none;
 }
 
+.status-banner-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  color: inherit;
+  opacity: 0.78;
+  flex: none;
+}
+
+.status-banner-close:active {
+  opacity: 1;
+  background: var(--hover);
+}
+
 .nav-bar {
   display: flex;
   align-items: center;
@@ -1937,6 +1953,25 @@ a {
   color: #fff;
   display: grid;
   place-items: center;
+}
+
+.composer-upload-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  border: 1px solid var(--border);
+}
+
+.composer-upload-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .composer-textarea {

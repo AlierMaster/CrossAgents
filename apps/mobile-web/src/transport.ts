@@ -19,6 +19,10 @@ export interface HttpReply {
   body: string;
 }
 
+export interface RequestOptions {
+  onProgress?: (sent: number, total: number) => void;
+}
+
 export interface EventHandle {
   cancel(): void;
 }
@@ -48,7 +52,7 @@ export interface HubTransport {
   /** Fast post-background/screen-unlock liveness probe so dead iOS sockets fail in <1-3.5s
    *  instead of stalling requests for 35s. */
   wakeCheck?(): Promise<"alive" | "dead">;
-  request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<HttpReply>;
+  request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown, opts?: RequestOptions): Promise<HttpReply>;
   subscribeEvents(
     since: number | undefined,
     onEvent: (rawJson: string) => void,
@@ -216,7 +220,12 @@ interface WasmLinkModule {
 
 interface WasmLinkSessionInstance {
   connected_relay(): string;
-  request(method: string, path: string, body?: string): Promise<string>;
+  request(
+    method: string,
+    path: string,
+    body?: string,
+    onProgress?: (sent: number, total: number) => void,
+  ): Promise<string>;
   subscribe_events(
     since: number | undefined,
     onEvent: (json: string) => void,
@@ -731,10 +740,15 @@ export class IrohWasmTransport implements HubTransport {
     }
   }
 
-  async request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<HttpReply> {
+  async request(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: RequestOptions,
+  ): Promise<HttpReply> {
     try {
       const jsonBody = body === undefined ? undefined : JSON.stringify(body);
-      const raw = await this.session.request(method, path, jsonBody);
+      const raw = await this.session.request(method, path, jsonBody, opts?.onProgress);
       return JSON.parse(raw) as HttpReply;
     } catch (err) {
       throw parseWasmError(err);
@@ -800,7 +814,44 @@ export class DirectHttpTransport implements HubTransport {
     this.token = record.token;
   }
 
-  async request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<HttpReply> {
+  async request(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: RequestOptions,
+  ): Promise<HttpReply> {
+    const jsonBody = body === undefined ? undefined : JSON.stringify(body);
+    if (opts?.onProgress && jsonBody !== undefined && typeof XMLHttpRequest !== "undefined") {
+      const total = jsonBody.length;
+      opts.onProgress(0, total);
+      return new Promise<HttpReply>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(method, `${this.baseUrl}${path}`);
+        xhr.setRequestHeader("Authorization", `Bearer ${this.token}`);
+        xhr.setRequestHeader("x-crossagents-client-os", detectClientOs());
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            opts.onProgress?.(ev.loaded, ev.total);
+          }
+        };
+        xhr.onload = () => {
+          opts.onProgress?.(total, total);
+          if (xhr.status === 401) {
+            reject(new TransportError("unauthorized", "设备授权已失效或被中心吊销", 401));
+          } else {
+            resolve({ status: xhr.status, body: xhr.responseText });
+          }
+        };
+        xhr.onerror = () => {
+          reject(new TransportError("hub_offline", "无法访问中心地址（上传中断）"));
+        };
+        xhr.onabort = () => {
+          reject(new TransportError("transport", "上传已取消"));
+        };
+        xhr.send(jsonBody);
+      });
+    }
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}${path}`, {
@@ -808,9 +859,9 @@ export class DirectHttpTransport implements HubTransport {
         headers: {
           Authorization: `Bearer ${this.token}`,
           "x-crossagents-client-os": detectClientOs(),
-          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(jsonBody === undefined ? {} : { "Content-Type": "application/json" }),
         },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: jsonBody,
       });
     } catch (err) {
       throw new TransportError("hub_offline", `无法访问中心地址：${err instanceof Error ? err.message : String(err)}`);
@@ -1148,22 +1199,27 @@ export class HybridTransport implements HubTransport {
       });
   }
 
-  async request(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<HttpReply> {
+  async request(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: RequestOptions,
+  ): Promise<HttpReply> {
     const rtc = this.webrtc;
     if (rtc && !rtc.isClosed()) {
       try {
-        return await rtc.request(method, path, body);
+        return await rtc.request(method, path, body, opts);
       } catch (err) {
         const te = err instanceof TransportError ? err : new TransportError("transport", String(err));
         if (te.code === "unauthorized") throw te;
         this.handleP2pDropped(te.message);
         if (method === "GET" && !this.primary.isClosed()) {
-          return this.primary.request(method, path, body);
+          return this.primary.request(method, path, body, opts);
         }
         throw te;
       }
     }
-    return this.primary.request(method, path, body);
+    return this.primary.request(method, path, body, opts);
   }
 
   async subscribeEvents(

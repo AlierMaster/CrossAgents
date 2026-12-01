@@ -4,7 +4,13 @@ declare module "*crossagents_link_wasm.js" {
   export function redeem_invite(code: string, deviceName: string, os: string): Promise<string>;
   export class WasmLinkSession {
     static connect(configJson: string): Promise<WasmLinkSession>;
-    request(method: string, path: string, body?: string): Promise<string>;
+    connected_relay(): string;
+    request(
+      method: string,
+      path: string,
+      body?: string,
+      onProgress?: (sent: number, total: number) => void,
+    ): Promise<string>;
     subscribe_events(
       since: number | undefined,
       onEvent: (json: string) => void,
