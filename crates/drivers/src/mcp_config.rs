@@ -45,10 +45,9 @@ pub fn user_config(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> 
             Some(dir) => Some(dir.join("mcp.json")),
             None => Some(home()?.join(".codebuddy").join("mcp.json")),
         },
-        Flavor::Qoder => match var(env, "QODER_CONFIG_DIR") {
-            Some(dir) => Some(dir.join("settings.json")),
-            None => Some(home()?.join(".qoder").join("settings.json")),
-        },
+        Flavor::Qoder | Flavor::QoderCn => {
+            Some(crate::qoder_native::home_for(flavor, env)?.join("settings.json"))
+        }
     }
 }
 
@@ -61,7 +60,7 @@ pub fn config_arg(
     hub: &[McpServerSpec],
 ) -> Option<String> {
     let mut servers = hub_servers(hub);
-    if matches!(flavor, Flavor::Claude | Flavor::Qoder)
+    if (flavor == Flavor::Claude || flavor.is_qoder())
         && let Some(path) = user_config(flavor, env)
     {
         for (name, server) in read_servers(&path) {

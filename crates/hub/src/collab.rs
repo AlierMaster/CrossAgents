@@ -110,10 +110,11 @@ impl CollabSetup {
             return Ok(Vec::new());
         }
         let account = self.accounts.agent_env(agent).await?;
-        let env = with_project_env(
+        let mut env = with_project_env(
             account,
             worktree_env(&self.worktrees, &agent.cwd, self.shims.as_deref()),
         );
+        self.accounts.check_qoder_env(agent, &mut env).await?;
         Ok(env)
     }
 }
@@ -159,12 +160,12 @@ impl SessionSetup for CollabSetup {
             // Remote nodes run their own local CLIs, logins, proxies and filesystem.
             Vec::new()
         } else {
+            let agent_env = self.agent_env(agent).await?;
             // An existing agent does not open a session on a CLI below its description's floor
             // either: the same gate `POST /v1/agents` puts on new ones, for agents made before it
             // (docs/research/multica.md §2.9). A CLI that has not answered its version starts as
             // before.
             crate::version_gate::check(agent, &self.plugins).await?;
-            let agent_env = self.agent_env(agent).await?;
             // Use the driver's existing proxy-only refusal for sessions that have no proxy,
             // including drivers which do not otherwise run the vendor reachability probe.
             if crossagents_drivers::process::effective_proxy_url(&agent_env).is_none() {

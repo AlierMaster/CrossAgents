@@ -86,8 +86,8 @@ impl ClaudeNativeDriver {
 
     /// The command a session runs: the agent's own when it names one, else the CLI the
     /// description finds now -- installed, moved or updated since the hub started.
-    fn command_for(&self, spec: &SessionSpec) -> Vec<String> {
-        match &spec.command {
+    pub(crate) fn command_for(&self, command: Option<&[String]>) -> Vec<String> {
+        match command {
             Some(command) => self.cli.launch(command),
             None => self.cli.command().unwrap_or_else(|| {
                 self.cli
@@ -99,7 +99,7 @@ impl ClaudeNativeDriver {
     }
 
     async fn start(&self, spec: SessionSpec, start: Start) -> Result<ClaudeSession, CoreError> {
-        let command = self.command_for(&spec);
+        let command = self.command_for(spec.command.as_deref());
         ClaudeSession::spawn(command, launch_for(&spec), start, spec, self.flavor).await
     }
 }
@@ -160,7 +160,7 @@ impl Driver for ClaudeNativeDriver {
             set_model: true,
             structured_diff: false,
             usage: true,
-            rate_limits: true,
+            rate_limits: self.flavor != Flavor::QoderCn,
             permission_callback: true,
             compaction: true,
             // stream-json content blocks: images and PDFs as such, text inlined
@@ -216,10 +216,13 @@ impl Driver for ClaudeNativeDriver {
         turn_running: bool,
         spec: SessionSpec,
     ) -> Result<Option<Box<dyn DriverSession>>, CoreError> {
+        let command = self.command_for(spec.command.as_deref());
+        if self.flavor.is_qoder() {
+            crate::qoder_native::validate_command(self.flavor, &command)?;
+        }
         let Some(launched) = launch::adopt(&owner_of(self.flavor, session_id)).await else {
             return Ok(None);
         };
-        let command = self.command_for(&spec);
         Ok(Some(Box::new(ClaudeSession::adopt(
             launched?,
             session_id.to_owned(),
@@ -886,7 +889,7 @@ impl ClaudeSession {
     /// it). Supported by Claude Code and Qoder CLI; CodeBuddy does not know the request.
     /// Best effort.
     async fn refresh_context(&self) {
-        if !matches!(self.flavor, Flavor::Claude | Flavor::Qoder) {
+        if self.flavor != Flavor::Claude && !self.flavor.is_qoder() {
             return;
         }
         let request = json!({ "subtype": "get_context_usage" });
@@ -952,6 +955,9 @@ impl ClaudeSession {
         spec: SessionSpec,
         flavor: Flavor,
     ) -> Result<Self, CoreError> {
+        if flavor.is_qoder() {
+            crate::qoder_native::validate_command(flavor, &command)?;
+        }
         let (program, extra) = command.split_first().ok_or_else(|| {
             CoreError::Agent(format!("empty {} launch command", flavor.program()))
         })?;
@@ -961,8 +967,13 @@ impl ClaudeSession {
                 Flavor::Codebuddy => {
                     crate::codebuddy_native::adopt_transcript(from, &spec.agent.cwd, &spec.env);
                 }
-                Flavor::Qoder => {
-                    crate::qoder_native::adopt_transcript(from, &spec.agent.cwd, &spec.env);
+                Flavor::Qoder | Flavor::QoderCn => {
+                    crate::qoder_native::adopt_transcript_for(
+                        flavor,
+                        from,
+                        &spec.agent.cwd,
+                        &spec.env,
+                    );
                 }
                 Flavor::Claude => {}
             }
@@ -973,6 +984,7 @@ impl ClaudeSession {
         let mut args = extra.to_vec();
         args.extend(wire::args(&launch, &start, flavor));
         let mut env = match flavor {
+            Flavor::QoderCn => Vec::new(),
             Flavor::Qoder => vec![
                 // Without this, Qoder CLI zeroes out every token count in stream-json.
                 ("QODER_EXPOSE_TOKEN_USAGE".to_owned(), "1".to_owned()),
@@ -1000,7 +1012,9 @@ impl ClaudeSession {
         env.extend(check_proxy(&spec.env, Some(&api_host), egress).await?);
         let env_remove = match flavor {
             Flavor::Codebuddy => crate::codebuddy_native::prepare_env(&mut env),
-            Flavor::Qoder => crate::qoder_native::prepare_env(&mut env),
+            Flavor::Qoder | Flavor::QoderCn => {
+                crate::qoder_native::prepare_env_for(flavor, &mut env)
+            }
             Flavor::Claude => Vec::new(),
         };
         let launched = launch::launch(LaunchSpec {
@@ -1120,6 +1134,9 @@ impl ClaudeSession {
 
     /// Reads every limit and the plan, at most once a minute. Best effort.
     async fn refresh_limits(&self) {
+        if self.flavor == Flavor::QoderCn {
+            return;
+        }
         {
             let mut last = self.last_limits.lock().expect("limits lock");
             if last.is_some_and(|at| at.elapsed() < LIMITS_EVERY) {
@@ -1128,6 +1145,7 @@ impl ClaudeSession {
             *last = Some(Instant::now());
         }
         let request = match self.flavor {
+            Flavor::QoderCn => return,
             Flavor::Qoder => json!({ "subtype": "get_usage_info" }),
             Flavor::Claude | Flavor::Codebuddy => {
                 json!({ "subtype": "get_usage", "skip_behaviors": true })
@@ -1135,6 +1153,7 @@ impl ClaudeSession {
         };
         if let Ok(usage) = self.shared.control(request, CLEANUP_TIMEOUT).await {
             let limits = match self.flavor {
+                Flavor::QoderCn => return,
                 Flavor::Qoder => wire::qoder_usage_limits(&usage),
                 Flavor::Claude | Flavor::Codebuddy => wire::usage_limits(&usage),
             };
@@ -1320,7 +1339,7 @@ impl DriverSession for ClaudeSession {
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
         self.check_open()?;
-        if self.flavor == Flavor::Qoder {
+        if self.flavor.is_qoder() {
             if let Some(model) = model {
                 let mut request = json!({ "subtype": "set_model", "model": model });
                 if let Some(effort) = effort {

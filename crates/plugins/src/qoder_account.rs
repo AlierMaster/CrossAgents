@@ -17,7 +17,7 @@ use crossagents_core::{
     Account, AccountProvider, AccountStatus, CoreError, DataSource, LoginCommand, ModelInfo,
     RequestUsage, SessionUsage, TokenTotals, mask_email,
 };
-use crossagents_drivers::claude_native::wire;
+use crossagents_drivers::claude_native::wire::{self, Flavor};
 use crossagents_drivers::locate::Cli;
 use crossagents_drivers::process::system_proxy_env;
 use crossagents_drivers::qoder_native;
@@ -37,6 +37,7 @@ enum CliLookup {
 }
 
 pub struct QoderAccounts {
+    flavor: Flavor,
     command: CliLookup,
     live: Mutex<HashMap<PathBuf, LiveEntry>>,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
@@ -45,6 +46,7 @@ pub struct QoderAccounts {
 impl Default for QoderAccounts {
     fn default() -> Self {
         Self {
+            flavor: Flavor::Qoder,
             command: CliLookup::Live(crate::builtin::cli("qoder")),
             live: Mutex::default(),
             scanned: Mutex::default(),
@@ -53,8 +55,22 @@ impl Default for QoderAccounts {
 }
 
 impl QoderAccounts {
-    pub fn new(command: Option<Vec<String>>) -> Self {
+    pub fn cn(cli: Option<Cli>) -> Self {
         Self {
+            flavor: Flavor::QoderCn,
+            command: CliLookup::Live(cli),
+            live: Mutex::default(),
+            scanned: Mutex::default(),
+        }
+    }
+
+    pub fn new(command: Option<Vec<String>>) -> Self {
+        Self::with_command(Flavor::Qoder, command)
+    }
+
+    pub fn with_command(flavor: Flavor, command: Option<Vec<String>>) -> Self {
+        Self {
+            flavor,
             command: CliLookup::Fixed(command),
             live: Mutex::default(),
             scanned: Mutex::default(),
@@ -63,23 +79,37 @@ impl QoderAccounts {
 
     fn command(&self) -> Option<Vec<String>> {
         match &self.command {
-            CliLookup::Live(cli) => cli.as_ref().and_then(Cli::command),
-            CliLookup::Fixed(command) => command.clone(),
+            CliLookup::Live(cli) => qoder_native::lookup_command(self.flavor, cli.as_ref()?),
+            CliLookup::Fixed(command) => command
+                .as_ref()
+                .filter(|command| qoder_native::validate_command(self.flavor, command).is_ok())
+                .cloned(),
         }
     }
 
     /// `QODER_CONFIG_DIR` for non-default accounts; empty for `~/.qoder`.
     fn env_for(&self, account: &Account) -> Vec<(String, String)> {
-        if self
-            .default_home()
-            .is_some_and(|home| same_path(&home, &account.home))
+        if self.flavor == Flavor::Qoder
+            && self
+                .default_home()
+                .is_some_and(|home| same_path(&home, &account.home))
         {
             return Vec::new();
         }
         vec![(
-            "QODER_CONFIG_DIR".to_owned(),
+            qoder_native::config_root(self.flavor).0.to_owned(),
             account.home.display().to_string(),
         )]
+    }
+
+    fn probe_env(&self, account: &Account) -> Vec<(String, String)> {
+        let mut env = self.env_for(account);
+        if self.flavor == Flavor::QoderCn {
+            env.extend(crossagents_drivers::process::explicit_proxy_env(
+                account.proxy.as_deref(),
+            ));
+        }
+        env
     }
 
     async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
@@ -100,22 +130,51 @@ impl QoderAccounts {
         };
         let Some(command) = self.command() else {
             status.note = Some(
-                "the Qoder CLI is not installed (npm install -g @qoder-ai/qodercli)".into(),
+                if self.flavor == Flavor::QoderCn {
+                    "the Qoder CN CLI is not installed"
+                } else {
+                    "the Qoder CLI is not installed (npm install -g @qoder-ai/qodercli)"
+                }
+                .into(),
             );
             return (status, Vec::new());
         };
-        let env = self.env_for(account);
-        let Some(auth) = qoder_native::auth_status(&command, &env).await else {
-            status.note = Some("cannot run qodercli status".into());
+        let env = self.probe_env(account);
+        let Some(auth) = qoder_native::auth_status_for(self.flavor, &command, &env).await else {
+            status.note = Some(format!("cannot read {} CLI status", self.name()));
             return (status, Vec::new());
         };
-        apply_auth_status(&mut status, &auth);
+        if self.flavor == Flavor::QoderCn {
+            status.logged_in = auth.get("logged_in").and_then(Value::as_bool) == Some(true);
+            if auth.get("logged_in").is_some_and(Value::is_boolean) {
+                status.source = Some(DataSource::Live);
+                status.as_of = Some(Utc::now());
+            }
+            status.note = Some(
+                if status.logged_in {
+                    "Qoder CN account quota is unavailable"
+                } else if status.source.is_some() {
+                    "not logged in"
+                } else {
+                    "cannot read Qoder CN login state"
+                }
+                .into(),
+            );
+        } else {
+            apply_auth_status(&mut status, &auth);
+        }
         if !status.logged_in {
             return (status, Vec::new());
         }
         let (models_res, usage_res) = tokio::join!(
-            qoder_native::list_models(&command, &env),
-            qoder_native::probe_usage(&command, &env),
+            qoder_native::list_models_for(self.flavor, &command, &env),
+            async {
+                if self.flavor == Flavor::Qoder {
+                    Some(qoder_native::probe_usage(&command, &env).await)
+                } else {
+                    None
+                }
+            },
         );
         let models = match models_res {
             Ok(list) => list
@@ -133,7 +192,7 @@ impl QoderAccounts {
             Err(_) => Vec::new(),
         };
         match usage_res {
-            Ok(usage) => {
+            Some(Ok(usage)) => {
                 if let Some(limits) = wire::qoder_usage_limits(&usage) {
                     status.rate_limits = limits.windows;
                     status.limit_reached = limits.reached.is_some();
@@ -149,11 +208,25 @@ impl QoderAccounts {
                 status.source = Some(DataSource::Live);
                 status.as_of = Some(Utc::now());
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 status.note = Some(format!("cannot read quota: {err}"));
             }
+            None => {}
         }
         (status, models)
+    }
+
+    async fn refresh_live(&self, account: &Account) -> AccountStatus {
+        let started = Instant::now();
+        let (status, models) = self.read_status(account).await;
+        let mut live = self.live.lock().unwrap();
+        if let Some((at, status, _)) = live.get(&account.home)
+            && *at > started
+        {
+            return status.clone();
+        }
+        live.insert(account.home.clone(), (started, status.clone(), models));
+        status
     }
 }
 
@@ -319,11 +392,15 @@ fn scan_transcript(path: &Path) -> Option<SessionUsage> {
 #[async_trait]
 impl AccountProvider for QoderAccounts {
     fn name(&self) -> &str {
-        "qoder"
+        if self.flavor == Flavor::QoderCn {
+            "qoder-cn"
+        } else {
+            "qoder"
+        }
     }
 
     fn default_home(&self) -> Option<PathBuf> {
-        qoder_native::default_home()
+        qoder_native::default_home_for(self.flavor)
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
@@ -332,12 +409,7 @@ impl AccountProvider for QoderAccounts {
         {
             return status.clone();
         }
-        let (status, models) = self.read_status(account).await;
-        self.live.lock().unwrap().insert(
-            account.home.clone(),
-            (Instant::now(), status.clone(), models),
-        );
-        status
+        self.refresh_live(account).await
     }
 
     async fn sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
@@ -393,14 +465,22 @@ impl AccountProvider for QoderAccounts {
     /// Runs `qodercli login` with `NO_BROWSER=1`: the CLI prints the OAuth URL to stdout
     /// (which the hub extracts for the GUI) and exits 0 once browser login finishes.
     fn login_command(&self, account: &Account) -> LoginCommand {
-        let mut command = self.command().unwrap_or_else(|| vec!["qodercli".into()]);
-        command.push("login".into());
+        let mut command = self.command().unwrap_or_else(|| {
+            if self.flavor == Flavor::QoderCn {
+                Vec::new()
+            } else {
+                vec!["qodercli".into()]
+            }
+        });
+        if !command.is_empty() {
+            command.push("login".into());
+        }
         let mut env: Vec<_> = system_proxy_env()
             .into_iter()
             .chain(self.env_for(account))
             .chain([("NO_BROWSER".to_owned(), "1".to_owned())])
             .collect();
-        let env_remove = qoder_native::prepare_env(&mut env);
+        let env_remove = qoder_native::prepare_env_for(self.flavor, &mut env);
         LoginCommand {
             command,
             env: env.into_iter().collect::<BTreeMap<_, _>>(),
@@ -408,6 +488,14 @@ impl AccountProvider for QoderAccounts {
             serves: None,
             opens_browser: false,
         }
+    }
+
+    fn local_login_host(&self) -> Option<&'static str> {
+        (self.flavor == Flavor::QoderCn).then_some("qoder.cn")
+    }
+
+    async fn confirm_login(&self, account: &Account) -> AccountStatus {
+        self.refresh_live(account).await
     }
 
     fn forget_status(&self, account: &Account) {

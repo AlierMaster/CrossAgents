@@ -18,6 +18,7 @@ static BUILTIN: LazyLock<Vec<(String, PluginConfig)>> = LazyLock::new(|| {
         ("gemini", include_str!("../agents/gemini.toml")),
         ("antigravity", include_str!("../agents/antigravity.toml")),
         ("qoder", include_str!("../agents/qoder.toml")),
+        ("qoder-cn", include_str!("../agents/qoder-cn.toml")),
     ]
     .into_iter()
     .map(|(name, text)| {
@@ -67,7 +68,8 @@ mod tests {
                 "cursor",
                 "gemini",
                 "antigravity",
-                "qoder"
+                "qoder",
+                "qoder-cn"
             ]
         );
         for (name, config) in all() {
@@ -81,5 +83,46 @@ mod tests {
                 "{name} should say where its CLI is"
             );
         }
+    }
+
+    #[test]
+    fn qoder_cn_lookup_prefers_its_override_then_current_name_then_legacy_name() {
+        use crossagents_drivers::locate::Machine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = |name: &str| {
+            dir.path().join(if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.into()
+            })
+        };
+        let mut machine = Machine {
+            path: Some(vec![dir.path().into()]),
+            vars: Some(Default::default()),
+            home: Some(dir.path().into()),
+            registry_path: Some(Vec::new()),
+        };
+        let cn = locator("qoder-cn").unwrap();
+        let intl = locator("qoder").unwrap();
+        let intl_path = executable("qodercli");
+        std::fs::write(&intl_path, "").unwrap();
+        assert!(cn.locate_in(&machine).is_none());
+
+        let legacy = executable("qoderclicn");
+        std::fs::write(&legacy, "").unwrap();
+        assert_eq!(cn.locate_in(&machine).unwrap().path, legacy);
+        let current = executable("qodercn");
+        std::fs::write(&current, "").unwrap();
+        assert_eq!(cn.locate_in(&machine).unwrap().path, current);
+
+        machine
+            .vars
+            .as_mut()
+            .unwrap()
+            .insert("QODERCN_CLI".into(), legacy.display().to_string());
+        assert_eq!(cn.locate_in(&machine).unwrap().path, legacy);
+        assert_eq!(intl.locate_in(&machine).unwrap().path, intl_path);
+        assert!(config("qoder-cn").unwrap().verified.is_empty());
     }
 }

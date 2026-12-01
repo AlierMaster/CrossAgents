@@ -2,6 +2,7 @@
 
 /**
  * A login was started; the human finishes it in the browser.
+ * When `local_browser` is true, the execution machine opens the vendor page and keeps its URL private.
  */
 export type LoginStarted = { 
 /**
@@ -16,4 +17,4 @@ command: string,
  * Set when the hub cannot run the login for you (it happens inside the vendor's
  * interactive CLI): what to type in a terminal, in order. Nothing was started.
  */
-manual?: Array<string>, };
+manual?: Array<string>, local_browser?: boolean, };

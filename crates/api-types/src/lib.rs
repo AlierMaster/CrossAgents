@@ -3198,6 +3198,7 @@ pub struct RunCostResponse {
 }
 
 /// A login was started; the human finishes it in the browser.
+/// When `local_browser` is true, the execution machine opens the vendor page and keeps its URL private.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LoginStarted {
@@ -3210,6 +3211,9 @@ pub struct LoginStarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manual: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_browser: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
