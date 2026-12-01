@@ -80,11 +80,15 @@ const CODEBUDDY_KEPT_ENV: [&str; 3] = [
     "CODEBUDDY_INTERNET_ENVIRONMENT",
 ];
 
-/// `QODER_*` variables a session keeps when started from inside another Qoder session:
+/// A historical authentication variable also recognized by the international CLI.
+pub(crate) const QODER_LEGACY_SERVICE_ACCOUNT_KEY: &str = "QODERCN_SERVICE_ACCOUNT_KEY";
+
+/// Variables an international Qoder session keeps from another Qoder session:
 /// credentials and region selection, never the enclosing session's id or runtime role.
-const QODER_KEPT_ENV: [&str; 4] = [
+const QODER_KEPT_ENV: [&str; 5] = [
     "QODER_PERSONAL_ACCESS_TOKEN",
     "QODER_SERVICE_ACCOUNT_KEY",
+    QODER_LEGACY_SERVICE_ACCOUNT_KEY,
     "QODER_SDK_ACCESS_TOKEN",
     "QODER_REGION",
 ];
@@ -2002,6 +2006,8 @@ mod tests {
         assert!(Flavor::Qoder.withholds("QODER_CONFIG_DIR"));
         assert!(Flavor::Qoder.withholds("QODERCLI_SESSION_ID"));
         assert!(Flavor::Qoder.withholds("QODERCN_RUNTIME"));
+        assert!(!Flavor::Qoder.withholds("qodercn_service_account_key"));
+        assert!(Flavor::QoderCn.withholds("QODERCN_SERVICE_ACCOUNT_KEY"));
         assert!(!Flavor::Qoder.withholds("QODER_PERSONAL_ACCESS_TOKEN"));
         assert!(!Flavor::Qoder.withholds("QODER_REGION"));
         assert!(!Flavor::Qoder.withholds("HTTPS_PROXY"));

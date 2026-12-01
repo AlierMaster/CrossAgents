@@ -183,6 +183,32 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
             .any(|p| p.name == "qoder-cn" && p.installed)
     );
     assert!(local.plugins.iter().any(|p| p.name == "qoder"));
+    let relative_home = format!("qoder-cn-relative-{}", crossagents_core::AgentId::new());
+    let relative = t
+        .post("/v1/accounts")
+        .json(&json!({
+            "provider": "qoder-cn", "id": "cn-relative", "home": relative_home
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relative.status(), StatusCode::CONFLICT);
+    let error: Value = relative.json().await.unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Qoder CN account home must be an absolute path")
+    );
+    assert!(!Path::new(&relative_home).exists());
+    assert_eq!(
+        t.get("/v1/accounts/cn-relative/status")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     let created = t
         .post("/v1/accounts")
         .json(&json!({ "provider": "qoder-cn", "id": "cn-test" }))
@@ -221,6 +247,103 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
     t.hub.wait().await.unwrap();
 }
 
+#[tokio::test]
+async fn qoder_cn_terminal_resume_uses_the_agent_command_and_checks_its_region() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_cli = dir.path().join("qodercn.mjs");
+    let override_cli = dir.path().join("qoderclicn.mjs");
+    std::fs::write(&default_cli, "console.log('1.1.103');").unwrap();
+    std::fs::write(
+        &override_cli,
+        r#"
+import assert from "node:assert/strict";
+assert.equal(process.argv[2], "--resume");
+assert(!Object.hasOwn(process.env, "QODERCN_SERVICE_ACCOUNT_KEY"));
+console.log("resumed-by-agent-cli");
+"#,
+    )
+    .unwrap();
+    let t = TestHub::start_with(|config| {
+        config.detect_accounts = false;
+        config.plugins.insert(
+            "qoder-cn".into(),
+            crossagents_plugins::PluginConfig {
+                native_command: vec!["node".into(), default_cli.display().to_string()],
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let session_id = "2abfb099-389d-4730-bdc5-b01429cae09e";
+    for (name, cli) in [
+        ("cn-override", override_cli),
+        ("cn-wrong-region", dir.path().join("qodercli.mjs")),
+    ] {
+        let agent: Agent = t
+            .post("/v1/agents")
+            .json(&json!({
+                "name": name, "plugin": "qoder-cn", "role": "worker", "cwd": dir.path(),
+                "config": { "command": ["node", cli] }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        t.hub
+            .bus
+            .publish(crossagents_core::EventKind::AgentSessionStarted {
+                id: agent.id,
+                session_id: session_id.into(),
+            })
+            .await
+            .unwrap();
+        let resume: crossagents_api_types::ResumeCommandResponse = t
+            .get(&format!("/v1/agents/{}/resume-command", agent.id))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if name == "cn-override" {
+            let command = resume.command.unwrap();
+            assert!(command.contains("qoderclicn.mjs"));
+            assert!(!command.contains("qodercn.mjs"));
+            assert!(command.contains("--resume") && command.contains(session_id));
+            let mut shell = if cfg!(windows) {
+                let mut shell = tokio::process::Command::new("powershell.exe");
+                shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
+                shell
+            } else {
+                let mut shell = tokio::process::Command::new("sh");
+                shell.arg("-c");
+                shell
+            };
+            let output = shell
+                .arg(command)
+                .env("QODERCN_SERVICE_ACCOUNT_KEY", "mock-legacy-key")
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "resumed-by-agent-cli"
+            );
+        } else {
+            assert!(resume.command.is_none());
+            assert!(resume.unavailable.is_some());
+        }
+    }
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
 
 #[tokio::test]
 async fn create_agent_cursor_permission() {

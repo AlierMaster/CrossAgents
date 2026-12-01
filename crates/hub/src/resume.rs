@@ -230,7 +230,11 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "& {{ $saved = @{{}}; try {{ foreach ($key in @({keys})) {{ +                     $saved[$key] = [Environment]::GetEnvironmentVariable($key); +                     [Environment]::SetEnvironmentVariable($key, $null) }}; & {args} +                     }} finally {{ foreach ($key in $saved.Keys) {{ +                     [Environment]::SetEnvironmentVariable($key, $saved[$key]) }} }} }}"
+                    "& {{ $saved = @{{}}; try {{ foreach ($key in @({keys})) {{ \
+                     $saved[$key] = [Environment]::GetEnvironmentVariable($key); \
+                     [Environment]::SetEnvironmentVariable($key, $null) }}; & {args} \
+                     }} finally {{ foreach ($key in $saved.Keys) {{ \
+                     [Environment]::SetEnvironmentVariable($key, $saved[$key]) }} }} }}"
                 )
             } else {
                 format!("& {args}")

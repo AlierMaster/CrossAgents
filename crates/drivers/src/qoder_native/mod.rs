@@ -44,9 +44,10 @@ const PRESETS: [(&str, &str); 5] = [
 ];
 
 /// Auth env vars whose empty value means "unset / use saved login" rather than an explicit key.
-const AUTH_ENV_VARS: [&str; 3] = [
+const AUTH_ENV_VARS: [&str; 4] = [
     "QODER_PERSONAL_ACCESS_TOKEN",
     "QODER_SERVICE_ACCOUNT_KEY",
+    wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY,
     "QODER_SDK_ACCESS_TOKEN",
 ];
 
@@ -150,6 +151,16 @@ impl Driver for QoderNativeDriver {
             return None;
         }
         Some(self.inner.status().await)
+    }
+
+    async fn terminal_command(&self, command: Option<&[String]>) -> Option<Vec<String>> {
+        let Some(command) = command else {
+            return self.command();
+        };
+        validate_command(self.flavor, command).ok()?;
+        let argv = self.inner.command_for(Some(command));
+        validate_command(self.flavor, &argv).ok()?;
+        Some(argv)
     }
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.
@@ -328,7 +339,9 @@ pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<S
                 wire::international_qoder_env(&upper)
                     || (upper.starts_with("QODERCN_") && upper != config_root(flavor).0)
             }
-            _ => upper.starts_with("QODERCN_"),
+            _ => {
+                upper.starts_with("QODERCN_") && upper != wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY
+            }
         };
         let empty_auth = value.is_empty()
             && AUTH_ENV_VARS
@@ -656,6 +669,7 @@ mod tests {
         let mut env = vec![
             ("QODER_PERSONAL_ACCESS_TOKEN".into(), String::new()),
             ("qoder_sdk_access_token".into(), String::new()),
+            ("QODERCN_SERVICE_ACCOUNT_KEY".into(), String::new()),
             ("QODER_CONFIG_DIR".into(), "/private/qoder".into()),
             ("OTHER_EMPTY".into(), String::new()),
         ];
@@ -663,12 +677,17 @@ mod tests {
         let mut command = std::process::Command::new("unused");
         command.env("QODER_PERSONAL_ACCESS_TOKEN", "parent-pat");
         command.env("qoder_sdk_access_token", "parent-sdk");
+        command.env("QODERCN_SERVICE_ACCOUNT_KEY", "parent-legacy-key");
         for key in remove {
             command.env_remove(key);
         }
         command.envs(env);
         let overrides: std::collections::BTreeMap<_, _> = command.get_envs().collect();
-        for key in ["QODER_PERSONAL_ACCESS_TOKEN", "qoder_sdk_access_token"] {
+        for key in [
+            "QODER_PERSONAL_ACCESS_TOKEN",
+            "qoder_sdk_access_token",
+            "QODERCN_SERVICE_ACCOUNT_KEY",
+        ] {
             assert_eq!(overrides.get(std::ffi::OsStr::new(key)), Some(&None));
         }
         assert_eq!(
@@ -685,12 +704,17 @@ mod tests {
     fn explicit_qoder_credentials_are_preserved() {
         let mut env = vec![
             ("QODER_PERSONAL_ACCESS_TOKEN".into(), "pat-123".into()),
+            ("qodercn_service_account_key".into(), "legacy-key".into()),
             ("QODER_REGION".into(), "cn".into()),
         ];
         let original = env.clone();
         let remove = prepare_env(&mut env);
         assert_eq!(env, original);
-        for key in ["QODER_PERSONAL_ACCESS_TOKEN", "QODER_REGION"] {
+        for key in [
+            "QODER_PERSONAL_ACCESS_TOKEN",
+            "QODERCN_SERVICE_ACCOUNT_KEY",
+            "QODER_REGION",
+        ] {
             assert!(
                 !remove
                     .iter()

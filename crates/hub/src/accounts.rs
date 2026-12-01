@@ -645,12 +645,24 @@ impl Accounts {
                 "Antigravity uses the machine keyring login; use import_default without a custom home".into(),
             ));
         }
+        let explicit_home = req.home.is_some();
         let home = match (req.home, req.import_default) {
             (Some(home), _) => PathBuf::from(home),
             (None, true) => provider.default_home().ok_or_else(|| {
                 CoreError::Conflict(format!("{} has no default home to import", req.provider))
             })?,
             (None, false) => self.root.join(&req.id),
+        };
+        let home = if req.provider == "qoder-cn" && !home.is_absolute() {
+            if explicit_home {
+                return Err(CoreError::Conflict(
+                    "Qoder CN account home must be an absolute path".into(),
+                ));
+            }
+            std::path::absolute(home)
+                .map_err(|e| CoreError::Storage(format!("cannot resolve Qoder CN account home: {e}")))?
+        } else {
+            home
         };
         std::fs::create_dir_all(&home)
             .map_err(|e| CoreError::Storage(format!("cannot create {}: {e}", home.display())))?;
@@ -2503,7 +2515,7 @@ mod login_tests {
         assert_eq!(accounts.models(&cn.id).await.unwrap()[0].id, "cn-model");
         assert_eq!(accounts.models(&intl.id).await.unwrap()[0].id, "intl-model");
 
-        let spec = async |account: &Account, model: &str| {
+        let spec = async |account: &Account, model: &str, legacy_key: &str| {
             let agent = Agent {
                 node: None,
                 id: AgentId::new(),
@@ -2529,6 +2541,7 @@ mod login_tests {
                     "mock-cross-account".into(),
                 ),
                 ("QODERCN_MODEL".into(), "mock-cross-account".into()),
+                ("QODERCN_SERVICE_ACCOUNT_KEY".into(), legacy_key.into()),
             ]);
             if account.provider == "qoder-cn" {
                 env.push(("QODER_CONFIG_DIR".into(), intl.home.display().to_string()));
@@ -2552,7 +2565,10 @@ mod login_tests {
             std::fs::write(account.home.join("settings.json"), file.to_string()).unwrap();
             let driver =
                 QoderNativeDriver::with_flavor(&account.provider, Cli::at(command), vec![], flavor);
-            let session = driver.open(spec(account, model).await).await.unwrap();
+            let session = driver
+                .open(spec(account, model, "mock-explicit-legacy-key").await)
+                .await
+                .unwrap();
             let id = session.session_id().to_owned();
             session.set_model(Some(model), None).await.unwrap();
             assert_eq!(
@@ -2561,7 +2577,7 @@ mod login_tests {
             );
             session.shutdown().await;
             let resumed = driver
-                .resume(&id, spec(account, model).await)
+                .resume(&id, spec(account, model, "").await)
                 .await
                 .unwrap();
             assert_eq!(resumed.session_id(), id);

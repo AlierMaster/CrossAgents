@@ -86,8 +86,8 @@ impl ClaudeNativeDriver {
 
     /// The command a session runs: the agent's own when it names one, else the CLI the
     /// description finds now -- installed, moved or updated since the hub started.
-    fn command_for(&self, spec: &SessionSpec) -> Vec<String> {
-        match &spec.command {
+    pub(crate) fn command_for(&self, command: Option<&[String]>) -> Vec<String> {
+        match command {
             Some(command) => self.cli.launch(command),
             None => self.cli.command().unwrap_or_else(|| {
                 self.cli
@@ -99,7 +99,7 @@ impl ClaudeNativeDriver {
     }
 
     async fn start(&self, spec: SessionSpec, start: Start) -> Result<ClaudeSession, CoreError> {
-        let command = self.command_for(&spec);
+        let command = self.command_for(spec.command.as_deref());
         ClaudeSession::spawn(command, launch_for(&spec), start, spec, self.flavor).await
     }
 }
@@ -219,7 +219,7 @@ impl Driver for ClaudeNativeDriver {
         let Some(launched) = launch::adopt(&owner_of(self.flavor, session_id)).await else {
             return Ok(None);
         };
-        let command = self.command_for(&spec);
+        let command = self.command_for(spec.command.as_deref());
         Ok(Some(Box::new(ClaudeSession::adopt(
             launched?,
             session_id.to_owned(),

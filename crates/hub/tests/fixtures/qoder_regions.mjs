@@ -16,8 +16,17 @@ if (args[0] === "--version") {
 if (cn) {
   assert(!Object.keys(process.env).some(key => /^(QODER_|QODERCLI_)/i.test(key)));
   assert(!process.env.QODERCN_PERSONAL_ACCESS_TOKEN);
+  assert(!Object.hasOwn(process.env, "QODERCN_SERVICE_ACCOUNT_KEY"));
 } else {
-  assert(!Object.keys(process.env).some(key => /^QODERCN_/i.test(key)));
+  const key = "QODERCN_SERVICE_ACCOUNT_KEY";
+  assert(!Object.keys(process.env).some(name => /^QODERCN_/i.test(name) && name.toUpperCase() !== key));
+  if (args.includes("--session-id")) {
+    assert(process.env[key] === "mock-explicit-legacy-key", "expected explicit legacy credential");
+  } else if (args.includes("--resume")) {
+    assert(!Object.hasOwn(process.env, key), "expected empty override to clear legacy credential");
+  } else if (process.env.CROSSAGENTS_TEST_QODER_LEGACY_INHERITED === "1") {
+    assert(process.env[key] === "mock-inherited-legacy-key", "expected inherited legacy credential");
+  }
 }
 assert(config);
 const loggedIn = path.join(config, "logged-in");

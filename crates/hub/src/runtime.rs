@@ -3065,20 +3065,18 @@ impl Runtime {
         let resolved = if external {
             None
         } else {
+            // The built-in node wraps this same driver for session traffic. Terminal
+            // commands are resolved on the hub machine, after excluding remote agents.
             self.plugins
-                .driver(&agent.plugin, agent.driver.as_deref())
+                .local_driver(&agent.plugin, agent.driver.as_deref())
                 .ok()
         };
-        let kind = resolved.as_ref().map(|r| r.driver.kind());
+        let kind = resolved.as_ref().map(|driver| driver.kind());
         let resumes = self.capabilities(&agent).await.is_some_and(|c| c.resume);
         let session_id = self.store().last_session_id(agent.id).await?;
+        let command = command_of(&agent);
         let program = match &resolved {
-            Some(r) => r
-                .driver
-                .cli_status()
-                .await
-                .and_then(|s| s.located)
-                .map(|l| l.argv),
+            Some(driver) => driver.terminal_command(command.as_deref()).await,
             None => None,
         };
         // The account's environment, as the session gets it; `resume::build` keeps only the
