@@ -647,9 +647,9 @@ impl Accounts {
             "qoder-cn" => Flavor::QoderCn,
             _ => return Ok(()),
         };
-        let Some(home) = qoder_native::home_for(flavor, env) else {
-            return Ok(());
-        };
+        let home = qoder_native::home_for(flavor, env).ok_or_else(|| {
+            CoreError::Conflict("cannot determine the Qoder config directory".into())
+        })?;
         // Resolve relative paths against the CLI's working directory. The hub also reads
         // this path directly to find transcripts and MCP settings.
         let relative = !home.is_absolute();
@@ -668,21 +668,11 @@ impl Accounts {
                 "Qoder session config directory belongs to the other Qoder region".into(),
             ));
         }
-        // The terminal command only carries the config variable, so make an override
-        // from HOME or USERPROFILE explicit too.
+        // Pin the checked directory for every launcher, including ACP and terminal
+        // resume, which can otherwise inherit a different config directory.
         let (name, _) = qoder_native::config_root(flavor);
-        if let Some((key, value)) = env
-            .iter_mut()
-            .rev()
-            .find(|(key, _)| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
-        {
-            *key = name.into();
-            if relative || value.is_empty() {
-                *value = home.display().to_string();
-            }
-        } else if relative || qoder_native::default_home_for(flavor).as_ref() != Some(&home) {
-            env.push((name.into(), home.display().to_string()));
-        }
+        env.retain(|(key, _)| key != name && !(cfg!(windows) && key.eq_ignore_ascii_case(name)));
+        env.push((name.into(), home.display().to_string()));
         Ok(())
     }
 

@@ -395,6 +395,179 @@ if (args[0] === "--version") {
 }
 
 #[tokio::test]
+async fn qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal() {
+    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
+
+    const CHILD: &str = "CROSSAGENTS_TEST_QODER_INHERITED_CONFIG";
+    const TEST: &str = "qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal";
+    let cn_default = qoder_native::default_home_for(Flavor::QoderCn).unwrap();
+    let Some(cn_account) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        // Each child starts its own Hub with a conflicting inherited variable. Other
+        // tests in this binary keep their original environment.
+        let dir = tempfile::tempdir().unwrap();
+        let cn_account = dir.path().join("registered-cn");
+        for inherited in [&cn_default, &cn_account] {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, &cn_account)
+                .env("QODER_CONFIG_DIR", inherited)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        return;
+    };
+
+    let intl_home = qoder_native::default_home_for(Flavor::Qoder).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("qodercli.mjs");
+    let acp_log = dir.path().join("acp.jsonl");
+    std::fs::write(
+        &cli,
+        r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const config = JSON.stringify(process.env.QODER_CONFIG_DIR);
+if (args.includes("--version")) {
+  console.log("1.1.103");
+} else if (args.includes("--resume")) {
+  console.log(config);
+} else if (args.includes("--acp")) {
+  fs.appendFileSync(new URL("./acp.jsonl", import.meta.url), config + "\n");
+  for await (const line of readline.createInterface({input: process.stdin})) {
+    const { id, method } = JSON.parse(line);
+    if (id == null) continue;
+    const result = method === "initialize" ? {protocolVersion: 1}
+      : method === "session/new" ? {sessionId: "mock-acp-session"} : {};
+    console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
+  }
+}
+"#,
+    )
+    .unwrap();
+    let t = TestHub::start_with(|config| {
+        config.detect_accounts = false;
+        let command = vec!["node".into(), cli.display().to_string()];
+        let mut acp = command.clone();
+        acp.push("--acp".into());
+        config.plugins.insert(
+            "qoder".into(),
+            crossagents_plugins::PluginConfig {
+                command: acp,
+                native_command: command,
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    for (id, provider, home) in [
+        ("intl-default", "qoder", &intl_home),
+        ("registered-cn", "qoder-cn", &cn_account),
+    ] {
+        t.hub
+            .bus
+            .store()
+            .insert_account(&crossagents_core::Account {
+                id: id.into(),
+                provider: provider.into(),
+                home: home.clone(),
+                label: id.into(),
+                created_at: chrono::Utc::now(),
+                codebuddy_site: None,
+                egress: None,
+                proxy: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut expected_launches = 0;
+    for (name, account) in [("unbound", None), ("bound", Some("intl-default"))] {
+        for driver in ["qoder-native", "acp-generic"] {
+            let agent: Agent = t
+                .post("/v1/agents")
+                .json(
+                    &json!({"name": format!("{name}-{driver}"), "plugin": "qoder",
+                    "driver": driver, "cwd": dir.path(),
+                    "config": {"account": account, "proxy": "direct"}}),
+                )
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let endpoint = format!("/v1/agents/{}", agent.id);
+            if driver == "acp-generic" {
+                t.post(&format!("{endpoint}/start"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                t.post(&format!("{endpoint}/stop"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                expected_launches += 1;
+                let observed: Vec<Value> = std::fs::read_to_string(&acp_log)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(observed, vec![json!(intl_home); expected_launches]);
+                continue;
+            }
+            t.hub
+                .bus
+                .publish(crossagents_core::EventKind::AgentSessionStarted {
+                    id: agent.id,
+                    session_id: "2abfb099-389d-4730-bdc5-b01429cae09e".into(),
+                })
+                .await
+                .unwrap();
+            let resume: crossagents_api_types::ResumeCommandResponse = t
+                .get(&format!("{endpoint}/resume-command"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut shell = if cfg!(windows) {
+                let mut shell = tokio::process::Command::new("powershell.exe");
+                shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
+                shell
+            } else {
+                let mut shell = tokio::process::Command::new("sh");
+                shell.arg("-c");
+                shell
+            };
+            let output = shell.arg(resume.command.unwrap()).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!(intl_home)
+            );
+        }
+    }
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn qoder_cn_terminal_resume_uses_the_agent_command_and_checks_its_region() {
     let dir = tempfile::tempdir().unwrap();
     let default_cli = dir.path().join("qodercn.mjs");

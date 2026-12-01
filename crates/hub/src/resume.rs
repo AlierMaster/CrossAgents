@@ -532,6 +532,40 @@ mod tests {
     }
 
     #[test]
+    fn qoder_sh_resume_overrides_an_inherited_config_directory() {
+        let Some(sh) = std::env::var_os("CROSSAGENTS_TEST_SH")
+            .or_else(|| (!cfg!(windows)).then(|| "sh".into()))
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("qodercli.mjs");
+        std::fs::write(&cli, "console.log(process.env.QODER_CONFIG_DIR);").unwrap();
+        let mut facts = claude(dir.path());
+        facts.kind = Some(DriverKind::QoderNative);
+        facts.program = Some(vec!["node".into(), cli.display().to_string()]);
+        let selected = dir.path().join("international user's .qoder");
+        facts.env = vec![("QODER_CONFIG_DIR".into(), selected.display().to_string())];
+        let command = build(&facts, Shell::Sh).command.unwrap();
+        let cn_default = crossagents_drivers::qoder_native::default_home_for(
+            crossagents_drivers::claude_native::wire::Flavor::QoderCn,
+        )
+        .unwrap();
+        for inherited in [cn_default, dir.path().join("registered-cn")] {
+            let output = std::process::Command::new(&sh)
+                .args(["-c", &command])
+                .env("QODER_CONFIG_DIR", inherited)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                selected.to_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn qoder_cn_resume_uses_its_executable_and_config_without_leaking_tokens() {
         let mut f = claude(Path::new("/w"));
         f.kind = Some(DriverKind::QoderNative);
