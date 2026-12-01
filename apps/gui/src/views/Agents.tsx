@@ -722,7 +722,7 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
         <div className="editor-face">
           <div className="row" style={{ gap: 8, alignItems: "flex-start" }}>
             <Field label={agent.name_source === "generated" ? "名字（自动起的，可以改）" : "名字"}>
-              <div className="row" style={{ gap: 4 }}>
+              <div className="field-input-row">
                 <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="CA-Nyx-1" />
                 <button
                   type="button"

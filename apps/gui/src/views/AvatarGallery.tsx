@@ -65,7 +65,7 @@ export function AvatarGallery() {
           <div className="setting-label">头像图库</div>
           <div className="setting-hint">没有自己头像的会话会从这里分到一张，优先用得最少的，分到后不再变。emoji 或文字头像不受影响。</div>
         </div>
-        <button type="button" disabled={busy} onClick={() => input.current?.click()}>
+        <button type="button" className="icon-label" disabled={busy} onClick={() => input.current?.click()}>
           <Icon name="plus" size={14} />
           {busy ? "上传中…" : "上传图片"}
         </button>

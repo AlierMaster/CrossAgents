@@ -46,8 +46,9 @@ function ProjectRow({
         ))}
         {p.unconfirmed_remote && <span className="exp-tag yellow">身份待确认</span>}
         <span className="spacer" />
-        <button onClick={onToggle} aria-expanded={open}>
-          <Icon name={open ? "chevron" : "chevronRight"} size={14} /> 绑定…
+        <button className="icon-label" onClick={onToggle} aria-expanded={open}>
+          <Icon name={open ? "chevron" : "chevronRight"} size={14} />
+          <span>绑定…</span>
         </button>
       </div>
       <div className="project-paths muted">{p.paths.map((at) => at.path).join(" · ")}</div>

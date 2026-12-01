@@ -43,4 +43,4 @@
 .convo-wrap .turn-map { right: 22px; }
 .pane.with-rail .convo-wrap .turn-map { right: 278px; }
 .pane.with-rail.run-side .convo-wrap .turn-map { right: 348px; }
-.convo-wrap .convo-inner { padding-right: clamp(24px, calc(48px - (100% - 780px) / 2), 48px); }
+.convo-wrap .convo-inner { padding-right: clamp(var(--pane-gutter), calc(48px - (100% - 780px - var(--pane-gutter) * 2) / 2), 48px); }

@@ -775,7 +775,7 @@ function Header({
       )}
       {resume && <ResumePanel agent={agent} onClose={() => setResume(false)} />}
       {(error || compact.error) && (
-        <div style={{ padding: "8px 20px 0" }}>
+        <div className="header-errors">
           {error && <ErrorBox error={error} />}
           {compact.error && <ErrorBox error={compact.error} />}
         </div>

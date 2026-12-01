@@ -150,8 +150,9 @@ function Export({ project }: { project: string }) {
         <button onClick={() => setOpen(!open)} disabled={!text.trim()}>
           {open ? "收起预览" : "预览"}
         </button>
-        <button onClick={copy} disabled={!text.trim()}>
-          <Icon name={copied ? "check" : "copy"} size={14} /> {copied ? "已复制" : "复制"}
+        <button className="icon-label" onClick={copy} disabled={!text.trim()}>
+          <Icon name={copied ? "check" : "copy"} size={14} />
+          <span>{copied ? "已复制" : "复制"}</span>
         </button>
       </div>
       <ErrorBox error={exported.error} />

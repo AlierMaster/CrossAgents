@@ -218,7 +218,7 @@ function PairingTransfer({ bridge }: { bridge: Bridge }) {
           </div>
         </div>
         {bridge.importPairing && (
-          <form className="setting-line" onSubmit={(event) => {
+          <form className="setting-line transfer-form" onSubmit={(event) => {
             event.preventDefault();
             if (!file || !key) return;
             void run(async () => {
