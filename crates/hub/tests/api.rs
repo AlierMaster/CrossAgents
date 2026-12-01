@@ -394,6 +394,27 @@ if (args[0] === "--version") {
     t.hub.wait().await.unwrap();
 }
 
+const QODER_ACP_MOCK: &str = r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const config = JSON.stringify(process.env.QODER_CONFIG_DIR);
+if (args.includes("--version")) {
+  console.log("1.1.103");
+} else if (args.includes("--resume")) {
+  console.log(config);
+} else if (args.includes("--acp")) {
+  fs.appendFileSync(new URL("./acp.jsonl", import.meta.url), config + "\n");
+  for await (const line of readline.createInterface({input: process.stdin})) {
+    const { id, method } = JSON.parse(line);
+    if (id == null) continue;
+    const result = method === "initialize" ? {protocolVersion: 1}
+      : method === "session/new" ? {sessionId: "mock-acp-session"} : {};
+    console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
+  }
+}
+"#;
+
 #[tokio::test]
 async fn qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal() {
     use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
@@ -428,30 +449,7 @@ async fn qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("qodercli.mjs");
     let acp_log = dir.path().join("acp.jsonl");
-    std::fs::write(
-        &cli,
-        r#"
-import fs from "node:fs";
-import readline from "node:readline";
-const args = process.argv.slice(2);
-const config = JSON.stringify(process.env.QODER_CONFIG_DIR);
-if (args.includes("--version")) {
-  console.log("1.1.103");
-} else if (args.includes("--resume")) {
-  console.log(config);
-} else if (args.includes("--acp")) {
-  fs.appendFileSync(new URL("./acp.jsonl", import.meta.url), config + "\n");
-  for await (const line of readline.createInterface({input: process.stdin})) {
-    const { id, method } = JSON.parse(line);
-    if (id == null) continue;
-    const result = method === "initialize" ? {protocolVersion: 1}
-      : method === "session/new" ? {sessionId: "mock-acp-session"} : {};
-    console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
-  }
-}
-"#,
-    )
-    .unwrap();
+    std::fs::write(&cli, QODER_ACP_MOCK).unwrap();
     let t = TestHub::start_with(|config| {
         config.detect_accounts = false;
         let command = vec!["node".into(), cli.display().to_string()];
@@ -565,6 +563,136 @@ if (args.includes("--version")) {
     }
     t.hub.shutdown();
     t.hub.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn qoder_acp_validates_the_effective_cli_region_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("acp.mjs");
+    let acp_log = dir.path().join("acp.jsonl");
+    std::fs::write(&script, QODER_ACP_MOCK).unwrap();
+    #[cfg(windows)]
+    let node = crossagents_drivers::process::resolve_program("node");
+    let make_command = |name: &str| {
+        let program = dir
+            .path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        #[cfg(windows)]
+        if std::fs::hard_link(&node, &program).is_err() {
+            std::fs::copy(&node, &program).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&program, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(&program)
+            .arg(&script)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1.1.103");
+        vec![
+            program.display().to_string(),
+            script.display().to_string(),
+            "--acp".into(),
+        ]
+    };
+    let cn = make_command("qodercn");
+    let legacy_cn = make_command("qoderclicn");
+    let intl = make_command("qodercli");
+    let intl_home = crossagents_drivers::qoder_native::default_home().unwrap();
+    let mut expected_launches = 0;
+    for (default, cases) in [
+        (&cn, [("cn-default", None), ("intl-override", Some(&intl))]),
+        (
+            &legacy_cn,
+            [("legacy-default", None), ("intl-override", Some(&intl))],
+        ),
+        (
+            &intl,
+            [
+                ("cn-override", Some(&cn)),
+                ("legacy-override", Some(&legacy_cn)),
+            ],
+        ),
+    ] {
+        let t = TestHub::start_with(|config| {
+            config.detect_accounts = false;
+            config.plugins.insert(
+                "qoder".into(),
+                crossagents_plugins::PluginConfig {
+                    command: default.clone(),
+                    native_command: intl[..2].to_vec(),
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+        for (name, command) in cases {
+            let previous_launches = std::fs::read(&acp_log).unwrap_or_default();
+            let agent: Agent = t
+                .post("/v1/agents")
+                .json(
+                    &json!({"name": name, "plugin": "qoder", "driver": "acp-generic",
+                    "cwd": dir.path(), "config": {"command": command, "proxy": "direct"}}),
+                )
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let endpoint = format!("/v1/agents/{}", agent.id);
+            let response = t.post(&format!("{endpoint}/start")).send().await.unwrap();
+            if name == "intl-override" {
+                response.error_for_status().unwrap();
+                t.post(&format!("{endpoint}/stop"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let resume: crossagents_api_types::ResumeCommandResponse = t
+                    .get(&format!("{endpoint}/resume-command"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert!(resume.command.is_none());
+                let observed: Vec<Value> = std::fs::read_to_string(&acp_log)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                expected_launches += 1;
+                assert_eq!(observed, vec![json!(intl_home); expected_launches]);
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let error: Value = response.json().await.unwrap();
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Qoder CLI executable belongs to the other region")
+                );
+                assert_eq!(
+                    std::fs::read(&acp_log).unwrap_or_default(),
+                    previous_launches
+                );
+            }
+        }
+        t.hub.shutdown();
+        t.hub.wait().await.unwrap();
+    }
 }
 
 #[tokio::test]
