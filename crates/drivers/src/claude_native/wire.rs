@@ -83,6 +83,8 @@ const CODEBUDDY_KEPT_ENV: [&str; 3] = [
 /// A historical authentication variable also recognized by the international CLI.
 pub(crate) const QODER_LEGACY_SERVICE_ACCOUNT_KEY: &str = "QODERCN_SERVICE_ACCOUNT_KEY";
 
+pub const QODER_CN_ENV_PREFIXES: &[&str] = &["QODERCN_", "QODER_", "QODERCLI_"];
+
 /// Variables an international Qoder session keeps from another Qoder session:
 /// credentials and region selection, never the enclosing session's id or runtime role.
 const QODER_KEPT_ENV: [&str; 5] = [
@@ -123,7 +125,9 @@ impl Flavor {
             }
             Self::QoderCn => {
                 let upper = key.to_ascii_uppercase();
-                upper.starts_with("QODERCN_") || international_qoder_env(&upper)
+                QODER_CN_ENV_PREFIXES
+                    .iter()
+                    .any(|prefix| upper.starts_with(prefix))
             }
             Self::Qoder => {
                 let upper = key.to_ascii_uppercase();

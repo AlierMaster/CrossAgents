@@ -248,6 +248,153 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
 }
 
 #[tokio::test]
+async fn qoder_worktree_config_cannot_open_or_resume_against_cn_accounts() {
+    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("qodercli.mjs");
+    let launched = dir.path().join("launched.jsonl");
+    std::fs::write(
+        &cli,
+        r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("1.1.103");
+} else if (args.includes("--output-format")) {
+  fs.appendFileSync(new URL("./launched.jsonl", import.meta.url),
+    JSON.stringify({home: process.env.QODER_CONFIG_DIR, resume: args.includes("--resume")}) + "\n");
+  for await (const line of readline.createInterface({input: process.stdin})) {
+    const frame = JSON.parse(line);
+    if (frame.type === "control_request") {
+      console.log(JSON.stringify({type: "control_response",
+        response: {subtype: "success", request_id: frame.request_id, response: {}}}));
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let t = TestHub::start_with(|config| {
+        config.detect_accounts = false;
+        config.plugins.insert(
+            "qoder".into(),
+            crossagents_plugins::PluginConfig {
+                native_command: vec!["node".into(), cli.display().to_string()],
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let cn_account = dir.path().join("cn-account");
+    t.post("/v1/accounts")
+        .json(&json!({"provider": "qoder-cn", "id": "registered-cn", "home": cn_account}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // Register the international default without writing into the machine's actual home.
+    t.hub
+        .bus
+        .store()
+        .insert_account(&crossagents_core::Account {
+            id: "intl-default".into(),
+            provider: "qoder".into(),
+            label: "Qoder".into(),
+            home: qoder_native::default_home_for(Flavor::Qoder).unwrap(),
+            created_at: chrono::Utc::now(),
+            codebuddy_site: None,
+            egress: None,
+            proxy: None,
+        })
+        .await
+        .unwrap();
+    let cn_default = qoder_native::default_home_for(Flavor::QoderCn).unwrap();
+    let mut expected_launches = Vec::new();
+    for (name, account) in [
+        ("intl-unbound", None),
+        ("intl-default-bound", Some("intl-default")),
+    ] {
+        let cwd = t.paths.home.join("worktrees").join("qoder-run").join(name);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let set_config = |home: &Path| {
+            std::fs::write(
+                cwd.join("crossagents.toml"),
+                format!("[run.env]\nQODER_CONFIG_DIR = {}\n", json!(home)),
+            )
+            .unwrap();
+        };
+        let agent: Agent = t
+            .post("/v1/agents")
+            .json(&json!({"name": name, "plugin": "qoder", "cwd": cwd,
+                "config": {"account": account, "proxy": "direct"}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let start = format!("/v1/agents/{}/start", agent.id);
+        let stop = format!("/v1/agents/{}/stop", agent.id);
+        for resume in [false, true] {
+            let before = std::fs::read(&launched).unwrap_or_default();
+            for home in [&cn_default, &cn_account] {
+                set_config(home);
+                let rejected = t.post(&start).send().await.unwrap();
+                assert_eq!(rejected.status(), StatusCode::CONFLICT);
+                let error: Value = rejected.json().await.unwrap();
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("belongs to the other Qoder region")
+                );
+                assert_eq!(std::fs::read(&launched).unwrap_or_default(), before);
+            }
+
+            let relative = Path::new("intl-config");
+            let intl_home = agent.cwd.join(relative);
+            std::fs::create_dir_all(&intl_home).unwrap();
+            set_config(relative);
+            t.post(&start)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            t.post(&stop)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            expected_launches.push(json!({"home": intl_home, "resume": resume}));
+            let observed: Vec<Value> = std::fs::read_to_string(&launched)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(observed, expected_launches);
+            assert!(
+                t.hub
+                    .bus
+                    .store()
+                    .last_session_id(agent.id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn qoder_cn_terminal_resume_uses_the_agent_command_and_checks_its_region() {
     let dir = tempfile::tempdir().unwrap();
     let default_cli = dir.path().join("qodercn.mjs");

@@ -287,7 +287,7 @@ pub fn home_for(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> {
     let set = |key: &str| {
         env.iter()
             .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .find(|(k, _)| k == key || (cfg!(windows) && k.eq_ignore_ascii_case(key)))
             .map(|(_, v)| PathBuf::from(v))
             .filter(|v| !v.as_os_str().is_empty())
     };
@@ -335,10 +335,7 @@ pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<S
     env.retain(|(key, value)| {
         let upper = key.to_ascii_uppercase();
         let withheld = match flavor {
-            Flavor::QoderCn => {
-                wire::international_qoder_env(&upper)
-                    || (upper.starts_with("QODERCN_") && upper != config_root(flavor).0)
-            }
+            Flavor::QoderCn => flavor.withholds(key) && upper != config_root(flavor).0,
             _ => {
                 upper.starts_with("QODERCN_") && upper != wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY
             }

@@ -1122,7 +1122,13 @@ impl Runtime {
         }
         let mcp_supported = resolved.driver.capabilities().mcp;
         let extras = match &self.setup {
-            Some(setup) => setup.prepare(&agent, mcp_supported).await?,
+            Some(setup) => match setup.prepare(&agent, mcp_supported).await {
+                Ok(extras) => extras,
+                Err(err) => {
+                    set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                    return Err(err);
+                }
+            },
             None => SessionExtras::default(),
         };
         let (mut events_tx, mut events_rx) = mpsc::unbounded_channel();

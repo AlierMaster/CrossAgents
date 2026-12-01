@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crossagents_api_types::{ResumeCommandResponse, ResumeEnv};
 use crossagents_core::DriverKind;
+use crossagents_drivers::claude_native::wire::QODER_CN_ENV_PREFIXES;
 
 /// Where an account keeps its login: the only account variables a command carries.
 const CONFIG_DIRS: [&str; 5] = [
@@ -27,19 +28,6 @@ const PROXIES: [&str; 5] = [
     "HTTP_PROXY",
     "http_proxy",
     "ALL_PROXY",
-];
-/// Ambient credentials and runtime selectors that could override a managed CN session.
-const QODER_CN_RESUME_UNSET: &[&str] = &[
-    "QODER_CONFIG_DIR",
-    "QODER_PERSONAL_ACCESS_TOKEN",
-    "QODER_SERVICE_ACCOUNT_KEY",
-    "QODER_SDK_ACCESS_TOKEN",
-    "QODER_REGION",
-    "QODERCN_PERSONAL_ACCESS_TOKEN",
-    "QODERCN_SERVICE_ACCOUNT_KEY",
-    "QODERCN_MODEL",
-    "QODERCN_SESSION_ID",
-    "QODERCN_WORKING_DIR",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +137,7 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
             file.display()
         ));
     }
-    if shell == Shell::PowerShell && !out.env.is_empty() {
+    if shell == Shell::PowerShell && !f.qoder_cn && !out.env.is_empty() {
         out.notes
             .push("命令里用 $env: 设的变量会留在这个 PowerShell 窗口里".into());
     }
@@ -215,7 +203,9 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
         .collect::<Vec<_>>()
         .join(" ");
     let cwd = f.cwd.display().to_string();
-    let cn = f.qoder_cn;
+    if f.qoder_cn {
+        return Ok(qoder_cn_command(shell, &cwd, &args, env));
+    }
     Ok(match shell {
         Shell::PowerShell => {
             let mut parts = vec![format!("Set-Location -LiteralPath {}", shell.quote(&cwd))];
@@ -223,23 +213,7 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
                 env.iter()
                     .map(|e| format!("$env:{} = {}", e.name, shell.quote(&e.value))),
             );
-            let invoke = if cn {
-                let keys = QODER_CN_RESUME_UNSET
-                    .iter()
-                    .map(|key| shell.quote(key))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "& {{ $saved = @{{}}; try {{ foreach ($key in @({keys})) {{ \
-                     $saved[$key] = [Environment]::GetEnvironmentVariable($key); \
-                     [Environment]::SetEnvironmentVariable($key, $null) }}; & {args} \
-                     }} finally {{ foreach ($key in $saved.Keys) {{ \
-                     [Environment]::SetEnvironmentVariable($key, $saved[$key]) }} }} }}"
-                )
-            } else {
-                format!("& {args}")
-            };
-            parts.push(invoke);
+            parts.push(format!("& {args}"));
             parts.join("; ")
         }
         Shell::Sh => {
@@ -247,14 +221,61 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
                 .iter()
                 .map(|e| format!("{}={} ", e.name, shell.quote(&e.value)))
                 .collect();
-            let env = if cn {
-                format!("env -u {} ", QODER_CN_RESUME_UNSET.join(" -u "))
-            } else {
-                String::new()
-            };
-            format!("cd {} && {env}{vars}{args}", shell.quote(&cwd))
+            format!("cd {} && {vars}{args}", shell.quote(&cwd))
         }
     })
+}
+
+fn qoder_cn_command(shell: Shell, cwd: &str, args: &str, env: &[ResumeEnv]) -> String {
+    let prefixes = QODER_CN_ENV_PREFIXES.join("|");
+    let cwd = shell.quote(cwd);
+    match shell {
+        Shell::PowerShell => {
+            let mut save = String::new();
+            let mut assign = String::new();
+            for var in env {
+                let name = shell.quote(&var.name);
+                let value = shell.quote(&var.value);
+                save.push_str(&format!(
+                    "$saved[{name}] = [Environment]::GetEnvironmentVariable({name}); "
+                ));
+                assign.push_str(&format!(
+                    "[Environment]::SetEnvironmentVariable({name}, {value}); "
+                ));
+            }
+            format!(
+                "Set-Location -LiteralPath {cwd} -ErrorAction Stop; \
+                 & {{ $saved = @{{}}; {save}try {{ \
+                 foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {{ \
+                 if ($key -match '^({prefixes})') {{ \
+                 $saved[$key] = [Environment]::GetEnvironmentVariable($key); \
+                 [Environment]::SetEnvironmentVariable($key, $null) }} }}; \
+                 {assign}& {args} \
+                 }} finally {{ foreach ($key in $saved.Keys) {{ \
+                 [Environment]::SetEnvironmentVariable($key, $saved[$key]) }} }} }}"
+            )
+        }
+        Shell::Sh => {
+            let vars: String = env
+                .iter()
+                .map(|var| format!("{} ", shell.quote(&format!("{}={}", var.name, var.value))))
+                .collect();
+            // The subshell confines changes to the command. awk enumerates names from
+            // ENVIRON directly, so values never enter the list of keys to remove.
+            format!(
+                "(cd {cwd} || exit; set -- -- {vars}{args}; \
+                 QODERCN_CA_ENV_KEYS=$(LC_ALL=C awk 'BEGIN {{ for (key in ENVIRON) \
+                 if (toupper(key) ~ /^({prefixes})/) {{ if (key ~ /\\n/) exit 1; print key }} }}') || exit; \
+                 while IFS= read -r QODERCN_CA_ENV_KEY; do \
+                 [ -z \"$QODERCN_CA_ENV_KEY\" ] || set -- -u \"$QODERCN_CA_ENV_KEY\" \"$@\"; \
+                 done <<CROSSAGENTS_QODER_ENV\n\
+                 $QODERCN_CA_ENV_KEYS\n\
+                 CROSSAGENTS_QODER_ENV\n\
+                 unset QODERCN_CA_ENV_KEYS QODERCN_CA_ENV_KEY; \
+                 env \"$@\")"
+            )
+        }
+    }
 }
 
 /// Plain flags stay as they are (`--resume`), so the command reads like one typed by hand.
@@ -528,10 +549,10 @@ mod tests {
         let command = result.command.unwrap();
         assert!(
             command
-                .contains("QODERCN_CONFIG_DIR='/h/.qoder-cn-work' 'qoderclicn' --resume '0b5c-11'")
+                .contains("'QODERCN_CONFIG_DIR=/h/.qoder-cn-work' 'qoderclicn' --resume '0b5c-11'")
         );
         assert!(!command.contains("private-token"));
-        assert!(command.contains("-u QODERCN_PERSONAL_ACCESS_TOKEN"));
+        assert!(command.contains("QODERCN_|QODER_|QODERCLI_"));
         assert_eq!(
             result
                 .env
@@ -544,6 +565,103 @@ mod tests {
             claude_config_dir(DriverKind::QoderNative, true, &f.env),
             Some(PathBuf::from("/h/.qoder-cn-work"))
         );
+    }
+
+    #[test]
+    fn terminal_resume_filters_qoder_prefixes_and_leaves_the_callers_environment() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("qodercn.mjs");
+        std::fs::write(
+            &cli,
+            r#"
+import assert from "node:assert/strict";
+const vars = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(QODERCN_|QODER_|QODERCLI_)/i.test(key)));
+if (process.argv[2] === "--resume") {
+    assert.deepEqual(vars, { QODERCN_CONFIG_DIR: "selected config's directory" });
+    console.log("cli-clean");
+} else {
+    for (const key of ["QODERCN_PERMISSION_MODE", "QODERCN_APPEND_SYSTEM_PROMPT",
+        "QODERCN_SUBAGENT_MODEL", "QODERCN_SESSION_NAME", "QODER_RUNTIME", "QODERCLI_RUNTIME"]) {
+        assert.equal(process.env[key], "original\nvalue");
+    }
+    assert.equal(process.env.QODERCN_CONFIG_DIR, "original directory");
+    assert.equal(Object.entries(vars).find(([key]) => key.toUpperCase() === "QODERCN_MEMORY")[1],
+        "original\nvalue");
+    console.log("parent-restored");
+}
+assert.equal(process.env.CROSSAGENTS_OTHER_ENV, "unrelated");
+"#,
+        )
+        .unwrap();
+        let mut facts = claude(dir.path());
+        facts.kind = Some(DriverKind::QoderNative);
+        facts.qoder_cn = true;
+        facts.program = Some(vec!["node".into(), cli.display().to_string()]);
+        facts.env = vec![(
+            "QODERCN_CONFIG_DIR".into(),
+            "selected config's directory".into(),
+        )];
+
+        let mut shells = Vec::new();
+        if cfg!(windows) {
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command"]);
+            shells.push((Shell::PowerShell, command, "& "));
+        }
+        // On Windows an optional POSIX sh (e.g. Git for Windows) can exercise that
+        // generator as well. Unix runs the sh check by default.
+        if let Some(sh) = std::env::var_os("CROSSAGENTS_TEST_SH")
+            .or_else(|| (!cfg!(windows)).then(|| "sh".into()))
+        {
+            let mut command = Command::new(&sh);
+            command.arg("-c");
+            if cfg!(windows)
+                && let Some(bin) = Path::new(&sh).parent()
+            {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                command.env(
+                    "PATH",
+                    std::env::join_paths(
+                        std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
+                    )
+                    .unwrap(),
+                );
+            }
+            shells.push((Shell::Sh, command, ""));
+        }
+        for (shell, mut process, invoke) in shells {
+            let command = build(&facts, shell).command.unwrap();
+            let probe = shell.quote(&cli.display().to_string());
+            let output = process
+                .arg(format!("{command}\n{invoke}node {probe} parent"))
+                .env("QODERCN_CONFIG_DIR", "original directory")
+                .env("CROSSAGENTS_OTHER_ENV", "unrelated")
+                .envs(
+                    [
+                        "QODERCN_PERMISSION_MODE",
+                        "QODERCN_APPEND_SYSTEM_PROMPT",
+                        "QODERCN_SUBAGENT_MODEL",
+                        "QODERCN_SESSION_NAME",
+                        "QODER_RUNTIME",
+                        "QODERCLI_RUNTIME",
+                        "qodercn_memory",
+                    ]
+                    .map(|key| (key, "original\nvalue")),
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell:?} {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["cli-clean", "parent-restored"],
+                "{shell:?} {output:?}"
+            );
+        }
     }
 
     #[test]

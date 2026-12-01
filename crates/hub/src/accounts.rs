@@ -624,13 +624,66 @@ impl Accounts {
             "qoder-cn" => "qoder",
             _ => return false,
         };
+        let identity = crossagents_core::exec::identity(home);
+        let matches = |dir: &Path| crossagents_core::exec::identity(dir) == identity;
         self.providers
             .get(other)
             .and_then(|p| p.default_home())
-            .is_some_and(|dir| same_path(&dir, home))
+            .is_some_and(|dir| matches(&dir))
             || accounts
                 .iter()
-                .any(|a| a.provider == other && same_path(&a.home, home))
+                .any(|a| a.provider == other && matches(&a.home))
+    }
+
+    /// Check the directory the merged environment selects before the driver reads it.
+    pub(crate) async fn check_qoder_env(
+        &self,
+        agent: &Agent,
+        env: &mut Vec<(String, String)>,
+    ) -> Result<(), CoreError> {
+        use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
+        let flavor = match agent.plugin.as_str() {
+            "qoder" => Flavor::Qoder,
+            "qoder-cn" => Flavor::QoderCn,
+            _ => return Ok(()),
+        };
+        let Some(home) = qoder_native::home_for(flavor, env) else {
+            return Ok(());
+        };
+        // Resolve relative paths against the CLI's working directory. The hub also reads
+        // this path directly to find transcripts and MCP settings.
+        let relative = !home.is_absolute();
+        let home = if relative { agent.cwd.join(home) } else { home };
+        if !home.is_absolute() {
+            return Err(CoreError::Conflict(
+                "cannot resolve Qoder config directory from the agent working directory".into(),
+            ));
+        }
+        if self.conflicts_with_qoder_region(
+            &agent.plugin,
+            &home,
+            &self.store().list_accounts().await?,
+        ) {
+            return Err(CoreError::Conflict(
+                "Qoder session config directory belongs to the other Qoder region".into(),
+            ));
+        }
+        // The terminal command only carries the config variable, so make an override
+        // from HOME or USERPROFILE explicit too.
+        let (name, _) = qoder_native::config_root(flavor);
+        if let Some((key, value)) = env
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+        {
+            *key = name.into();
+            if relative || value.is_empty() {
+                *value = home.display().to_string();
+            }
+        } else if relative || qoder_native::default_home_for(flavor).as_ref() != Some(&home) {
+            env.push((name.into(), home.display().to_string()));
+        }
+        Ok(())
     }
 
     pub async fn create(&self, req: CreateAccountRequest) -> Result<Account, CoreError> {
@@ -1222,12 +1275,6 @@ impl Accounts {
                 if agent.plugin == "qoder-cn" {
                     let provider = self.provider(&agent.plugin)?;
                     if let Some(home) = provider.default_home() {
-                        let accounts = self.store().list_accounts().await?;
-                        if self.conflicts_with_qoder_region(&agent.plugin, &home, &accounts) {
-                            return Err(CoreError::Conflict(
-                                "Qoder CN needs a separate config directory".into(),
-                            ));
-                        }
                         env.push(("QODERCN_CONFIG_DIR".into(), home.display().to_string()));
                     }
                 }
