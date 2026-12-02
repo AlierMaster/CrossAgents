@@ -686,6 +686,10 @@ pub enum EventKind {
     /// install or an upgrade and the lookup that followed it.
     #[serde(rename = "plugin.changed")]
     PluginChanged { name: String },
+    /// The hub self-update state changed (`GET /v1/hub/update`): check finished, download
+    /// progressed, restart is imminent, or an error occurred.
+    #[serde(rename = "hub.update.changed")]
+    HubUpdateChanged,
     /// An extension changed in a way clients should re-read (`GET /v1/extensions`): its
     /// source directory was found changed by the hub's poll, a snapshot is waiting for
     /// approval, a version was enabled or disabled, or auto-trust was switched
@@ -962,6 +966,7 @@ impl EventKind {
             Self::CliInstallOutput { .. } => "cli.install.output",
             Self::CliInstallFinished { .. } => "cli.install.finished",
             Self::PluginChanged { .. } => "plugin.changed",
+            Self::HubUpdateChanged => "hub.update.changed",
             Self::ExtensionChanged { .. } => "extension.changed",
             Self::ExtensionCallFinished { .. } => "extension.call.finished",
             Self::BrowserRequest { .. } => "browser.request",
@@ -1029,6 +1034,7 @@ impl EventKind {
             | Self::CliInstallOutput { .. }
             | Self::CliInstallFinished { .. }
             | Self::PluginChanged { .. }
+            | Self::HubUpdateChanged
             | Self::ExtensionChanged { .. }
             | Self::IssueTriaged { .. }
             | Self::LessonCreated { .. }

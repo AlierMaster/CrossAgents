@@ -135,7 +135,7 @@ described_by?: string, } } | { "type": "cli.install.output", "data": { plugin: s
 /**
  * Lines past the cap that were dropped.
  */
-dropped: number, } } | { "type": "plugin.changed", "data": { name: string, } } | { "type": "extension.changed", "data": { name: string, } } | { "type": "extension.call.finished", "data": { 
+dropped: number, } } | { "type": "plugin.changed", "data": { name: string, } } | { "type": "hub.update.changed" } | { "type": "extension.changed", "data": { name: string, } } | { "type": "extension.call.finished", "data": { 
 /**
  * The id the 202 answered with.
  */

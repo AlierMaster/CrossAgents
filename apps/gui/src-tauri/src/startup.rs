@@ -147,6 +147,19 @@ fn start(replace: Option<Running>) -> Result<(), String> {
             None => return Err(std::io::Error::other("invalid bundled Hub version")),
         };
         let exe = install(&shipped, &home, &version)?;
+        // Cold start: if the Hub was previously self-upgraded to a newer binary under
+        // `<home>/bin/<ver>/`, launch that newer binary instead of downgrading to the bundled
+        // copy (falling back to the bundled binary if the upgraded one fails to start).
+        if replace.is_none()
+            && let Ok(shipped_ver) = Version::parse(&version)
+            && let Some(newer) = newest_installed(&home, &shipped_ver)
+        {
+            if let Ok(output) = run(&newer, &["hub", "start"], Some(&home))
+                && output.status.success()
+            {
+                return Ok(output);
+            }
+        }
         if replace
             .as_ref()
             .is_some_and(|expected| running(&home).as_ref() == Some(expected))
@@ -169,6 +182,34 @@ fn start(replace: Option<Running>) -> Result<(), String> {
             String::from_utf8_lossy(&result.stderr).trim()
         ))
     }
+}
+
+/// Returns the highest semver binary installed under `<home>/bin/<ver>/` that is strictly newer
+/// than `shipped`, so cold-starting the desktop app after a reboot never downgrades a remotely
+/// self-upgraded Hub.
+fn newest_installed(home: &Path, shipped: &Version) -> Option<PathBuf> {
+    let entries = fs::read_dir(home.join("bin")).ok()?;
+    let mut best: Option<(Version, PathBuf)> = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let Ok(ver) = Version::parse(text.trim_start_matches(['v', 'V'])) else {
+            continue;
+        };
+        if ver <= *shipped {
+            continue;
+        }
+        let exe = entry.path().join(hub_executable());
+        if exe.is_file() && best.as_ref().is_none_or(|(cur, _)| ver > *cur) {
+            best = Some((ver, exe));
+        }
+    }
+    best.map(|(_, exe)| exe)
 }
 
 fn hub_executable() -> &'static str {
@@ -224,4 +265,31 @@ fn run(exe: &Path, args: &[&str], home: Option<&Path>) -> std::io::Result<std::p
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     command.output()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_installed_prefers_strictly_newer_remote_upgrade_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let bin = home.join("bin");
+        for ver in ["0.3.28", "0.3.29", "0.3.31", "0.3.30"] {
+            let dir = bin.join(ver);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(hub_executable()), b"bin").unwrap();
+        }
+        // Empty version directory without the executable must be ignored.
+        fs::create_dir_all(bin.join("0.9.0")).unwrap();
+
+        let shipped = Version::parse("0.3.29").unwrap();
+        assert_eq!(
+            newest_installed(home, &shipped),
+            Some(bin.join("0.3.31").join(hub_executable()))
+        );
+        let up_to_date = Version::parse("0.3.31").unwrap();
+        assert_eq!(newest_installed(home, &up_to_date), None);
+    }
 }

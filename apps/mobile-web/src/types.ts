@@ -14,6 +14,32 @@ export interface HubInfo {
   machine?: HubMachine;
 }
 
+export type HubUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "restarting"
+  | "error";
+
+export interface HubUpdateStatus {
+  current_version: string;
+  platform: string;
+  phase: HubUpdatePhase;
+  available_version?: string;
+  notes?: string;
+  published_at?: string;
+  checked_at?: string;
+  downloaded_bytes: number;
+  total_bytes?: number;
+  percent?: number;
+  error?: string;
+  platform_supported: boolean;
+  can_apply: boolean;
+}
+
 export interface UserProfile {
   name: string;
   avatar: string | null;

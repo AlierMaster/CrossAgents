@@ -3,15 +3,16 @@
 // window and the hub's own picks (e.g. a worker's model) see the same list.
 // 关于 shows both builds and the GUI's own update (src-tauri/src/updates.rs).
 
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { HubInfo } from "@bindings/HubInfo";
+import type { HubUpdateStatus } from "@bindings/HubUpdateStatus";
 import type { PluginInfo } from "@bindings/PluginInfo";
-import { api, errorText } from "../api";
+import { ApiError, api, errorText } from "../api";
 import { navigate } from "../App";
 import { avatarDataUrlFromFile } from "../avatarImages";
 import { ChatAvatar } from "../ChatAvatar";
 import { ErrorBox, FamilyMark, Icon, VendorMark, type IconName } from "../components";
-import { useConnectionStatus, usePlugins } from "../hub";
+import { onHubEvent, useConnectionStatus, usePlugins } from "../hub";
 import { useFeatureSupport } from "../lib/features";
 import { buildTag } from "../lib/build";
 import { setChatProfile, useChatProfile, type ChatProfile } from "../lib/chatProfile";
@@ -278,8 +279,198 @@ function AboutPage() {
           )}
         </div>
       </div>
+      <HubUpdateCard hub={hub} onReconnected={() => void api.info().then(setHub, () => {})} />
       <UpdateCard />
     </section>
+  );
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Remote & local Hub self-update: checks signed `hub-latest.json` and performs zero-downtime handoff. */
+function HubUpdateCard({ hub, onReconnected }: { hub?: HubInfo; onReconnected: () => void }) {
+  const status = useConnectionStatus();
+  const [state, setState] = useState<HubUpdateStatus>();
+  const [unsupported, setUnsupported] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string>();
+  const wasRestarting = useRef(false);
+
+  const load = useCallback(async () => {
+    try {
+      const next = await api.hubUpdate();
+      setState(next);
+      setUnsupported(false);
+      if (next.phase === "restarting") wasRestarting.current = true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setUnsupported(true);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (status !== "connected") return;
+    if (wasRestarting.current) {
+      wasRestarting.current = false;
+      onReconnected();
+    }
+    void load();
+  }, [status, load, onReconnected]);
+
+  useEffect(() => {
+    return onHubEvent((event) => {
+      if (event.type === "hub.update.changed") void load();
+    });
+  }, [load]);
+
+  const active =
+    state?.phase === "checking" ||
+    state?.phase === "downloading" ||
+    state?.phase === "verifying" ||
+    state?.phase === "restarting";
+
+  useEffect(() => {
+    if (!active || status !== "connected") return;
+    const timer = setInterval(() => void load(), 1200);
+    return () => clearInterval(timer);
+  }, [active, status, load]);
+
+  if (status !== "connected" && !wasRestarting.current) return null;
+
+  async function runCheck() {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      setState(await api.checkHubUpdate());
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        setActionError("当前设备权限不足（需要 Admin 权限）：可在「设置 → 设备」中将本机权限改为 Admin。");
+      } else {
+        setActionError(errorText(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runApply() {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      const next = await api.applyHubUpdate();
+      setState(next);
+      if (next.phase === "restarting") wasRestarting.current = true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        setActionError("当前设备权限不足（需要 Admin 权限）：可在「设置 → 设备」中将本机权限改为 Admin。");
+      } else {
+        setActionError(errorText(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (unsupported) {
+    return (
+      <div className="setting-card">
+        <div className="setting-line">
+          <div>
+            <div className="setting-label">Hub 远程升级</div>
+            <div className="setting-hint">
+              当前连接的 Hub（{hub ? `v${hub.version}` : "旧版本"}）暂不支持远程自升级；升级至 v0.3.29+ 后即可直接在线升级。
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const at = (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour12: false });
+  const phase = state?.phase ?? "idle";
+  let text = "正在读取 Hub 升级状态…";
+  if (wasRestarting.current && status !== "connected") {
+    text = "正在无损切换至新版 Hub，运行中的会话保持不断线，连接稍后自动恢复…";
+  } else if (state) {
+    switch (phase) {
+      case "idle":
+        text = `当前运行 v${state.current_version}，尚未检查最新 Hub 版本。`;
+        break;
+      case "checking":
+        text = "正在检查最新签名清单…";
+        break;
+      case "up_to_date":
+        text = `Hub 已是最新版本 v${state.current_version}${state.checked_at ? `（${at(state.checked_at)} 检查）` : ""}。`;
+        break;
+      case "available":
+        text = state.platform_supported
+          ? `发现新版 Hub v${state.available_version}（当前 v${state.current_version}）。升级过程采用无损切换，运行中的智能体会话不会中断。`
+          : `发现新版 v${state.available_version}，但当前发布清单暂未提供 ${state.platform} 平台的独立 Hub 二进制。`;
+        break;
+      case "downloading": {
+        const pct = state.percent != null ? `${state.percent}%` : "";
+        const sizeInfo =
+          state.total_bytes != null
+            ? `${formatBytesMb(state.downloaded_bytes)} / ${formatBytesMb(state.total_bytes)}`
+            : formatBytesMb(state.downloaded_bytes);
+        text = `正在下载 Hub v${state.available_version ?? ""}（${[pct, sizeInfo].filter(Boolean).join(" · ")}）…`;
+        break;
+      }
+      case "verifying":
+        text = `正在校验 Hub v${state.available_version ?? ""} 签名哈希与可执行预检…`;
+        break;
+      case "restarting":
+        text = `正在无损切换至 Hub v${state.available_version ?? ""}，运行中的会话保持不断线，稍后自动重连…`;
+        break;
+      case "error":
+        text = `升级出错：${state.error ?? "未知错误"}`;
+        break;
+    }
+  }
+
+  const showProgress = state && (phase === "downloading" || phase === "verifying");
+  const progressPct = phase === "verifying" ? 100 : (state?.percent ?? 0);
+
+  return (
+    <div className="setting-card">
+      <div className="setting-line">
+        <div style={{ flex: 1, minWidth: 220 }}>
+          <div className="setting-label" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span>Hub 远程升级</span>
+            {state && <span className="chip small mono">{state.platform}</span>}
+          </div>
+          <div className="setting-hint">{text}</div>
+          {state?.notes && phase === "available" && (
+            <div className="setting-hint" style={{ marginTop: 4 }}>{state.notes}</div>
+          )}
+          {showProgress && (
+            <div className="quota-bar" style={{ marginTop: 8, maxWidth: 320 }}>
+              <span style={{ width: `${Math.max(4, Math.min(100, progressPct))}%`, background: "var(--accent)" }} />
+            </div>
+          )}
+        </div>
+        <div className="row">
+          {!active && (
+            <button type="button" className="ghost small" disabled={busy || status !== "connected"} onClick={() => void runCheck()}>
+              {busy ? "检查中…" : "检查 Hub 更新"}
+            </button>
+          )}
+          {state?.can_apply && !active && (
+            <button type="button" className="primary small" disabled={busy || status !== "connected"} onClick={() => void runApply()}>
+              升级到 v{state.available_version}
+            </button>
+          )}
+        </div>
+      </div>
+      {actionError && (
+        <div style={{ padding: "0 16px 12px" }}>
+          <ErrorBox error={actionError} />
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -326,7 +517,7 @@ function UpdateCard() {
     <div className="setting-card">
       <div className="setting-line">
         <div>
-          <div className="setting-label">更新</div>
+          <div className="setting-label">桌面客户端更新</div>
           <div className="setting-hint">{text}</div>
           {state && state.state !== "manual" && <div className="setting-hint">每 4 小时自动检查一次；托盘菜单里也可以检查。</div>}
         </div>

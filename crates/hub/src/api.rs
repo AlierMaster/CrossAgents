@@ -109,6 +109,8 @@ pub struct AppState {
     pub plugin_trust: Arc<crate::plugin_trust::PluginTrust>,
     /// External vendor source registry (signed `index.json` sync & verified plugin installs).
     pub vendor_sources: Arc<crate::vendor_source::VendorSources>,
+    /// Remote Hub self-updater (signed `hub-latest.json` check, SHA-256 download, safe handoff).
+    pub hub_updater: Arc<crate::hub_update::HubUpdater>,
     /// What each CLI version did when it ran (`<home>/cli-runs.json`).
     pub cli_runs: Arc<crate::cli_runs::CliRuns>,
     /// One short session per plugin on request, to see whether its CLI still talks.
@@ -242,6 +244,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/vendor-sources/sources/{id}",
             delete(remove_vendor_source),
         )
+        .route("/v1/hub/update", get(hub_update_status))
+        .route("/v1/hub/update/check", post(hub_update_check))
+        .route("/v1/hub/update/apply", post(hub_update_apply))
         .route("/v1/usage", get(usage))
         .route("/v1/usage/series", get(usage_series))
         .route("/v1/accounts", get(list_accounts).post(create_account))
@@ -2897,6 +2902,33 @@ async fn remove_vendor_source(
         .vendor_sources
         .remove_source(&id, &state.plugin_trust)?;
     Ok(Json(resp))
+}
+
+/// `GET /v1/hub/update`: current Hub self-update state and download progress.
+async fn hub_update_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<crossagents_api_types::HubUpdateStatus> {
+    Json(state.hub_updater.status())
+}
+
+/// `POST /v1/hub/update/check`: fetches & Minisign-verifies `hub-latest.json`.
+async fn hub_update_check(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+) -> ApiResult<Json<crossagents_api_types::HubUpdateStatus>> {
+    require_person_grant(&grant, "check for hub updates")?;
+    let status = state.hub_updater.check().await?;
+    Ok(Json(status))
+}
+
+/// `POST /v1/hub/update/apply`: downloads, SHA-256 verifies, preflights, and hands off to the new Hub.
+async fn hub_update_apply(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+) -> ApiResult<(StatusCode, Json<crossagents_api_types::HubUpdateStatus>)> {
+    require_person_grant(&grant, "apply a hub update")?;
+    let status = state.hub_updater.start_apply().await?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 /// `POST /v1/plugins/{name}/self-check`: one short session on the plugin's CLI, in the

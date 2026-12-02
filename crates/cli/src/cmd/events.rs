@@ -503,6 +503,7 @@ pub fn summary(kind: &EventKind) -> String {
             text
         }
         EventKind::PluginChanged { name } => format!("{name} re-read"),
+        EventKind::HubUpdateChanged => "hub update state changed".into(),
         EventKind::ExtensionChanged { name } => format!("{name} re-read"),
         EventKind::ExtensionCallFinished {
             extension,

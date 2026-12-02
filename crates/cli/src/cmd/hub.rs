@@ -45,6 +45,19 @@ pub enum HubCommand {
     Sandbox(SandboxCommand),
     /// Show whether the hub is running, and the agent processes that outlive it.
     Status,
+    /// Internal zero-downtime upgrade handoff spawned by the previous hub before it exits.
+    #[command(hide = true)]
+    Handoff {
+        /// PID of the previous hub process to wait on before starting the replacement.
+        #[arg(long)]
+        wait_pid: u32,
+        /// Version string of the replacement binary (for rollback diagnostics).
+        #[arg(long)]
+        target_version: Option<String>,
+        /// Executable of the previous hub to fall back to if the replacement fails to start.
+        #[arg(long)]
+        fallback_exe: Option<std::path::PathBuf>,
+    },
 }
 
 pub async fn run(ctx: &Context, cmd: HubCommand) -> Result<()> {
@@ -57,6 +70,11 @@ pub async fn run(ctx: &Context, cmd: HubCommand) -> Result<()> {
         }
         HubCommand::Sandbox(cmd) => sandbox(ctx, cmd).await,
         HubCommand::Status => status(ctx).await,
+        HubCommand::Handoff {
+            wait_pid,
+            target_version,
+            fallback_exe,
+        } => handoff(ctx, wait_pid, target_version.as_deref(), fallback_exe.as_deref()).await,
     }
 }
 
@@ -128,12 +146,18 @@ async fn start(ctx: &Context) -> Result<()> {
     let exe = std::env::current_exe().context("cannot locate the crossagents executable")?;
     // Run from a copy, so the build output stays free for the next build.
     let exe = crossagents_hub::shadow::stable_exe(&ctx.paths, &exe).unwrap_or(exe);
+    let hub = start_exe(&ctx.paths, &exe).await?;
+    report_started(ctx, &hub, false)
+}
+
+async fn start_exe(paths: &Paths, exe: &std::path::Path) -> Result<HubFile> {
     // Where the log ends before this attempt: a reason written after it is this attempt's.
-    let log_from = log_tail(&ctx.paths);
+    let log_from = log_tail(paths);
     let mut command = std::process::Command::new(exe);
     command
         .args(["hub", "run"])
-        .env(HOME_ENV, &ctx.paths.home)
+        .env(HOME_ENV, &paths.home)
+        .env_remove(HUB_HOME_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -146,21 +170,65 @@ async fn start(ctx: &Context) -> Result<()> {
         if let Some(exit) = child.try_wait()? {
             bail!(
                 "hub exited during startup ({exit}){}",
-                explanation(&ctx.paths, log_from.as_ref())
+                explanation(paths, log_from.as_ref())
             );
         }
-        if let Some((hub, _)) = running_hub(&ctx.paths).await?
+        if let Some((hub, _)) = running_hub(paths).await?
             && hub.pid == pid
         {
-            return report_started(ctx, &hub, false);
+            return Ok(hub);
         }
         tokio::time::sleep(POLL).await;
     }
+    let _ = child.kill();
     bail!(
         "hub did not become ready within {}s{}",
         START_TIMEOUT.as_secs(),
-        explanation(&ctx.paths, log_from.as_ref())
+        explanation(paths, log_from.as_ref())
     )
+}
+
+async fn handoff(
+    ctx: &Context,
+    wait_pid: u32,
+    target_version: Option<&str>,
+    fallback_exe: Option<&std::path::Path>,
+) -> Result<()> {
+    // Wait for the previous hub to finish its graceful shutdown and remove hub.json / release its lock.
+    let stop_deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < stop_deadline {
+        let old_still_serving = match ctx.paths.read_hub_file() {
+            Ok(Some(hub)) if hub.pid == wait_pid => true,
+            _ => false,
+        };
+        if !old_still_serving && !ctx.paths.hub_file().exists() {
+            // Brief settle for socket & flock release on Windows.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+
+    let current_exe = std::env::current_exe().context("cannot locate replacement executable")?;
+    let version_label = target_version.unwrap_or(crossagents_hub::VERSION);
+    match start_exe(&ctx.paths, &current_exe).await {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let reason = format!("{err:#}");
+            crossagents_hub::hub_update::write_rollback_marker(
+                &ctx.paths.home,
+                version_label,
+                &reason,
+            );
+            if let Some(fallback) = fallback_exe
+                && fallback.is_file()
+                && !same_dir(fallback, &current_exe)
+            {
+                let _ = start_exe(&ctx.paths, fallback).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// `: <why>; see <logs>`, where `<why>` is the error the hub logged after `from`. `hub run`

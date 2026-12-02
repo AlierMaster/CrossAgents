@@ -694,8 +694,12 @@ impl VendorSources {
 }
 
 fn build_http_client() -> reqwest::Client {
+    build_http_client_with_timeout(FETCH_TIMEOUT)
+}
+
+pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
+        .timeout(timeout)
         .user_agent(format!("CrossAgents/{}", crate::VERSION));
     // Honor Windows system proxy for remote HTTPS hosts while always bypassing loopback so
     // local tests and local mirrors never bounce through an external proxy.
@@ -827,7 +831,7 @@ fn sanitize_relative_path(raw: &str) -> Result<PathBuf, CoreError> {
     Ok(clean)
 }
 
-fn normalize_sha256(raw: &str) -> Result<String, CoreError> {
+pub(crate) fn normalize_sha256(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(trimmed)
@@ -838,7 +842,7 @@ fn normalize_sha256(raw: &str) -> Result<String, CoreError> {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())

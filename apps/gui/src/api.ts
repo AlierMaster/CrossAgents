@@ -62,6 +62,7 @@ import type { AgentExecutionResponse } from "@bindings/AgentExecutionResponse";
 import type { AgentCommandsResponse } from "@bindings/AgentCommandsResponse";
 import type { ResumeCommandResponse } from "@bindings/ResumeCommandResponse";
 import type { HubInfo } from "@bindings/HubInfo";
+import type { HubUpdateStatus } from "@bindings/HubUpdateStatus";
 import type { ListAgentsResponse } from "@bindings/ListAgentsResponse";
 import type { ListPluginsResponse } from "@bindings/ListPluginsResponse";
 import type { PluginInfo } from "@bindings/PluginInfo";
@@ -477,6 +478,13 @@ export const api = {
   /** Removes a custom external vendor source (`admin`, person). */
   removeVendorSource: (id: string) =>
     request<VendorSourcesResponse>("DELETE", `/v1/vendor-sources/sources/${enc(id)}`),
+
+  /** Current status and progress of the connected Hub's remote self-update. */
+  hubUpdate: () => request<HubUpdateStatus>("GET", "/v1/hub/update"),
+  /** Checks the signed Hub release manifest for a newer Hub binary (`admin`, person). */
+  checkHubUpdate: () => request<HubUpdateStatus>("POST", "/v1/hub/update/check", {}),
+  /** Downloads, verifies, and zero-downtime switches the Hub to the latest version (`admin`, person). */
+  applyHubUpdate: () => request<HubUpdateStatus>("POST", "/v1/hub/update/apply", {}),
 
   /** Every extension the hub knows, enabled or not; `current` is the snapshot it runs. */
   listExtensions: () => request<ExtensionsResponse>("GET", "/v1/extensions"),

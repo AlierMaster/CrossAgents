@@ -1124,6 +1124,62 @@ pub struct UninstallVendorRequest {
     pub name: String,
 }
 
+/// Phase of the hub's own remote self-update lifecycle (`GET /v1/hub/update`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HubUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    Restarting,
+    Error,
+}
+
+/// `GET /v1/hub/update`, `POST /v1/hub/update/check`, `POST /v1/hub/update/apply`:
+/// status and progress of remote Hub self-update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HubUpdateStatus {
+    pub current_version: String,
+    pub platform: String,
+    pub phase: HubUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub published_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    /// True when the latest signed manifest offers a binary for this hub's OS/arch.
+    #[serde(default)]
+    pub platform_supported: bool,
+    /// True when `POST /v1/hub/update/apply` can start an upgrade now.
+    #[serde(default)]
+    pub can_apply: bool,
+}
+
 /// `POST /v1/vendor-sources/sources`: adds or updates a custom vendor source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

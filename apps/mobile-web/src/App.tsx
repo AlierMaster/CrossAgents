@@ -66,6 +66,7 @@ export function App() {
   const [newChatPreset, setNewChatPreset] = useState<{ node?: string; cwd?: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [sessionRefreshKey, setSessionRefreshKey] = useState(0);
+  const [hubUpdateTick, setHubUpdateTick] = useState(0);
 
   const openSessionRoot = useCallback((id: string) => {
     setSessionStack([id]);
@@ -425,6 +426,10 @@ export function App() {
               }
             })
             .catch(() => {});
+          break;
+        }
+        case "hub.update.changed": {
+          setHubUpdateTick((n) => n + 1);
           break;
         }
         case "device.revoked": {
@@ -821,6 +826,7 @@ export function App() {
           nodes={nodes}
           quota={quota}
           transport={transport}
+          hubUpdateTick={hubUpdateTick}
           onReconnect={() => void connect(pairingRef.current ?? pairing)}
           onRefresh={() => (transport ? void bootstrap(transport) : void connect(pairingRef.current ?? pairing))}
           onForget={() => {

@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Activity, Bell, BellOff, RefreshCw, Send, ShieldAlert, Unlink, Zap } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Bell, BellOff, Download, RefreshCw, Send, ShieldAlert, Unlink, Zap } from "lucide-react";
 import {
   OsIcon,
   planLabel,
@@ -25,12 +25,27 @@ import { runRelayDiagnostics, type HubTransport, type LinkStatus, type RelayDiag
 import type {
   ConnectionState,
   HubInfo,
+  HubUpdateStatus,
   PairingRecord,
   QuotaResponse,
   RateWindow,
   RemoteNodeInfo,
   UserProfile,
 } from "../types";
+
+function parseApiErrorMessage(body: string, status: number): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } };
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    // ignore non-JSON body
+  }
+  return body.trim() || `HTTP ${status}`;
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function relayHostLabel(url?: string | null): string {
   if (!url) return "";
@@ -50,6 +65,7 @@ export function StatusView({
   nodes,
   quota,
   transport,
+  hubUpdateTick = 0,
   onReconnect,
   onRefresh,
   onForget,
@@ -62,6 +78,7 @@ export function StatusView({
   nodes: RemoteNodeInfo[];
   quota?: QuotaResponse;
   transport: HubTransport | null;
+  hubUpdateTick?: number;
   onReconnect: () => void;
   onRefresh: () => void;
   onForget: () => void;
@@ -76,11 +93,135 @@ export function StatusView({
   const [diagItems, setDiagItems] = useState<RelayDiagItem[] | null>(null);
   const [p2pBusy, setP2pBusy] = useState(false);
 
+  const [hubUpdate, setHubUpdate] = useState<HubUpdateStatus | null>(null);
+  const [hubUpdateUnsupported, setHubUpdateUnsupported] = useState(false);
+  const [hubUpdateBusy, setHubUpdateBusy] = useState(false);
+  const [hubUpdateNote, setHubUpdateNote] = useState<string>();
+  const [hubUpdateNoticeKind, setHubUpdateNoticeKind] = useState<"error" | "ok" | "info">("info");
+  const wasRestartingRef = useRef(false);
+  const preUpgradeVersionRef = useRef<string | undefined>(undefined);
+
   const pushSupport = getPushSupport();
+
+  const loadHubUpdate = useCallback(async () => {
+    if (!transport || connection.kind !== "connected") return;
+    try {
+      const res = await transport.request("GET", "/v1/hub/update");
+      if (res.status === 404) {
+        setHubUpdateUnsupported(true);
+        setHubUpdate(null);
+        return;
+      }
+      if (res.status < 400) {
+        const next = JSON.parse(res.body) as HubUpdateStatus;
+        setHubUpdateUnsupported(false);
+        setHubUpdate(next);
+        if (next.phase === "restarting") {
+          wasRestartingRef.current = true;
+        }
+      }
+    } catch {
+      // Ignore transient poll errors while restarting / reconnecting.
+    }
+  }, [transport, connection.kind]);
 
   useEffect(() => {
     void getCurrentPushEndpoint().then(setPushEndpoint);
   }, []);
+
+  useEffect(() => {
+    if (connection.kind !== "connected" || !transport) return;
+    if (wasRestartingRef.current) {
+      wasRestartingRef.current = false;
+      onRefresh();
+    }
+    void loadHubUpdate();
+  }, [connection.kind, transport, hubUpdateTick, loadHubUpdate, onRefresh]);
+
+  useEffect(() => {
+    if (
+      preUpgradeVersionRef.current &&
+      hubUpdate?.current_version &&
+      hubUpdate.current_version !== preUpgradeVersionRef.current
+    ) {
+      setHubUpdateNoticeKind("ok");
+      setHubUpdateNote(`Hub 已升级至 v${hubUpdate.current_version}，原会话保持在线。`);
+      preUpgradeVersionRef.current = undefined;
+    }
+  }, [hubUpdate?.current_version]);
+
+  const hubUpdateActive =
+    hubUpdate?.phase === "checking" ||
+    hubUpdate?.phase === "downloading" ||
+    hubUpdate?.phase === "verifying" ||
+    hubUpdate?.phase === "restarting";
+
+  useEffect(() => {
+    if (!hubUpdateActive || connection.kind !== "connected" || !transport) return;
+    const timer = window.setInterval(() => void loadHubUpdate(), 1200);
+    return () => window.clearInterval(timer);
+  }, [hubUpdateActive, connection.kind, transport, loadHubUpdate]);
+
+  async function checkHubUpdate() {
+    if (!transport || hubUpdateBusy || connection.kind !== "connected") return;
+    setHubUpdateBusy(true);
+    setHubUpdateNote(undefined);
+    try {
+      const res = await transport.request("POST", "/v1/hub/update/check", {});
+      if (res.status === 404) {
+        setHubUpdateUnsupported(true);
+        return;
+      }
+      if (res.status === 403) {
+        setHubUpdateNoticeKind("error");
+        setHubUpdateNote("当前设备权限不足（需要 Admin 权限）：可在桌面端「设置 → 设备」中将本机权限改为 Admin。");
+        return;
+      }
+      if (res.status >= 400) {
+        setHubUpdateNoticeKind("error");
+        setHubUpdateNote(parseApiErrorMessage(res.body, res.status));
+        return;
+      }
+      const next = JSON.parse(res.body) as HubUpdateStatus;
+      setHubUpdateUnsupported(false);
+      setHubUpdate(next);
+    } catch (err) {
+      setHubUpdateNoticeKind("error");
+      setHubUpdateNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHubUpdateBusy(false);
+    }
+  }
+
+  async function applyHubUpdate() {
+    if (!transport || hubUpdateBusy || connection.kind !== "connected") return;
+    setHubUpdateBusy(true);
+    setHubUpdateNote(undefined);
+    preUpgradeVersionRef.current = hubUpdate?.current_version ?? hubInfo?.version;
+    try {
+      const res = await transport.request("POST", "/v1/hub/update/apply", {});
+      if (res.status === 403) {
+        setHubUpdateNoticeKind("error");
+        setHubUpdateNote("当前设备权限不足（需要 Admin 权限）：可在桌面端「设置 → 设备」中将本机权限改为 Admin。");
+        return;
+      }
+      if (res.status >= 400) {
+        setHubUpdateNoticeKind("error");
+        setHubUpdateNote(parseApiErrorMessage(res.body, res.status));
+        return;
+      }
+      const next = JSON.parse(res.body) as HubUpdateStatus;
+      setHubUpdate(next);
+      if (next.phase === "restarting") {
+        wasRestartingRef.current = true;
+      }
+    } catch (err) {
+      setHubUpdateNoticeKind("error");
+      setHubUpdateNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHubUpdateBusy(false);
+    }
+  }
 
   async function togglePush() {
     if (!transport || pushBusy) return;
@@ -167,9 +308,9 @@ export function StatusView({
           className="secondary-btn"
           style={{ height: 30, padding: "0 10px", fontSize: 12 }}
           onClick={() => void forceRefreshPwa()}
-          title="清除缓存并强制检查前端更新"
+          title="清除缓存并强制检查移动前端更新"
         >
-          检查更新
+          前端更新
         </button>
         <button type="button" className="icon-btn" onClick={onRefresh} title="刷新数据">
           <RefreshCw size={16} />
@@ -200,6 +341,134 @@ export function StatusView({
             <span className={`dot ${connChip.cls}`} />
             {connChip.label}
           </span>
+        </div>
+
+        {/* Hub Remote Self-Update */}
+        <div className="section-label">Hub 远程升级</div>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {(() => {
+            const phase = hubUpdate?.phase ?? "idle";
+            const restartingNow = phase === "restarting" || (wasRestartingRef.current && connection.kind !== "connected");
+            const chip = restartingNow
+              ? { label: "无损切换中…", cls: "accent" }
+              : phase === "available"
+                ? { label: `v${hubUpdate?.available_version ?? ""} 可用`, cls: "accent" }
+                : phase === "downloading"
+                  ? { label: hubUpdate?.percent != null ? `下载 ${hubUpdate.percent}%` : "下载中…", cls: "accent" }
+                  : phase === "verifying"
+                    ? { label: "校验中…", cls: "accent" }
+                    : phase === "up_to_date"
+                      ? { label: "已是最新", cls: "ok" }
+                      : phase === "error"
+                        ? { label: "升级出错", cls: "danger" }
+                        : hubUpdate?.platform
+                          ? { label: hubUpdate.platform, cls: "" }
+                          : null;
+
+            let summary = "点击检查中心是否有新版 Hub 可在线升级。";
+            if (hubUpdateUnsupported) {
+              summary = `当前 Hub（${hubInfo?.version ? `v${hubInfo.version}` : "旧版本"}）暂不支持远程升级，更新至 v0.3.29+ 后即可直接在线升级。`;
+            } else if (restartingNow) {
+              summary = "正在无损切换新版 Hub，运行中的会话保持不断线，稍后自动重连…";
+            } else if (hubUpdate) {
+              switch (phase) {
+                case "idle":
+                  summary = `当前中心运行 v${hubUpdate.current_version}，尚未检查最新签名版本。`;
+                  break;
+                case "checking":
+                  summary = "正在检查签名升级清单…";
+                  break;
+                case "up_to_date":
+                  summary = `中心已是最新版本 v${hubUpdate.current_version}。`;
+                  break;
+                case "available":
+                  summary = hubUpdate.platform_supported
+                    ? `发现新版 Hub v${hubUpdate.available_version}（当前 v${hubUpdate.current_version}）。升级过程无损切换，运行中的会话不中断。`
+                    : `发现新版 v${hubUpdate.available_version}，但发布清单暂未提供 ${hubUpdate.platform} 平台的独立二进制。`;
+                  break;
+                case "downloading": {
+                  const pct = hubUpdate.percent != null ? `${hubUpdate.percent}%` : "";
+                  const sizeText =
+                    hubUpdate.total_bytes != null
+                      ? `${formatBytesMb(hubUpdate.downloaded_bytes)} / ${formatBytesMb(hubUpdate.total_bytes)}`
+                      : formatBytesMb(hubUpdate.downloaded_bytes);
+                  summary = `正在下载 Hub v${hubUpdate.available_version ?? ""}（${[pct, sizeText].filter(Boolean).join(" · ")}）…`;
+                  break;
+                }
+                case "verifying":
+                  summary = `正在校验 SHA-256 与可执行预检…`;
+                  break;
+                case "error":
+                  summary = hubUpdate.error || "远程升级失败";
+                  break;
+              }
+            }
+
+            const showProgress = hubUpdate && (phase === "downloading" || phase === "verifying");
+            const progressPct = phase === "verifying" ? 100 : (hubUpdate?.percent ?? 0);
+
+            return (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14.5, fontWeight: 600 }}>
+                      中心版本 {hubUpdate?.current_version || hubInfo?.version ? `v${hubUpdate?.current_version ?? hubInfo?.version}` : "—"}
+                    </div>
+                    <div style={{ fontSize: 12, color: phase === "error" ? "var(--danger-text)" : "var(--muted)", marginTop: 2, lineHeight: 1.45, wordBreak: "break-word" }}>
+                      {summary}
+                    </div>
+                  </div>
+                  {chip && <span className={`chip ${chip.cls}`}>{chip.label}</span>}
+                </div>
+
+                {showProgress && (
+                  <div className="quota-bar">
+                    <span style={{ width: `${Math.max(4, Math.min(100, progressPct))}%`, background: "var(--accent)" }} />
+                  </div>
+                )}
+
+                {!hubUpdateUnsupported && !restartingNow && (
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={hubUpdate?.can_apply ? undefined : { flex: 1 }}
+                      disabled={hubUpdateBusy || hubUpdateActive || !transport || connection.kind !== "connected"}
+                      onClick={() => void checkHubUpdate()}
+                    >
+                      <RefreshCw size={14} />
+                      {hubUpdateBusy || phase === "checking" ? "检查中…" : "检查 Hub 更新"}
+                    </button>
+                    {hubUpdate?.can_apply && !hubUpdateActive && (
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        style={{ flex: 1 }}
+                        disabled={hubUpdateBusy || !transport || connection.kind !== "connected"}
+                        onClick={() => void applyHubUpdate()}
+                      >
+                        <Download size={14} />
+                        升级到 v{hubUpdate.available_version}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {hubUpdateNote && (
+                  <div
+                    className={hubUpdateNoticeKind === "error" ? "error-box" : undefined}
+                    style={
+                      hubUpdateNoticeKind === "error"
+                        ? { fontSize: 12, lineHeight: 1.5, wordBreak: "break-word" }
+                        : { fontSize: 12.5, color: hubUpdateNoticeKind === "ok" ? "var(--ok-text)" : "var(--text-2)", lineHeight: 1.5 }
+                    }
+                  >
+                    {hubUpdateNote}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
 
         {/* Lock-Screen Web Push */}

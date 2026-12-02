@@ -22,6 +22,7 @@ pub mod egress;
 pub mod event_log;
 pub mod extensions;
 pub mod guard;
+pub mod hub_update;
 pub mod identity;
 pub mod image;
 pub mod install;
@@ -474,6 +475,12 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         refresher,
         plugin_trust,
         vendor_sources: Arc::new(vendor_source::VendorSources::load(paths.home.clone())),
+        hub_updater: Arc::new(hub_update::HubUpdater::new(
+            paths.home.clone(),
+            bus.clone(),
+            shutdown.clone(),
+            stop_agents.clone(),
+        )),
         cli_runs,
         self_check: Arc::new(self_check::SelfCheck::new()),
         terminals: terminals.clone(),

@@ -1188,6 +1188,16 @@ export class MockBridge implements CrossAgentsBridge {
           entries: [],
         });
       }
+      if (p === "/v1/hub/update") {
+        return json(200, {
+          current_version: s.version ?? __BUILD__.version,
+          platform: "windows-x86_64",
+          phase: "idle",
+          downloaded_bytes: 0,
+          platform_supported: true,
+          can_apply: false,
+        });
+      }
       if (p === "/v1/sessions/import") return json(200, { candidates: s.importableSessions ?? [] });
       if (p === "/v1/session-candidates") {
         // The policy the sessions would be assigned under: the run named by `?run=`, else the
@@ -1237,6 +1247,22 @@ export class MockBridge implements CrossAgentsBridge {
         if (!s.link?.enabled) return json(409, { error: { code: "conflict", message: "内置打洞没有开启：先在 设置 →「连接」里打开它" } });
         this.linkInvites += 1;
         return json(200, { code: mockInviteCode(this.linkRelay), expires_at: new Date(Date.now() + 30 * 60_000).toISOString() });
+      }
+      if (p === "/v1/hub/update/check") {
+        const ver = s.version ?? __BUILD__.version;
+        return json(200, {
+          current_version: ver,
+          platform: "windows-x86_64",
+          phase: "up_to_date",
+          available_version: ver,
+          checked_at: new Date().toISOString(),
+          downloaded_bytes: 0,
+          platform_supported: true,
+          can_apply: false,
+        });
+      }
+      if (p === "/v1/hub/update/apply") {
+        return json(409, { error: { code: "conflict", message: "Hub 已是最新版本" } });
       }
       if ((m = p.match(FILES_ROUTE)) && m[1] === "resolve") return json(200, { entries: mockResolve((body as { paths: string[] }).paths ?? []) });
       if ((m = p.match(/^\/v1\/expertise\/candidates\/([^/]+)\/(accept|reject)$/))) {

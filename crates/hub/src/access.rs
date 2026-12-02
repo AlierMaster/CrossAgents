@@ -94,6 +94,9 @@ pub fn required(method: &Method, pattern: &str) -> Level {
             | ("POST", "/v1/vendor-sources/uninstall")
             | ("POST", "/v1/vendor-sources/sources")
             | ("DELETE", "/v1/vendor-sources/sources/{id}")
+            // Remote Hub self-update downloads and restarts the Hub binary itself.
+            | ("POST", "/v1/hub/update/check")
+            | ("POST", "/v1/hub/update/apply")
     ) || is_terminal(pattern)
         || is_node_control(method, pattern)
         || is_extension_trust(method, pattern);
@@ -309,6 +312,13 @@ mod tests {
             required(&Method::DELETE, "/v1/vendor-sources/sources/{id}"),
             Level::Admin
         );
+        assert_eq!(required(&Method::GET, "/v1/hub/update"), Level::Read);
+        assert_eq!(required(&Method::POST, "/v1/hub/update/check"), Level::Admin);
+        assert_eq!(required(&Method::POST, "/v1/hub/update/apply"), Level::Admin);
+        assert!(
+            refusal(&Grant::Level(Level::Write), &Method::POST, "/v1/hub/update/apply").is_some()
+        );
+        assert!(refusal(&Grant::Agent, &Method::POST, "/v1/hub/update/apply").is_some());
         // Asking which paths are inside a workspace reads; nothing changes.
         assert_eq!(
             required(&Method::POST, "/v1/agents/{key}/files/resolve"),

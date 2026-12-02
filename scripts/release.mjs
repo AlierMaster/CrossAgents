@@ -10,7 +10,8 @@
 // 删掉本地 tag 重来即可；反过来先 push 的话，远端会留下一个没有对应安装包的 tag。
 
 import { execFileSync, execSync } from "node:child_process";
-import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, createPrivateKey, createPublicKey, scryptSync, sign } from "node:crypto";
+import { copyFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -220,11 +221,62 @@ const manifest = execFileSync(
 );
 writeFileSync(manifestPath, manifest);
 
+// 独立 Hub 二进制与签名升级清单（供移动端和桌面端远程升级 Hub）
+step("打包独立 Hub 二进制并签名 hub-latest.json");
+const builtHubExe = fileURLToPath(new URL("../target/release/crossagents.exe", import.meta.url));
+if (!existsSync(builtHubExe)) {
+  die(`找不到已构建的 Hub 二进制：${builtHubExe}`);
+}
+const hubAssetName = `crossagents-hub-${version}-windows-x86_64.exe`;
+const hubAssetPath = join(nsisDir, hubAssetName);
+copyFileSync(builtHubExe, hubAssetPath);
+const hubSha256 = sha256File(hubAssetPath);
+const hubSize = statSync(hubAssetPath).size;
+const hubManifest = {
+  schema: 1,
+  version,
+  pub_date: new Date().toISOString(),
+  notes: `CrossAgents ${version}`,
+  platforms: {
+    "windows-x86_64": {
+      url: `https://github.com/${RELEASES_REPO}/releases/download/${tag}/${hubAssetName}`,
+      sha256: hubSha256,
+      size: hubSize,
+    },
+  },
+};
+const hubManifestJson = JSON.stringify(hubManifest, null, 2) + "\n";
+const hubManifestPath = join(nsisDir, "hub-latest.json");
+const hubManifestSigPath = join(nsisDir, "hub-latest.json.sig");
+writeFileSync(hubManifestPath, hubManifestJson, "utf8");
+const hubManifestSig = signMinisign(
+  Buffer.from(hubManifestJson, "utf8"),
+  "hub-latest.json",
+  signingKey,
+  tauriEnv.CROSSAGENTS_TAURI_UPDATE_PUBKEY,
+);
+writeFileSync(hubManifestSigPath, hubManifestSig, "utf8");
+console.log(`  · ${hubAssetName} (${(hubSize / 1048576).toFixed(1)} MB, sha256=${hubSha256.slice(0, 12)}…)`);
+console.log("  · hub-latest.json + hub-latest.json.sig");
+
 step("上传到 " + RELEASES_REPO);
 try {
   execFileSync(
     "gh",
-    ["release", "upload", tag, assetPath, sigPath, manifestPath, "--repo", RELEASES_REPO, "--clobber"],
+    [
+      "release",
+      "upload",
+      tag,
+      assetPath,
+      sigPath,
+      manifestPath,
+      hubAssetPath,
+      hubManifestPath,
+      hubManifestSigPath,
+      "--repo",
+      RELEASES_REPO,
+      "--clobber",
+    ],
     { stdio: "inherit", env: ghEnv },
   );
 } catch {
@@ -246,7 +298,14 @@ const view = execFileSync(
 const release = JSON.parse(view);
 for (const a of release.assets) console.log(`  · ${a.name} (${(a.size / 1048576).toFixed(1)} MB)`);
 
-const want = [assetName, `${assetName}.sig`, "latest.json"];
+const want = [
+  assetName,
+  `${assetName}.sig`,
+  "latest.json",
+  hubAssetName,
+  "hub-latest.json",
+  "hub-latest.json.sig",
+];
 const missing = want.filter((w) => !release.assets.some((a) => a.name === w));
 if (missing.length) {
   die(`release 缺少：${missing.join("、")}`);
@@ -296,4 +355,96 @@ function bumpJson(path, from, to, expected) {
     die(`${fileURLToPath(path)} 里 "version": "${from}" 出现了 ${hits} 次，预期 ${expected} 次；脚本不敢乱改`);
   }
   writeFileSync(path, text.split(needle).join(`"version": "${to}"`));
+}
+
+function sha256File(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+/** Decrypts a standard Minisign / rsign2 secret key (base64-wrapped or 2-line text). */
+function loadMinisignSecretKey(rawKey, expectedPubkeyB64) {
+  const raw = rawKey.trim();
+  const text = raw.includes("\n") ? raw : Buffer.from(raw, "base64").toString("utf8").trim();
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 2) die("Minisign 私钥格式无效");
+  const blob = Buffer.from(lines[1], "base64");
+  if (blob.length !== 158) die(`Minisign 私钥长度异常：${blob.length}`);
+  const sigAlg = blob.subarray(0, 2).toString("ascii");
+  const kdfAlg = blob.subarray(2, 4).toString("ascii");
+  if (sigAlg !== "Ed") die(`不支持的 Minisign 签名算法：${sigAlg}`);
+
+  let payload;
+  if (kdfAlg === "Sc") {
+    const salt = blob.subarray(6, 38);
+    const ops = Number(blob.readBigUInt64LE(38));
+    const mem = Number(blob.readBigUInt64LE(46));
+    const r = 8;
+    let N;
+    let p;
+    if (ops < mem / 32) {
+      p = 1;
+      const maxN = Math.floor(ops / (r * 4));
+      N = 1;
+      while (N * 2 <= maxN) N *= 2;
+    } else {
+      const maxN = Math.floor(mem / (r * 128));
+      N = 1;
+      while (N * 2 <= maxN) N *= 2;
+      p = Math.max(1, Math.floor(ops / (4 * r * N)));
+    }
+    const password = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "";
+    const stream = scryptSync(password, salt, 104, { N, r, p, maxmem: mem * 2 });
+    payload = Buffer.alloc(104);
+    for (let i = 0; i < 104; i++) payload[i] = blob[54 + i] ^ stream[i];
+  } else if (kdfAlg === "\0\0") {
+    payload = blob.subarray(54, 158);
+  } else {
+    die(`不支持的 Minisign KDF 算法：${kdfAlg}`);
+  }
+
+  const keyId = payload.subarray(0, 8);
+  const seed = payload.subarray(8, 40);
+  const pk = payload.subarray(40, 72);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const derivedPk = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32);
+  if (!derivedPk.equals(pk)) {
+    die("Minisign 私钥解密失败（密码错误或密钥损坏）");
+  }
+  if (expectedPubkeyB64) {
+    const pubText = expectedPubkeyB64.includes("\n")
+      ? expectedPubkeyB64
+      : Buffer.from(expectedPubkeyB64, "base64").toString("utf8").trim();
+    const pubLine = pubText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("untrusted comment:"))[0];
+    if (pubLine) {
+      const pubBlob = Buffer.from(pubLine, "base64");
+      if (pubBlob.length === 42 && !pubBlob.subarray(10, 42).equals(derivedPk)) {
+        die("Minisign 私钥与发布公钥（TAURI_UPDATE_PUBKEY）不匹配");
+      }
+    }
+  }
+  return { keyId, privateKey };
+}
+
+/** Signs bytes in standard Minisign prehashed mode ("ED" + BLAKE2b-512 + trusted comment). */
+function signMinisign(bytes, fileName, rawKey, expectedPubkeyB64) {
+  const { keyId, privateKey } = loadMinisignSecretKey(rawKey, expectedPubkeyB64);
+  const digest = createHash("blake2b512").update(bytes).digest();
+  const sig = sign(null, digest, privateKey);
+  const sigBlob = Buffer.concat([Buffer.from("ED", "ascii"), keyId, sig]);
+  const ts = Math.floor(Date.now() / 1000);
+  const trustedComment = `timestamp:${ts}\tfile:${fileName}\thashed`;
+  const globalSig = sign(null, Buffer.concat([sig, Buffer.from(trustedComment, "utf8")]), privateKey);
+  const keyHex = Buffer.from(keyId).reverse().toString("hex").toUpperCase();
+  return [
+    `untrusted comment: signature from CrossAgents release key ${keyHex}`,
+    sigBlob.toString("base64"),
+    `trusted comment: ${trustedComment}`,
+    globalSig.toString("base64"),
+    "",
+  ].join("\n");
 }
