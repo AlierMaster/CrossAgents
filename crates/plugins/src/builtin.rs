@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn qoder_cn_lookup_prefers_its_override_then_current_name_then_legacy_name() {
+    fn qoder_cn_lookup_prefers_its_override_then_direct_cli_then_dispatcher() {
         use crossagents_drivers::locate::Machine;
 
         let dir = tempfile::tempdir().unwrap();
@@ -92,19 +92,19 @@ mod tests {
         std::fs::write(&intl_path, "").unwrap();
         assert!(cn.locate_in(&machine).is_none());
 
-        let legacy = executable("qoderclicn");
-        std::fs::write(&legacy, "").unwrap();
-        assert_eq!(cn.locate_in(&machine).unwrap().path, legacy);
-        let current = executable("qodercn");
-        std::fs::write(&current, "").unwrap();
-        assert_eq!(cn.locate_in(&machine).unwrap().path, current);
+        let dispatcher = executable("qodercn");
+        std::fs::write(&dispatcher, "").unwrap();
+        assert_eq!(cn.locate_in(&machine).unwrap().path, dispatcher);
+        let direct = executable("qoderclicn");
+        std::fs::write(&direct, "").unwrap();
+        assert_eq!(cn.locate_in(&machine).unwrap().path, direct);
 
         machine
             .vars
             .as_mut()
             .unwrap()
-            .insert("QODERCN_CLI".into(), legacy.display().to_string());
-        assert_eq!(cn.locate_in(&machine).unwrap().path, legacy);
+            .insert("QODERCN_CLI".into(), dispatcher.display().to_string());
+        assert_eq!(cn.locate_in(&machine).unwrap().path, dispatcher);
         assert_eq!(intl.locate_in(&machine).unwrap().path, intl_path);
         assert!(config("qoder-cn").unwrap().verified.is_empty());
     }

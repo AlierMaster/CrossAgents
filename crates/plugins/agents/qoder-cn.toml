@@ -15,25 +15,28 @@ efforts = ["none", "low", "medium", "high", "xhigh", "max"]
 
 [locate]
 env = "QODERCN_CLI"
-commands = ["qodercn", "qoderclicn"]
+# Prefer the direct CLI binary (`qoderclicn`) over the interactive dispatcher (`qodercn.cmd`
+# -> `qodercn-dispatcher.ps1`), which strips double quotes from `--settings` JSON on Windows.
+commands = ["qoderclicn", "qodercn"]
 shim = "node-script"
 version = ["--version"]
 
 [locate.paths]
 windows = [
-    "~/.local/bin/qodercn.exe",
+    "~/.qoder-cn/bin/qoderclicn/qoderclicn.exe",
     "~/.local/bin/qoderclicn.exe",
     "~/.qoder-cn/bin/qodercn/qodercn.exe",
-    "~/.qoder-cn/bin/qoderclicn/qoderclicn.exe",
+    "~/.local/bin/qodercn.exe",
 ]
-linux = ["~/.local/bin/qodercn", "~/.local/bin/qoderclicn"]
+linux = ["~/.local/bin/qoderclicn", "~/.qoder-cn/bin/qoderclicn/qoderclicn", "~/.local/bin/qodercn"]
 macos = [
-    "~/.local/bin/qodercn",
     "~/.local/bin/qoderclicn",
-    "/opt/homebrew/bin/qodercn",
+    "~/.qoder-cn/bin/qoderclicn/qoderclicn",
     "/opt/homebrew/bin/qoderclicn",
-    "/usr/local/bin/qodercn",
     "/usr/local/bin/qoderclicn",
+    "~/.local/bin/qodercn",
+    "/opt/homebrew/bin/qodercn",
+    "/usr/local/bin/qodercn",
 ]
 
 [install]
