@@ -2,6 +2,7 @@
 // already lives in the workspace. Pure, so the request bodies and the reasons a candidate is
 // refused are tested without a page (sessionChoice.test.ts).
 
+import type { AccountQuota } from "@bindings/AccountQuota";
 import type { CreateAgentRequest } from "@bindings/CreateAgentRequest";
 import type { CreateRunRequest } from "@bindings/CreateRunRequest";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
@@ -102,6 +103,45 @@ export function chatBody(
 
 /** A model to start a brand-new chat on, and which login of its vendor pays for it. */
 export type ChatChoice = { plugin: string; model: string; account?: string };
+
+/**
+ * The login to bind when picking a vendor without explicitly distinguishing among multiple logins:
+ * - 0 registered accounts → `undefined` (use the CLI's default machine login);
+ * - 1 registered account → that account's id (so a managed account stored outside the CLI's
+ *   default home, such as `~/.crossagents/accounts/qoder-ustc`, is actually bound instead of
+ *   falling back to an unlogged-in default home);
+ * - 2+ registered accounts → the first signed-in login when no explicit choice was made.
+ */
+export function defaultAccountFor(
+  plugin: string,
+  accounts: readonly Pick<AccountQuota, "account" | "status">[],
+): string | undefined {
+  const own = accounts.filter((a) => a.account.provider === plugin);
+  if (own.length === 0) return undefined;
+  if (own.length === 1) return own[0].account.id;
+  return own.find((a) => a.status.logged_in)?.account.id;
+}
+
+/**
+ * Fills in a missing or deleted account on a remembered/fallback choice from the live accounts
+ * list so a single managed login is never silently dropped.
+ */
+export function resolveChoiceAccount<T extends ChatChoice>(
+  choice: T,
+  accounts: readonly Pick<AccountQuota, "account" | "status">[],
+): T {
+  const own = accounts.filter((a) => a.account.provider === choice.plugin);
+  if (choice.account && (own.length === 0 || own.some((a) => a.account.id === choice.account))) {
+    return choice;
+  }
+  const fallback = defaultAccountFor(choice.plugin, accounts);
+  if (!fallback) {
+    if (!choice.account) return choice;
+    const { account: _dropped, ...rest } = choice;
+    return rest as T;
+  }
+  return { ...choice, account: fallback };
+}
 
 /**
  * The agent a new chat is made as (chat mode, no existing session): titled by its first

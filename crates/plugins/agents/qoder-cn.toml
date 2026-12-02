@@ -1,13 +1,17 @@
-# The CN executable is independent. Windows 1.1.103 reached the authentication
-# gate with the stream-json flags; authenticated control replies remain unverified.
+# The CN executable is independent. Qoder CLI CN 1.1.103 removed stream-json SDK control
+# mode (`sdk_worker_removed`) and rejects `--permission-prompt-tool stdio` with
+# `--input-format stream-json`, so default to ACP v1 (`qoderclicn --acp`), verified end-to-end
+# on Windows 1.1.103 (`initialize`, `session/new`, `yolo`, `set_config_option`, streaming, usage).
 name = "qoder-cn"
 display_name = "Qoder CN"
 icon = "qoder"
-driver = "qoder-native"
+protocol = "acp"
+driver = "acp-generic"
+command = ["qoderclicn", "--acp"]
 region = "china"
 api_host = "gateway.qoder.com.cn"
-unverified_when_empty = true
-allowed_drivers = ["qoder-native"]
+verified = ["1.1"]
+allowed_drivers = ["acp-generic", "qoder-native"]
 
 [models]
 fallback = ["auto"]
@@ -16,7 +20,7 @@ efforts = ["none", "low", "medium", "high", "xhigh", "max"]
 [locate]
 env = "QODERCN_CLI"
 # Prefer the direct CLI binary (`qoderclicn`) over the interactive dispatcher (`qodercn.cmd`
-# -> `qodercn-dispatcher.ps1`), which strips double quotes from `--settings` JSON on Windows.
+# -> `qodercn-dispatcher.ps1`), which strips double quotes on Windows.
 commands = ["qoderclicn", "qodercn"]
 shim = "node-script"
 version = ["--version"]
@@ -41,7 +45,7 @@ macos = [
 
 [install]
 label = "Qoder CN"
-hint = "Install Qoder CLI CN using the official installer"
+hint = "irm https://static.qoder.com.cn/qoder-cli-cn/install.ps1 | iex"
 login = "Use Qoder CN browser sign-in on the execution machine"
 docs = "https://docs.qoder.cn/cli/installation"
 

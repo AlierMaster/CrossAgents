@@ -178,6 +178,13 @@ pub struct SetSessionConfigOptionRequest {
     pub value: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionConfigOptionResponse {
+    #[serde(default)]
+    pub config_options: Option<Vec<Value>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -199,10 +206,27 @@ pub struct PromptRequest {
     pub prompt: Vec<ContentBlock>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_read_tokens: u64,
+    #[serde(default)]
+    pub cached_write_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptResponse {
     pub stop_reason: String,
+    #[serde(default)]
+    pub usage: Option<PromptUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,5 +430,31 @@ mod tests {
     fn content_block_is_tagged() {
         let block = serde_json::to_value(ContentBlock::Text { text: "hi".into() }).unwrap();
         assert_eq!(block, json!({ "type": "text", "text": "hi" }));
+    }
+
+    #[test]
+    fn prompt_response_parses_optional_usage() {
+        let bare: PromptResponse =
+            serde_json::from_value(json!({ "stopReason": "end_turn" })).unwrap();
+        assert_eq!(bare.stop_reason, "end_turn");
+        assert!(bare.usage.is_none());
+
+        let with_usage: PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 23076,
+                "outputTokens": 21,
+                "totalTokens": 23097,
+                "cachedReadTokens": 22528,
+                "cachedWriteTokens": 0
+            }
+        }))
+        .unwrap();
+        let usage = with_usage.usage.unwrap();
+        assert_eq!(usage.input_tokens, 23076);
+        assert_eq!(usage.output_tokens, 21);
+        assert_eq!(usage.total_tokens, 23097);
+        assert_eq!(usage.cached_read_tokens, 22528);
+        assert_eq!(usage.cached_write_tokens, 0);
     }
 }

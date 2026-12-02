@@ -164,7 +164,7 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
         .iter()
         .find(|p| p.name == "qoder-cn")
         .unwrap();
-    assert_eq!(cn.driver, crossagents_core::DriverKind::QODER_NATIVE);
+    assert_eq!(cn.driver, crossagents_core::DriverKind::ACP_GENERIC);
     assert!(!cn.capabilities.rate_limits);
     assert!(cn.cli.as_ref().unwrap().installed);
     let nodes: crossagents_api_types::ListNodesResponse = t
@@ -875,7 +875,7 @@ console.log("resumed-by-agent-cli");
         let agent: Agent = t
             .post("/v1/agents")
             .json(&json!({
-                "name": name, "plugin": "qoder-cn", "role": "worker", "cwd": dir.path(),
+                "name": name, "plugin": "qoder-cn", "driver": "qoder-native", "role": "worker", "cwd": dir.path(),
                 "config": { "command": ["node", cli] }
             }))
             .send()

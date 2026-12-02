@@ -298,6 +298,19 @@ impl DriverFactory for AcpDriverFactory {
         if let Some(validator) = VendorRegistry::builtin().acp_command_validator(ctx.plugin_name) {
             driver = driver.with_command_validator(validator);
         }
+        if !ctx.config.locate.is_empty()
+            && ctx.config.command.first().is_some_and(|program| {
+                ctx.config
+                    .locate
+                    .commands
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .any(|cmd| cmd.eq_ignore_ascii_case(program))
+            })
+        {
+            driver = driver.with_cli(ctx.config.cli());
+        }
         Ok(Arc::new(driver))
     }
 }

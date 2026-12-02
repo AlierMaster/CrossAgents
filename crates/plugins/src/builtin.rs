@@ -106,6 +106,6 @@ mod tests {
             .insert("QODERCN_CLI".into(), dispatcher.display().to_string());
         assert_eq!(cn.locate_in(&machine).unwrap().path, dispatcher);
         assert_eq!(intl.locate_in(&machine).unwrap().path, intl_path);
-        assert!(config("qoder-cn").unwrap().verified.is_empty());
+        assert_eq!(config("qoder-cn").unwrap().verified, ["1.1"]);
     }
 }

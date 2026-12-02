@@ -14,6 +14,7 @@ fn launch() -> AcpLaunch {
         program: env!("CARGO_BIN_EXE_crossagents-mock-agent").into(),
         args: vec![],
         env: vec![],
+        env_remove: vec![],
         cwd: std::env::temp_dir(),
     }
 }
@@ -29,6 +30,8 @@ async fn start(
         mcp_servers: vec![],
         permission,
         model: model.map(Into::into),
+        effort: None,
+        resume: None,
         instructions: instructions.map(Into::into),
         events: tx,
     })

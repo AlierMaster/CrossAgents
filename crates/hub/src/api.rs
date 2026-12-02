@@ -2554,12 +2554,7 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         models_pinned: registry.models_pinned(name),
         driver: d.kind(),
         capabilities: d.capabilities(),
-        // The ACP driver does not pass an effort on, so none is offered there.
-        efforts: if d.kind().is_acp() {
-            Vec::new()
-        } else {
-            config.map(|c| c.efforts.clone()).unwrap_or_default()
-        },
+        efforts: config.map(|c| c.efforts.clone()).unwrap_or_default(),
         // What the CLI or account reports each model takes (`with-cli`, `agy`, Codex
         // `models_cache.json`, Claude `initialize`, CodeBuddy `local_storage`): the profile's
         // list above is then only the fallback for models it did not name.

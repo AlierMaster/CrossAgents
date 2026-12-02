@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { Agent } from "@bindings/Agent";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
 import { hasKey, t } from "./i18n.ts";
-import { chatBody, newChatRequest, runSessionFields, sessionStateKey, usabilityOf } from "./sessionChoice.ts";
+import { chatBody, defaultAccountFor, newChatRequest, resolveChoiceAccount, runSessionFields, sessionStateKey, usabilityOf } from "./sessionChoice.ts";
 
 const agent = { id: "a1", name: "Ada", plugin: "claude", model: "claude-opus-4-1" } as unknown as Agent;
 
@@ -108,6 +108,42 @@ test("states have a readable name", () => {
   assert.equal(t(sessionStateKey("busy")), "占用中");
   assert.equal(t(sessionStateKey("archived")), "已归档");
   assert.equal(t(sessionStateKey("something-new")), "状态未知");
+});
+
+test("single managed account is bound automatically; multiple pick signed-in fallback", () => {
+  const mk = (provider: string, id: string, logged_in: boolean) => ({
+    account: { id, provider, label: id, codebuddy_site: null, home: `/acc/${id}`, created_at: "" },
+    status: { logged_in } as unknown as import("@bindings/AccountQuota").AccountQuota["status"],
+  });
+  assert.equal(defaultAccountFor("qoder-cn", []), undefined);
+  assert.equal(defaultAccountFor("qoder-cn", [mk("qoder-cn", "qoder-ustc", true)]), "qoder-ustc");
+  // Even a single not-yet-logged-in managed account stays bound so the user isn't routed to default home.
+  assert.equal(defaultAccountFor("qoder-cn", [mk("qoder-cn", "qoder-ustc", false)]), "qoder-ustc");
+  assert.equal(
+    defaultAccountFor("qoder-cn", [mk("qoder-cn", "a1", false), mk("qoder-cn", "a2", true)]),
+    "a2",
+  );
+  // Stale localStorage choice without account picks up the sole registered account.
+  assert.deepEqual(
+    resolveChoiceAccount({ plugin: "qoder-cn", model: "Qwen4-Max" }, [mk("qoder-cn", "qoder-ustc", true)]),
+    { plugin: "qoder-cn", model: "Qwen4-Max", account: "qoder-ustc" },
+  );
+  // Explicit valid account among several is preserved.
+  assert.deepEqual(
+    resolveChoiceAccount(
+      { plugin: "qoder-cn", model: "Qwen4-Max", account: "a1" },
+      [mk("qoder-cn", "a1", true), mk("qoder-cn", "a2", true)],
+    ),
+    { plugin: "qoder-cn", model: "Qwen4-Max", account: "a1" },
+  );
+  // Deleted account falls back to the surviving signed-in account.
+  assert.deepEqual(
+    resolveChoiceAccount(
+      { plugin: "qoder-cn", model: "Qwen4-Max", account: "gone" },
+      [mk("qoder-cn", "a2", true)],
+    ),
+    { plugin: "qoder-cn", model: "Qwen4-Max", account: "a2" },
+  );
 });
 
 test("every key this module can return is in the dictionary", () => {

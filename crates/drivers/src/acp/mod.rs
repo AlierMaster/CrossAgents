@@ -13,15 +13,16 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use crossagents_core::{
-    AttachmentKind, AttachmentSupport, Capabilities, CoreError, Driver, DriverKind, DriverSession,
-    FileChange, McpServerSpec, OutputStream, PermissionPolicy, Prompt, SessionEvent,
-    SessionEventKind, SessionSpec, StopReason, ToolDetail, ToolStatus, TurnOutcome,
+    AttachmentKind, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind,
+    DriverSession, FileChange, McpServerSpec, OutputStream, PermissionPolicy, Prompt, SessionEvent,
+    SessionEventKind, SessionSpec, StopReason, TokenUsage, ToolDetail, ToolStatus, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use self::wire::{method, *};
 use crate::jsonrpc::{RpcError, RpcHandler, RpcPeer};
+use crate::locate::Cli;
 use crate::process::resolve_program;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -37,6 +38,8 @@ pub struct AcpDriver {
     /// Environment variable that receives the session's model, e.g. `ANTHROPIC_MODEL`.
     model_env: Option<String>,
     command_validator: Option<CommandValidator>,
+    /// Optional CLI locator when the ACP command launches a vendor CLI described in `[locate]`.
+    cli: Option<Cli>,
 }
 
 impl AcpDriver {
@@ -52,6 +55,7 @@ impl AcpDriver {
             models,
             model_env,
             command_validator: None,
+            cli: None,
         }
     }
 
@@ -61,8 +65,65 @@ impl AcpDriver {
         self
     }
 
+    /// Attaches a CLI locator so `installed`, `cli_status`, and binary lookup find vendor CLIs
+    /// installed outside `PATH` (e.g. `~/.qoder-cn/bin/qoderclicn/qoderclicn.exe`).
+    pub fn with_cli(mut self, cli: Cli) -> Self {
+        self.cli = Some(cli);
+        self
+    }
+
     pub fn command(&self) -> &[String] {
         &self.command
+    }
+
+    fn effective_command(&self, override_command: Option<&[String]>) -> Vec<String> {
+        if let Some(command) = override_command {
+            return command.to_vec();
+        }
+        if let Some(cli) = &self.cli
+            && let Some(mut resolved) = cli.command()
+            && !self.command.is_empty()
+        {
+            resolved.extend(self.command[1..].iter().cloned());
+            return resolved;
+        }
+        self.command.clone()
+    }
+
+    async fn open_with_resume(
+        &self,
+        spec: SessionSpec,
+        resume: Option<String>,
+    ) -> Result<Box<dyn DriverSession>, CoreError> {
+        let command = self.effective_command(spec.command.as_deref());
+        if let Some(validate) = &self.command_validator {
+            validate(&command)?;
+        }
+        let mut launch = AcpLaunch::from_command(&command, spec.agent.cwd.clone())?;
+        if let (Some(var), Some(model)) = (&self.model_env, &spec.agent.model) {
+            launch.env.push((var.clone(), model.clone()));
+        }
+        launch.env.extend(spec.env);
+        let effort = spec
+            .agent
+            .config
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let session = AcpSession::start(AcpOptions {
+            launch,
+            mcp_servers: spec.mcp_servers,
+            permission: spec.permission,
+            model: spec.agent.model,
+            effort,
+            resume,
+            instructions: spec.instructions,
+            events: spec.events,
+        })
+        .await?;
+        Ok(Box::new(session))
     }
 }
 
@@ -93,26 +154,44 @@ impl Driver for AcpDriver {
         self.models.clone()
     }
 
+    fn installed(&self) -> bool {
+        self.cli.as_ref().is_none_or(Cli::installed)
+    }
+
+    async fn cli_status(&self) -> Option<CliStatus> {
+        match &self.cli {
+            Some(cli) => Some(cli.status().await),
+            None => None,
+        }
+    }
+
+    async fn probe_cli(&self) {
+        if let Some(cli) = &self.cli {
+            let _ = cli.version().await;
+        }
+    }
+
+    fn refresh_cli(&self) {
+        if let Some(cli) = &self.cli {
+            cli.forget();
+        }
+    }
+
+    fn cli_places(&self) -> Vec<String> {
+        self.cli.as_ref().map(Cli::searched).unwrap_or_default()
+    }
+
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
-        let command = spec.command.as_deref().unwrap_or(&self.command);
-        if let Some(validate) = &self.command_validator {
-            validate(command)?;
-        }
-        let mut launch = AcpLaunch::from_command(command, spec.agent.cwd.clone())?;
-        if let (Some(var), Some(model)) = (&self.model_env, &spec.agent.model) {
-            launch.env.push((var.clone(), model.clone()));
-        }
-        launch.env.extend(spec.env);
-        let session = AcpSession::start(AcpOptions {
-            launch,
-            mcp_servers: spec.mcp_servers,
-            permission: spec.permission,
-            model: spec.agent.model,
-            instructions: spec.instructions,
-            events: spec.events,
-        })
-        .await?;
-        Ok(Box::new(session))
+        self.open_with_resume(spec, None).await
+    }
+
+    async fn resume(
+        &self,
+        session_id: &str,
+        spec: SessionSpec,
+    ) -> Result<Box<dyn DriverSession>, CoreError> {
+        self.open_with_resume(spec, Some(session_id.to_owned()))
+            .await
     }
 }
 
@@ -122,6 +201,7 @@ pub struct AcpLaunch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
     pub cwd: PathBuf,
 }
 
@@ -135,6 +215,7 @@ impl AcpLaunch {
             program: program.clone(),
             args: args.to_vec(),
             env: Vec::new(),
+            env_remove: Vec::new(),
             cwd,
         })
     }
@@ -146,6 +227,10 @@ pub struct AcpOptions {
     pub permission: PermissionPolicy,
     /// Model to select through the session's `model` config option.
     pub model: Option<String>,
+    /// Reasoning effort to select through the session's `thought_level` / `reasoning_effort` option.
+    pub effort: Option<String>,
+    /// Existing ACP session id to resume via `session/resume` instead of `session/new`.
+    pub resume: Option<String>,
     /// Sent ahead of the first prompt.
     pub instructions: Option<String>,
     pub events: mpsc::UnboundedSender<SessionEvent>,
@@ -163,6 +248,7 @@ pub struct AcpSession {
     session_id: String,
     process: crate::launch::ProcessHandle,
     pending_instructions: Mutex<Option<String>>,
+    config_options: Mutex<Vec<Value>>,
     events: mpsc::UnboundedSender<SessionEvent>,
     /// Set before we kill the process, so its exit is not reported as a failure.
     shutting_down: Arc<AtomicBool>,
@@ -200,6 +286,8 @@ impl AcpSession {
             mcp_servers,
             permission,
             model,
+            effort,
+            resume,
             instructions,
             events,
         } = opts;
@@ -208,6 +296,7 @@ impl AcpSession {
             program: resolve_program(&launch.program),
             args: launch.args.clone(),
             env: launch.env.clone(),
+            env_remove: launch.env_remove.clone(),
             cwd: launch.cwd.clone(),
             owner: None,
             label: launch.program.clone(),
@@ -255,6 +344,7 @@ impl AcpSession {
             }
         });
 
+        let resume_id = resume.or_else(|| image.as_ref().and_then(|image| image.resume.clone()));
         let handshake = async {
             let init: InitializeResponse = peer
                 .request(
@@ -279,38 +369,40 @@ impl AcpSession {
                 cwd: launch.cwd.display().to_string(),
                 mcp_servers: mcp_servers.iter().map(to_wire_mcp).collect(),
             };
-            let session: NewSessionResponse =
-                if let Some(id) = image.as_ref().and_then(|image| image.resume.as_ref()) {
-                    if init
-                        .agent_capabilities
-                        .session_capabilities
-                        .resume
-                        .is_none()
-                    {
-                        return Err(RpcError::method_not_found(method::SESSION_RESUME));
-                    }
-                    let response: ResumeSessionResponse = peer
-                        .request(
-                            method::SESSION_RESUME,
-                            ResumeSessionRequest {
-                                session_id: id.clone(),
-                                session: request,
-                            },
-                        )
-                        .await?;
-                    NewSessionResponse {
-                        session_id: id.clone(),
-                        modes: response.modes,
-                        config_options: response.config_options,
-                    }
-                } else {
-                    peer.request(method::SESSION_NEW, request).await?
-                };
+            let session: NewSessionResponse = if let Some(id) = resume_id.as_ref() {
+                if init
+                    .agent_capabilities
+                    .session_capabilities
+                    .resume
+                    .is_none()
+                {
+                    return Err(RpcError::method_not_found(method::SESSION_RESUME));
+                }
+                let response: ResumeSessionResponse = peer
+                    .request(
+                        method::SESSION_RESUME,
+                        ResumeSessionRequest {
+                            session_id: id.clone(),
+                            session: request,
+                        },
+                    )
+                    .await?;
+                NewSessionResponse {
+                    session_id: id.clone(),
+                    modes: response.modes,
+                    config_options: response.config_options,
+                }
+            } else {
+                peer.request(method::SESSION_NEW, request).await?
+            };
             Ok::<_, RpcError>((init, session))
         };
         let (init, session) = match tokio::time::timeout(INIT_TIMEOUT, handshake).await {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
+                if resume_id.is_some() && err.code == crate::jsonrpc::METHOD_NOT_FOUND {
+                    return Err(CoreError::Unsupported("ACP session/resume".into()));
+                }
                 return Err(CoreError::Agent(
                     tail.describe(&format!("ACP handshake failed: {err}")).await,
                 ));
@@ -332,10 +424,8 @@ impl AcpSession {
                 },
             );
         }
-        let resumed = image
-            .as_ref()
-            .and_then(|image| image.resume.as_ref())
-            .is_some();
+        let resumed = resume_id.is_some();
+        let initial_options = session.config_options.clone().unwrap_or_default();
         let this = Self {
             peer,
             session_id: session.session_id.clone(),
@@ -343,6 +433,7 @@ impl AcpSession {
             // Opening instructions are sent ahead of the first prompt; a resumed
             // session already has them in its history.
             pending_instructions: Mutex::new(if resumed { None } else { instructions }),
+            config_options: Mutex::new(initial_options),
             events: events.clone(),
             shutting_down,
             // PDFs would need `embeddedContext` and a resource block, which is not wired;
@@ -358,14 +449,20 @@ impl AcpSession {
         if let Some(image) = image {
             tokio::time::timeout(INIT_TIMEOUT, async {
                 // The native driver configures bypass at launch and other modes below.
-                this.configure(&session, PermissionPolicy::Deny, model.as_deref())
+                this.configure(&session, PermissionPolicy::Deny, model.as_deref(), None)
                     .await;
                 this.configure_image_turn(&session, &image).await
             })
             .await
             .map_err(|_| CoreError::Agent("Antigravity ACP configuration timed out".into()))??;
         } else {
-            this.configure(&session, permission, model.as_deref()).await;
+            this.configure(
+                &session,
+                permission,
+                model.as_deref(),
+                effort.as_deref(),
+            )
+            .await;
         }
         Ok(this)
     }
@@ -441,6 +538,7 @@ impl AcpSession {
         session: &NewSessionResponse,
         permission: PermissionPolicy,
         model: Option<&str>,
+        effort: Option<&str>,
     ) {
         let warn = |message: String| emit(&self.events, SessionEventKind::Warning { message });
 
@@ -477,44 +575,87 @@ impl AcpSession {
             }
         }
 
-        let Some(wanted) = model else { return };
-        let options = session.config_options.as_deref().unwrap_or_default();
-        let Some(option) =
-            find_select_option(options, |id, cat| cat == Some("model") || id == "model")
-        else {
-            warn(format!(
-                "agent offers no model option; relying on its default instead of {wanted:?}"
-            ));
-            return;
-        };
-        let Some(value) = option.resolve(wanted) else {
-            let available: Vec<_> = option.values.iter().map(|v| v.value.as_str()).collect();
-            warn(format!(
-                "model {wanted:?} not offered (available: {})",
-                available.join(", ")
-            ));
-            return;
-        };
-        if value.value != option.current {
-            let request = SetSessionConfigOptionRequest {
-                session_id: self.session_id.clone(),
-                config_id: option.id.clone(),
-                value: value.value.clone(),
+        if let Err(err) = self.apply_model_and_effort(model, effort, false).await {
+            warn(err.to_string());
+        }
+    }
+
+    async fn apply_model_and_effort(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        strict: bool,
+    ) -> Result<(), CoreError> {
+        let warn = |message: String| emit(&self.events, SessionEventKind::Warning { message });
+        let mut options = self.config_options.lock().await;
+        let mut suffix_effort: Option<String> = None;
+
+        if let Some(wanted) = model {
+            let Some(option) =
+                find_select_option(&options, |id, cat| cat == Some("model") || id == "model")
+            else {
+                let msg = format!(
+                    "agent offers no model option; relying on its default instead of {wanted:?}"
+                );
+                if strict {
+                    return Err(CoreError::Unsupported(msg));
+                }
+                warn(msg);
+                return Ok(());
             };
-            if let Err(err) = self
-                .peer
-                .request::<_, Value>(method::SESSION_SET_CONFIG_OPTION, request)
-                .await
+            let Some(value) = option.resolve(wanted) else {
+                let available: Vec<_> = option.values.iter().map(|v| v.value.as_str()).collect();
+                let msg = format!(
+                    "model {wanted:?} not offered (available: {})",
+                    available.join(", ")
+                );
+                if strict {
+                    return Err(CoreError::Agent(msg));
+                }
+                warn(msg);
+                return Ok(());
+            };
+            // When a combined slug (`gemini-4-neon-medium`) resolved to a base ACP model
+            // (`gemini-4-neon`), also forward the stripped effort suffix if ACP exposes an effort
+            // / thought_level config option.
+            if let Some((_, stripped)) = wire::split_effort_suffix(wanted)
+                && !value.value.eq_ignore_ascii_case(wanted)
             {
-                warn(format!("cannot select model {}: {err}", value.value));
+                suffix_effort = Some(stripped.to_owned());
+            }
+            if value.value != option.current {
+                let request = SetSessionConfigOptionRequest {
+                    session_id: self.session_id.clone(),
+                    config_id: option.id.clone(),
+                    value: value.value.clone(),
+                };
+                match self
+                    .peer
+                    .request::<_, Value>(method::SESSION_SET_CONFIG_OPTION, request)
+                    .await
+                {
+                    Ok(reply) => {
+                        if let Ok(parsed) =
+                            serde_json::from_value::<SetSessionConfigOptionResponse>(reply)
+                            && let Some(updated) = parsed.config_options
+                        {
+                            *options = updated;
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("cannot select model {}: {err}", value.value);
+                        if strict {
+                            return Err(CoreError::Agent(msg));
+                        }
+                        warn(msg);
+                    }
+                }
             }
         }
-        // When a combined slug (`gemini-4-neon-medium`) resolved to a base ACP model
-        // (`gemini-4-neon`), also forward the stripped effort suffix if ACP exposes an effort
-        // / thought_level config option.
-        if let Some((_, effort)) = wire::split_effort_suffix(wanted)
-            && !value.value.eq_ignore_ascii_case(wanted)
-            && let Some(effort_opt) = find_select_option(options, |id, cat| {
+
+        let wanted_effort = effort.or(suffix_effort.as_deref());
+        if let Some(wanted_effort) = wanted_effort
+            && let Some(effort_opt) = find_select_option(&options, |id, cat| {
                 matches!(
                     cat,
                     Some("thought_level" | "reasoning_effort" | "effort" | "thinking")
@@ -523,7 +664,7 @@ impl AcpSession {
                     "thought_level" | "reasoning_effort" | "effort" | "thinking" | "thinking_level"
                 )
             })
-            && let Some(effort_val) = effort_opt.resolve(effort)
+            && let Some(effort_val) = effort_opt.resolve(wanted_effort)
             && effort_val.value != effort_opt.current
         {
             let request = SetSessionConfigOptionRequest {
@@ -531,14 +672,29 @@ impl AcpSession {
                 config_id: effort_opt.id.clone(),
                 value: effort_val.value.clone(),
             };
-            if let Err(err) = self
+            match self
                 .peer
                 .request::<_, Value>(method::SESSION_SET_CONFIG_OPTION, request)
                 .await
             {
-                warn(format!("cannot select effort {}: {err}", effort_val.value));
+                Ok(reply) => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<SetSessionConfigOptionResponse>(reply)
+                        && let Some(updated) = parsed.config_options
+                    {
+                        *options = updated;
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("cannot select effort {}: {err}", effort_val.value);
+                    if strict {
+                        return Err(CoreError::Agent(msg));
+                    }
+                    warn(msg);
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -621,6 +777,32 @@ impl AcpSession {
             )
             .await
             .map_err(|e| CoreError::Agent(e.to_string()))?;
+        if let Some(usage) = response.usage.as_ref()
+            && (usage.input_tokens > 0 || usage.output_tokens > 0 || usage.total_tokens > 0)
+        {
+            let total = if usage.total_tokens > 0 {
+                usage.total_tokens
+            } else {
+                usage.input_tokens.saturating_add(usage.output_tokens)
+            };
+            emit(
+                &self.events,
+                SessionEventKind::Usage {
+                    used: usage.input_tokens,
+                    size: 0,
+                    cost_usd: None,
+                    tokens: Some(TokenUsage {
+                        input: usage.input_tokens,
+                        cached_input: usage.cached_read_tokens,
+                        cache_write_input: usage.cached_write_tokens,
+                        output: usage.output_tokens,
+                        reasoning_output: 0,
+                        total,
+                        requests: Some(1),
+                    }),
+                },
+            );
+        }
         let stop_reason = stop_reason(&response.stop_reason);
         emit(
             &self.events,

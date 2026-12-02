@@ -21,7 +21,7 @@ import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reason
 import { ReasoningPicks } from "../reasoningPicks";
 import { reasoningWorkerRequest, type ReasoningChoice } from "../lib/workerModels";
 import { effortLabel, effortLevels, effortOf, prettyModel, shortModelLabel, vendorLabel, workerModelFor, accountOf } from "../lib/models";
-import { chatBody, newChatRequest, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
+import { chatBody, defaultAccountFor, newChatRequest, resolveChoiceAccount, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
 import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import * as draft from "../lib/draft";
@@ -326,16 +326,17 @@ export function HomeView({
   const sessionUse = chosenSession ? usabilityOf(chosenSession) : undefined;
   // A picked session decides who leads; otherwise the remembered pick when it still exists
   // here, else the first planner, else the first model.
+  const allAccounts = quota.data?.accounts ?? [];
   const lead: Lead | undefined = chosenSession
     ? { kind: "agent", name: chosenSession.agent.name }
     : picked?.kind === "agent" && planners.some((a) => a.name === picked.name)
       ? picked
       : picked?.kind === "model" && offered.some((p) => p.name === picked.plugin && p.models.includes(picked.model))
-        ? picked
+        ? resolveChoiceAccount(picked, allAccounts)
         : planners[0]
           ? { kind: "agent", name: planners[0].name }
           : offered[0]
-            ? { kind: "model", plugin: offered[0].name, model: offered[0].models[0] }
+            ? resolveChoiceAccount({ kind: "model" as const, plugin: offered[0].name, model: offered[0].models[0] }, allAccounts)
             : undefined;
   const leadAgent = chosenSession?.agent ?? (lead?.kind === "agent" ? planners.find((a) => a.name === lead.name) : undefined);
   const leadPlugin = leadAgent?.plugin ?? (lead?.kind === "model" ? lead.plugin : undefined);
@@ -349,11 +350,11 @@ export function HomeView({
   // 自动 (none picked) is a worker on the lead's login and the cheaper sibling of its model, not whoever worked last.
   const chosenWorker = worker ? workers.find((a) => a.name === worker) : undefined;
   // A chat needs only a model: the remembered one if the hub still offers it, else the first.
-  const chatModel =
+  const chatModel: Choice | undefined =
     chatPick && offered.some((p) => p.name === chatPick.plugin && p.models.includes(chatPick.model))
-      ? chatPick
+      ? resolveChoiceAccount(chatPick, allAccounts)
       : offered[0]
-        ? { plugin: offered[0].name, model: offered[0].models[0] }
+        ? resolveChoiceAccount<Choice>({ plugin: offered[0].name, model: offered[0].models[0] }, allAccounts)
         : undefined;
   const ready =
     !busy &&
@@ -437,8 +438,8 @@ export function HomeView({
     if (!m) return undefined;
     const wanted = m[1].toLowerCase();
     const pick = (plugin: string, model: string) => {
-      // The login picked in the composer when it is the same vendor, else the default one.
-      const account = chatModel?.plugin === plugin ? chatModel.account : undefined;
+      // The login picked in the composer when it is the same vendor, else the vendor's sole/signed-in login.
+      const account = chatModel?.plugin === plugin ? chatModel.account : defaultAccountFor(plugin, allAccounts);
       return { choice: { plugin, model, ...(account ? { account } : {}) }, rest: text.slice(m[0].length).trim() };
     };
     for (const p of offered) {
@@ -481,7 +482,7 @@ export function HomeView({
           .flatMap((p) => p.models.map((m) => ({ plugin: p.name, model: m })))
           .find((x) => `${x.plugin} ${x.model}`.toLowerCase().includes(q));
         if (hit) {
-          const account = chatModel?.plugin === hit.plugin ? chatModel.account : undefined;
+          const account = chatModel?.plugin === hit.plugin ? chatModel.account : defaultAccountFor(hit.plugin, allAccounts);
           const next: Choice = { ...hit, ...(account ? { account } : {}) };
           setChatPick(next);
           save(CHAT_MODEL_KEY, next);
@@ -779,7 +780,9 @@ export function HomeView({
     const grouped = offered.flatMap((p: PluginInfo): MenuItem[] => {
       const logins = accountsOf(p.name);
       const label = vendorLabel(p.name, p);
-      const groups = logins.length > 1 ? logins.map((a) => ({ account: a.account.id, title: `${label} · ${a.account.label || a.account.id}` })) : [{ account: undefined, title: label }];
+      const groups = logins.length > 1
+        ? logins.map((a) => ({ account: a.account.id, title: `${label} · ${a.account.label || a.account.id}` }))
+        : [{ account: logins[0]?.account.id, title: label }];
       return groups.flatMap(({ account, title }): MenuItem[] => [
         { kind: "header", key: `h-${p.name}-${account ?? ""}`, label: title },
         ...reasoningModels(p, modelsFor(p, account), modelsFor(p, account).find((m) => isOn({ plugin: p.name, model: m, ...(account ? { account } : {}) }))).map((m): MenuItem => {

@@ -519,6 +519,13 @@ impl AccountProvider for QoderAccounts {
         let (name, _) = qoder_native::config_root(self.region);
         env.retain(|(key, _)| key != name && !(cfg!(windows) && key.eq_ignore_ascii_case(name)));
         env.push((name.into(), home.display().to_string()));
+        if self.region == QoderRegion::China
+            && !env
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("QODERCN_EXPOSE_TOKEN_USAGE"))
+        {
+            env.push(("QODERCN_EXPOSE_TOKEN_USAGE".into(), "1".into()));
+        }
         Ok(())
     }
 

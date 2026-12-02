@@ -1218,12 +1218,24 @@ mod tests {
         assert_eq!(qoder_cn.display_name.as_deref(), Some("Qoder CN"));
         assert_eq!(qoder_cn.icon.as_deref(), Some("qoder"));
         assert_eq!(qoder_cn.region, Some(VendorRegion::China));
-        assert!(qoder_cn.unverified_when_empty);
-        assert!(qoder_cn.is_unverified(Some("1.1.103")));
+        assert_eq!(qoder_cn.default_driver(), DriverKind::ACP_GENERIC);
+        assert_eq!(qoder_cn.command, ["qoderclicn", "--acp"]);
+        assert!(!qoder_cn.is_unverified(Some("1.1.103")));
         assert!(!qoder_cn.is_unverified(None));
-        assert_eq!(qoder_cn.allowed_drivers, [DriverKind::QODER_NATIVE]);
+        assert_eq!(
+            qoder_cn.allowed_drivers,
+            [DriverKind::ACP_GENERIC, DriverKind::QODER_NATIVE]
+        );
+        assert_eq!(
+            registry.driver("qoder-cn", Some("acp-generic")).unwrap().driver.kind(),
+            DriverKind::ACP_GENERIC
+        );
+        assert_eq!(
+            registry.driver("qoder-cn", Some("qoder-native")).unwrap().driver.kind(),
+            DriverKind::QODER_NATIVE
+        );
         assert!(matches!(
-            registry.driver("qoder-cn", Some("acp-generic")),
+            registry.driver("qoder-cn", Some("claude-native")),
             Err(CoreError::Conflict(_))
         ));
 
