@@ -22,6 +22,7 @@ import { onHubEvent, useHubData, usePlugins } from "../hub";
 import { useArmed } from "../parts";
 import { AvatarChoice } from "./AvatarGallery";
 import { ConnectExternal, ConnectInstructions } from "./External";
+import { VendorSourcesSection } from "./VendorSources";
 import { prettyModel, vendorLabel } from "../lib/models";
 import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { installBusy, installingLabel, installingOf, installRefusedText } from "../lib/installState";
@@ -87,6 +88,7 @@ export function AgentsPage() {
   return (
     <div className="team-page">
       <VendorClis />
+      <VendorSourcesSection />
       <ErrorBox error={agents.error} />
       <section className="settings-section">
         <div className="settings-head">

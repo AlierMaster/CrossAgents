@@ -134,6 +134,9 @@ pub struct Accounts {
     /// why, for the GUI. Set where the country change is refused, cleared when it is approved
     /// or when a later exit passes without one (docs/ACCOUNT-RISK.md「出口指纹」).
     egress_blocks: std::sync::Mutex<HashMap<String, String>>,
+    /// Incremented whenever external account providers are reloaded so in-flight status probes
+    /// from an older/revoked provider never poison the cache after reload.
+    provider_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -425,6 +428,7 @@ impl Accounts {
             fingerprint_proxy: Arc::default(),
             risk: Arc::default(),
             egress_blocks: std::sync::Mutex::default(),
+            provider_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -450,6 +454,8 @@ impl Accounts {
         &self,
         providers: BTreeMap<String, Arc<dyn AccountProvider>>,
     ) {
+        self.provider_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self
             .external
             .write()
@@ -457,6 +463,8 @@ impl Accounts {
         self.statuses.lock().unwrap().clear();
         self.model_reads.lock().unwrap().entries.clear();
         self.default_models.lock().unwrap().clear();
+        self.refreshing.lock().unwrap().clear();
+        self.refresh_attempts.lock().unwrap().clear();
     }
 
     fn get_provider(&self, name: &str) -> Option<Arc<dyn AccountProvider>> {
@@ -846,6 +854,9 @@ impl Accounts {
             return Ok(cached.unwrap_or_else(|| paused_status(reason)));
         }
         let account = self.store().get_account(id).await?;
+        let epoch = self
+            .provider_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         let provider = self.provider(&account.provider)?;
         let cached = self.statuses.lock().unwrap().get(id).cloned();
         let mut status = match cached {
@@ -857,11 +868,19 @@ impl Accounts {
             }
             None => {
                 let fresh = provider.status(&account).await;
-                let (status, _, signal) = record_status(&self.statuses, id, fresh);
-                if let Some(signal) = signal {
-                    self.record_risk(id, signal).await;
+                if self
+                    .provider_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != epoch
+                {
+                    fresh
+                } else {
+                    let (status, _, signal) = record_status(&self.statuses, id, fresh);
+                    if let Some(signal) = signal {
+                        self.record_risk(id, signal).await;
+                    }
+                    status
                 }
-                status
             }
         };
         let observed = self.observed.lock().unwrap().get(id).cloned();
@@ -1103,6 +1122,10 @@ impl Accounts {
         if !self.refreshing.lock().unwrap().insert(account.id.clone()) {
             return;
         }
+        let epoch = self
+            .provider_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let provider_epoch = self.provider_epoch.clone();
         let statuses = self.statuses.clone();
         let refreshing = self.refreshing.clone();
         let bus = self.bus.clone();
@@ -1110,6 +1133,10 @@ impl Accounts {
         let risk = self.risk.clone();
         tokio::spawn(async move {
             let fresh = provider.status(&account).await;
+            if provider_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                refreshing.lock().unwrap().remove(&account.id);
+                return;
+            }
             let (_, changed, signal) = record_status(&statuses, &account.id, fresh);
             if let Some(signal) = signal {
                 // A login that fell away is a risk signal: pause and stop, never retry.
@@ -1127,6 +1154,9 @@ impl Accounts {
             // aliases such as `default` do not identify a model and must not exclude other groups.
             if provider.default_model_from_list() {
                 let models = provider.models(&account).await;
+                if provider_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                    return;
+                }
                 let resolved = models
                     .first()
                     .map(|m| m.id.as_str())

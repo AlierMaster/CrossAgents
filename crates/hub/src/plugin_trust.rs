@@ -448,6 +448,43 @@ impl PluginTrust {
         })
     }
 
+    /// Approves the current source directory snapshot for `name` (used only after cryptographic
+    /// verification of an official signed vendor source package installed by an admin).
+    pub fn approve_current(&self, name: &str) -> Result<Option<PluginTrustInfo>, CoreError> {
+        let _ = self.scan();
+        let Some(info) = self.info(name) else {
+            return Ok(None);
+        };
+        if let Some(fp) = info
+            .pending_fingerprint
+            .as_deref()
+            .or(info.fingerprint.as_deref())
+        {
+            return self.approve(name, fp).map(Some);
+        }
+        Ok(Some(info))
+    }
+
+    /// Removes stored trust records and snapshots for an uninstalled external plugin directory.
+    pub fn remove_record(&self, name: &str) -> Result<(), CoreError> {
+        if crossagents_core::validate_slug(name).is_err() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = state.records.remove(name).is_some();
+        state.infos.remove(name);
+        state.pending_only.remove(name);
+        if removed {
+            self.save(&state.records)?;
+        }
+        drop(state);
+        let snap_root = self.versions_dir().join(name);
+        if snap_root.exists() {
+            let _ = remove(&snap_root);
+        }
+        Ok(())
+    }
+
     pub fn info(&self, name: &str) -> Option<PluginTrustInfo> {
         self.state
             .lock()

@@ -175,6 +175,12 @@ impl CodebuddyNativeDriver {
         }
     }
 
+    /// Overrides the default API host checked against proxies (e.g. from `plugin.toml`).
+    pub fn with_api_host(mut self, api_host: Option<String>) -> Self {
+        self.inner = self.inner.with_api_host(api_host);
+        self
+    }
+
     /// Refuses a session no CLI can run, saying what to install, instead of failing to
     /// spawn `codebuddy`. Asked per session: the CLI may have been installed (or removed)
     /// since the hub started.

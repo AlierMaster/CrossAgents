@@ -58,6 +58,7 @@ pub mod trace;
 pub mod transcript;
 pub mod usage;
 pub mod usage_series;
+pub mod vendor_source;
 pub mod version_gate;
 pub mod web_push;
 pub mod webrtc;
@@ -472,6 +473,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         installer: Arc::new(install::Installer::new()),
         refresher,
         plugin_trust,
+        vendor_sources: Arc::new(vendor_source::VendorSources::load(paths.home.clone())),
         cli_runs,
         self_check: Arc::new(self_check::SelfCheck::new()),
         terminals: terminals.clone(),

@@ -105,6 +105,8 @@ struct Manifest {
     bypass_only_reason: Option<String>,
     #[serde(default)]
     settings_control: Option<SettingsControlMeta>,
+    #[serde(default)]
+    api_host: Option<String>,
     #[serde(
         default,
         alias = "account",
@@ -270,6 +272,7 @@ fn parse_in(
             bypass_only_os: manifest.bypass_only_os,
             bypass_only_reason: manifest.bypass_only_reason,
             settings_control: manifest.settings_control,
+            api_host: manifest.api_host,
             account_adapter,
             plugin_dir: plugin_dir.map(Path::to_path_buf),
             described_by: None,

@@ -196,6 +196,9 @@ pub struct PluginConfig {
     /// Declarative UI controls for CLIs supporting configurable setting sources and hooks.
     #[serde(default)]
     pub settings_control: Option<SettingsControlMeta>,
+    /// Optional override for the vendor API hostname checked against proxies.
+    #[serde(default)]
+    pub api_host: Option<String>,
     /// Out-of-process account adapter (`account_adapter = [...]` or `[account]` table).
     #[serde(
         default,
@@ -361,6 +364,9 @@ impl PluginConfig {
         }
         if over.settings_control.is_some() {
             self.settings_control = over.settings_control.clone();
+        }
+        if over.api_host.is_some() {
+            self.api_host = over.api_host.clone();
         }
         if over.account_adapter.is_some() {
             self.account_adapter = over.account_adapter.clone();

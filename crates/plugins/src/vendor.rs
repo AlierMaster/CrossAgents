@@ -353,11 +353,10 @@ impl DriverFactory for ClaudeDriverFactory {
         DriverKind::CLAUDE_NATIVE
     }
     fn build(&self, ctx: &DriverBuildContext<'_>) -> Result<Arc<dyn Driver>, CoreError> {
-        Ok(Arc::new(ClaudeNativeDriver::new(
-            ctx.plugin_name,
-            ctx.config.cli(),
-            ctx.config.models.clone(),
-        )))
+        Ok(Arc::new(
+            ClaudeNativeDriver::new(ctx.plugin_name, ctx.config.cli(), ctx.config.models.clone())
+                .with_api_host(ctx.config.api_host.clone()),
+        ))
     }
 }
 
@@ -367,11 +366,14 @@ impl DriverFactory for CodebuddyDriverFactory {
         DriverKind::CODEBUDDY_NATIVE
     }
     fn build(&self, ctx: &DriverBuildContext<'_>) -> Result<Arc<dyn Driver>, CoreError> {
-        Ok(Arc::new(CodebuddyNativeDriver::new(
-            ctx.plugin_name,
-            ctx.config.cli(),
-            ctx.config.models.clone(),
-        )))
+        Ok(Arc::new(
+            CodebuddyNativeDriver::new(
+                ctx.plugin_name,
+                ctx.config.cli(),
+                ctx.config.models.clone(),
+            )
+            .with_api_host(ctx.config.api_host.clone()),
+        ))
     }
 }
 
@@ -452,6 +454,7 @@ impl DriverFactory for QoderDriverFactory {
                 ctx.config.models.clone(),
                 region,
             )
+            .with_api_host(ctx.config.api_host.clone())
             .pinned(ctx.pinned_models),
         ))
     }

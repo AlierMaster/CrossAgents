@@ -1171,6 +1171,23 @@ export class MockBridge implements CrossAgentsBridge {
         if (node && node !== "local") return json(200, { plugins: s.nodePlugins?.[node] ?? [] });
         return json(200, { plugins: s.plugins });
       }
+      if (p === "/v1/vendor-sources") {
+        return json(200, {
+          sources: [
+            {
+              id: "official",
+              name: "CrossAgents 官方厂商源",
+              url: "https://raw.githubusercontent.com/L1nkkkk/CrossAgents-vendors/main/index.json",
+              mirrors: ["https://cdn.jsdelivr.net/gh/L1nkkkk/CrossAgents-vendors@main/index.json"],
+              official: true,
+              has_public_key: true,
+              enabled: true,
+              signature_verified: true,
+            },
+          ],
+          entries: [],
+        });
+      }
       if (p === "/v1/sessions/import") return json(200, { candidates: s.importableSessions ?? [] });
       if (p === "/v1/session-candidates") {
         // The policy the sessions would be assigned under: the run named by `?run=`, else the

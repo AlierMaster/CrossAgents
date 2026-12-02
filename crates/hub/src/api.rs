@@ -107,6 +107,8 @@ pub struct AppState {
     pub refresher: Arc<crate::refresh::Refresher>,
     /// Snapshot & approval gate for external plugin directories (`<home>/plugins/`).
     pub plugin_trust: Arc<crate::plugin_trust::PluginTrust>,
+    /// External vendor source registry (signed `index.json` sync & verified plugin installs).
+    pub vendor_sources: Arc<crate::vendor_source::VendorSources>,
     /// What each CLI version did when it ran (`<home>/cli-runs.json`).
     pub cli_runs: Arc<crate::cli_runs::CliRuns>,
     /// One short session per plugin on request, to see whether its CLI still talks.
@@ -231,6 +233,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/plugins/{name}/approve", post(approve_plugin))
         .route("/v1/plugins/{name}/revoke", post(revoke_plugin))
         .route("/v1/plugins/{name}/auto-trust", post(set_plugin_auto_trust))
+        .route("/v1/vendor-sources", get(list_vendor_sources))
+        .route("/v1/vendor-sources/sync", post(sync_vendor_sources))
+        .route("/v1/vendor-sources/install", post(install_vendor_entry))
+        .route("/v1/vendor-sources/uninstall", post(uninstall_vendor_entry))
+        .route("/v1/vendor-sources/sources", post(save_vendor_source))
+        .route(
+            "/v1/vendor-sources/sources/{id}",
+            delete(remove_vendor_source),
+        )
         .route("/v1/usage", get(usage))
         .route("/v1/usage/series", get(usage_series))
         .route("/v1/accounts", get(list_accounts).post(create_account))
@@ -2801,6 +2812,96 @@ async fn set_plugin_auto_trust(
         .map(|(_, cfg, _)| cfg)
         .unwrap_or_default();
     Ok(Json(pending_plugin_info(&name, &fallback_cfg, trust_info)))
+}
+
+/// `GET /v1/vendor-sources`: returns configured external vendor sources and their cached catalog.
+async fn list_vendor_sources(
+    State(state): State<Arc<AppState>>,
+) -> Json<crossagents_api_types::VendorSourcesResponse> {
+    Json(state.vendor_sources.snapshot(&state.plugin_trust))
+}
+
+/// `POST /v1/vendor-sources/sync`: fetches and verifies `index.json` (+ `.sig`) for one or all
+/// enabled external vendor sources.
+async fn sync_vendor_sources(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    body: Option<Json<crossagents_api_types::SyncVendorSourcesRequest>>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "sync external vendor sources")?;
+    let source_id = body.and_then(|Json(req)| req.source_id);
+    let resp = state
+        .vendor_sources
+        .sync(source_id.as_deref(), &state.plugin_trust)
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /v1/vendor-sources/install`: downloads, verifies SHA-256, installs, and hot-reloads
+/// one vendor entry from a synced vendor source.
+async fn install_vendor_entry(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Json(req): Json<crossagents_api_types::InstallVendorRequest>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "install a vendor from an external source")?;
+    let resp = state
+        .vendor_sources
+        .install(
+            &req.source_id,
+            &req.name,
+            &state.plugin_trust,
+            state.runtime.plugins(),
+            &state.accounts,
+            &state.bus,
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /v1/vendor-sources/uninstall`: removes an installed external vendor or overlay
+/// directory and hot-reloads plugins.
+async fn uninstall_vendor_entry(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Json(req): Json<crossagents_api_types::UninstallVendorRequest>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "uninstall an external vendor plugin")?;
+    let resp = state
+        .vendor_sources
+        .uninstall(
+            &req.name,
+            &state.plugin_trust,
+            state.runtime.plugins(),
+            &state.accounts,
+            &state.bus,
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /v1/vendor-sources/sources`: adds or updates a custom vendor source.
+async fn save_vendor_source(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Json(req): Json<crossagents_api_types::SaveVendorSourceRequest>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "configure external vendor sources")?;
+    let resp = state.vendor_sources.save_source(req, &state.plugin_trust)?;
+    Ok(Json(resp))
+}
+
+/// `DELETE /v1/vendor-sources/sources/{id}`: removes a custom vendor source.
+async fn remove_vendor_source(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "remove an external vendor source")?;
+    let resp = state
+        .vendor_sources
+        .remove_source(&id, &state.plugin_trust)?;
+    Ok(Json(resp))
 }
 
 /// `POST /v1/plugins/{name}/self-check`: one short session on the plugin's CLI, in the

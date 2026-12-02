@@ -124,6 +124,81 @@ pub trait StreamJsonHooks: Send + Sync + 'static {
     }
 }
 
+struct ApiHostOverrideHooks {
+    inner: Arc<dyn StreamJsonHooks>,
+    api_host: String,
+}
+
+impl StreamJsonHooks for ApiHostOverrideHooks {
+    fn driver_kind(&self) -> DriverKind {
+        self.inner.driver_kind()
+    }
+    fn program(&self) -> &'static str {
+        self.inner.program()
+    }
+    fn dialect(&self) -> StreamJsonDialect {
+        self.inner.dialect()
+    }
+    fn supports_steer(&self) -> bool {
+        self.inner.supports_steer()
+    }
+    fn supports_rate_limits(&self) -> bool {
+        self.inner.supports_rate_limits()
+    }
+    fn supports_context_usage(&self) -> bool {
+        self.inner.supports_context_usage()
+    }
+    fn requires_strict_env(&self) -> bool {
+        self.inner.requires_strict_env()
+    }
+    fn replays_on_resume(&self) -> bool {
+        self.inner.replays_on_resume()
+    }
+    fn set_model_includes_effort(&self) -> bool {
+        self.inner.set_model_includes_effort()
+    }
+    fn validate_command(&self, command: &[String]) -> Result<(), CoreError> {
+        self.inner.validate_command(command)
+    }
+    fn terminal_resume_spec(&self, env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        self.inner.terminal_resume_spec(env)
+    }
+    fn user_mcp_config(&self, env: &[(String, String)]) -> Option<PathBuf> {
+        self.inner.user_mcp_config(env)
+    }
+    fn default_session_env(&self) -> Vec<(String, String)> {
+        self.inner.default_session_env()
+    }
+    fn default_egress_policy(&self) -> EgressPolicy {
+        self.inner.default_egress_policy()
+    }
+    fn api_host(&self, env: &[(String, String)]) -> String {
+        wire::base_url_host(env).unwrap_or_else(|| self.api_host.clone())
+    }
+    fn prepare_env(&self, env: &mut Vec<(String, String)>) -> Vec<String> {
+        self.inner.prepare_env(env)
+    }
+    fn adopt_transcript(&self, from: &str, cwd: &Path, env: &[(String, String)]) {
+        self.inner.adopt_transcript(from, cwd, env);
+    }
+    fn fork_start(
+        &self,
+        from: &str,
+        id: &str,
+        at: Option<&str>,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<Start, CoreError> {
+        self.inner.fork_start(from, id, at, cwd, env)
+    }
+    fn usage_request(&self) -> Option<Value> {
+        self.inner.usage_request()
+    }
+    fn parse_usage_limits(&self, value: &Value) -> Option<RateLimits> {
+        self.inner.parse_usage_limits(value)
+    }
+}
+
 /// Shared stream-json [`Driver`] driven by a vendor's [`StreamJsonHooks`].
 pub struct StreamJsonDriver {
     name: String,
@@ -147,6 +222,20 @@ impl StreamJsonDriver {
             hooks,
             cli,
         }
+    }
+
+    /// Overrides the default proxy-check API host (from `plugin.toml` `api_host` overlay).
+    pub fn with_api_host(mut self, api_host: Option<String>) -> Self {
+        if let Some(host) = api_host
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            self.hooks = Arc::new(ApiHostOverrideHooks {
+                inner: self.hooks,
+                api_host: host,
+            });
+        }
+        self
     }
 
     pub fn hooks(&self) -> &Arc<dyn StreamJsonHooks> {

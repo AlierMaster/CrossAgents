@@ -5,6 +5,7 @@ display_name = "Qoder CN"
 icon = "qoder"
 driver = "qoder-native"
 region = "china"
+api_host = "gateway.qoder.com.cn"
 unverified_when_empty = true
 allowed_drivers = ["qoder-native"]
 

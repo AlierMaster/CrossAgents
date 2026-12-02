@@ -93,7 +93,7 @@ impl QoderRegion {
 
     pub fn api_host(self, env: &[(String, String)]) -> String {
         if self == Self::China {
-            return "gateway.qoder.cn".to_owned();
+            return "gateway.qoder.com.cn".to_owned();
         }
         if let Some(host) = wire::base_url_host(env) {
             return host;
@@ -293,6 +293,12 @@ impl QoderNativeDriver {
     /// Keep the configured `models` list rather than replacing it with `--list-models`.
     pub fn pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
+        self
+    }
+
+    /// Overrides the default API host checked against proxies (e.g. from `plugin.toml`).
+    pub fn with_api_host(mut self, api_host: Option<String>) -> Self {
+        self.inner = self.inner.with_api_host(api_host);
         self
     }
 
@@ -1053,7 +1059,7 @@ mod tests {
             ]),
             "gateway.qoder.com.cn"
         );
-        assert_eq!(QoderRegion::China.api_host(&unset), "gateway.qoder.cn");
+        assert_eq!(QoderRegion::China.api_host(&unset), "gateway.qoder.com.cn");
 
         let quota = qoder_usage_limits(&json!({
             "usage": {

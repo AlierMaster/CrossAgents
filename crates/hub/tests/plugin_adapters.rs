@@ -319,7 +319,7 @@ account_adapter = ["node", "adapter.mjs"]
         .json()
         .await
         .unwrap();
-    assert_eq!(st_revoked["logged_in"], false);
+    assert_eq!(st_revoked["logged_in"], false, "revoked: {st_revoked}");
 
     t.hub.shutdown();
     t.hub.wait().await.unwrap();
@@ -410,6 +410,201 @@ models = ["ext-rpc-fast"]
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
+
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn vendor_source_http_sync_install_approval_and_uninstall() {
+    use axum::{Router, routing::get};
+    use crossagents_api_types::VendorSourcesResponse;
+    use sha2::{Digest, Sha256};
+
+    let plugin_toml = r#"
+name = "acme-vendor"
+protocol = "driver-rpc"
+command = ["node", "driver.mjs"]
+models = ["acme-1"]
+"#
+    .to_owned();
+    let driver_js = DRIVER_RPC_SCRIPT.replace("ext-rpc", "acme-vendor");
+    let sha = |s: &str| {
+        let mut h = Sha256::new();
+        h.update(s.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let index_json = json!({
+        "schema": 1,
+        "vendors": [
+            {
+                "name": "acme-vendor",
+                "version": "0.1.0",
+                "display_name": "Acme Vendor",
+                "description": "Third-party driver-rpc vendor",
+                "kind": "vendor",
+                "files": [
+                    {
+                        "path": "plugin.toml",
+                        "url": "vendors/acme-vendor/plugin.toml",
+                        "sha256": sha(&plugin_toml)
+                    },
+                    {
+                        "path": "driver.mjs",
+                        "url": "vendors/acme-vendor/driver.mjs",
+                        "sha256": sha(&driver_js)
+                    }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    let app = Router::new()
+        .route(
+            "/index.json",
+            get({
+                let body = index_json.clone();
+                move || async move { body.clone() }
+            }),
+        )
+        .route(
+            "/vendors/acme-vendor/plugin.toml",
+            get({
+                let body = plugin_toml.clone();
+                move || async move { body.clone() }
+            }),
+        )
+        .route(
+            "/vendors/acme-vendor/driver.mjs",
+            get({
+                let body = driver_js.clone();
+                move || async move { body.clone() }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let t = TestHub::start_with_files(|_| {}).await;
+
+    // 1. Default response exposes the built-in official signed source.
+    let initial: VendorSourcesResponse = t
+        .get("/v1/vendor-sources")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial.sources.iter().any(|s| s.id == "official" && s.official && s.has_public_key));
+
+    // Built-in official source cannot be deleted.
+    assert_eq!(
+        t.client
+            .delete(format!("http://{}/v1/vendor-sources/sources/official", t.hub.addr))
+            .header("authorization", format!("Bearer {}", t.hub.token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 2. Register custom unsigned local source and sync it.
+    let added: VendorSourcesResponse = t
+        .post("/v1/vendor-sources/sources")
+        .json(&json!({
+            "id": "local-test",
+            "name": "Local Test Source",
+            "url": format!("http://{addr}/index.json"),
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(added.sources.iter().any(|s| s.id == "local-test" && !s.official));
+
+    let synced: VendorSourcesResponse = t
+        .post("/v1/vendor-sources/sync")
+        .json(&json!({ "source_id": "local-test" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(synced.entries.len(), 1);
+    assert_eq!(synced.entries[0].name, "acme-vendor");
+
+    // 3. Install unsigned third-party driver-rpc vendor -> staged into Pending approval.
+    let installed: VendorSourcesResponse = t
+        .post("/v1/vendor-sources/install")
+        .json(&json!({ "source_id": "local-test", "name": "acme-vendor" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(installed.entries[0].installed_version.as_deref(), Some("0.1.0"));
+    let trust = installed.entries[0]
+        .trust
+        .as_ref()
+        .expect("unsigned third-party driver-rpc must require approval");
+    assert_eq!(trust.status, PluginTrustStatus::Pending);
+    let fp = trust.pending_fingerprint.clone().unwrap();
+    assert!(!t.hub.runtime.plugins().contains("acme-vendor"));
+
+    // 4. Approve -> hot-reloads into PluginRegistry; then uninstall -> unloaded cleanly.
+    assert_eq!(
+        t.post("/v1/plugins/acme-vendor/approve")
+            .json(&json!({ "fingerprint": fp }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(t.hub.runtime.plugins().contains("acme-vendor"));
+
+    let uninstalled: VendorSourcesResponse = t
+        .post("/v1/vendor-sources/uninstall")
+        .json(&json!({ "name": "acme-vendor" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uninstalled.entries[0].installed_version, None);
+    assert!(!t.hub.runtime.plugins().contains("acme-vendor"));
+
+    // 5. Remove custom source.
+    let removed: VendorSourcesResponse = t
+        .client
+        .delete(format!("http://{}/v1/vendor-sources/sources/local-test", t.hub.addr))
+        .header("authorization", format!("Bearer {}", t.hub.token))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!removed.sources.iter().any(|s| s.id == "local-test"));
 
     t.hub.shutdown();
     t.hub.wait().await.unwrap();

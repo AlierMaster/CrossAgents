@@ -1022,6 +1022,124 @@ pub struct SetPluginAutoTrustRequest {
     pub auto_trust: bool,
 }
 
+/// Kind of catalog item published by an external vendor source (`index.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorCatalogKind {
+    /// Patches or extends a built-in vendor (e.g. `api_host`, CLI paths, models, or adapter).
+    Overlay,
+    /// Standalone external vendor plugin (`acp` / `driver-rpc` + optional `account_adapter`).
+    #[default]
+    Vendor,
+}
+
+/// One configured remote vendor source (official signed registry or user-added custom source).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSourceInfo {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub official: bool,
+    #[serde(default)]
+    pub has_public_key: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_error: Option<String>,
+}
+
+/// One installable vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorCatalogEntry {
+    pub source_id: String,
+    pub name: String,
+    pub version: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub kind: VendorCatalogKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_source_id: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trust: Option<PluginTrustInfo>,
+}
+
+/// `GET /v1/vendor-sources`: configured vendor sources and their cached catalog entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSourcesResponse {
+    pub sources: Vec<VendorSourceInfo>,
+    pub entries: Vec<VendorCatalogEntry>,
+}
+
+/// `POST /v1/vendor-sources/sync`: refreshes one or all enabled vendor source indexes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SyncVendorSourcesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_id: Option<String>,
+}
+
+/// `POST /v1/vendor-sources/install`: downloads, verifies, installs and reloads one catalog entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InstallVendorRequest {
+    pub source_id: String,
+    pub name: String,
+}
+
+/// `POST /v1/vendor-sources/uninstall`: removes an installed external plugin / overlay directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UninstallVendorRequest {
+    pub name: String,
+}
+
+/// `POST /v1/vendor-sources/sources`: adds or updates a custom vendor source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SaveVendorSourceRequest {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub public_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Where a native driver's CLI is on this machine, and how to install it when it is not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]

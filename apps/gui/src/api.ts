@@ -65,6 +65,13 @@ import type { HubInfo } from "@bindings/HubInfo";
 import type { ListAgentsResponse } from "@bindings/ListAgentsResponse";
 import type { ListPluginsResponse } from "@bindings/ListPluginsResponse";
 import type { PluginInfo } from "@bindings/PluginInfo";
+import type { ApprovePluginRequest } from "@bindings/ApprovePluginRequest";
+import type { SetPluginAutoTrustRequest } from "@bindings/SetPluginAutoTrustRequest";
+import type { VendorSourcesResponse } from "@bindings/VendorSourcesResponse";
+import type { SyncVendorSourcesRequest } from "@bindings/SyncVendorSourcesRequest";
+import type { InstallVendorRequest } from "@bindings/InstallVendorRequest";
+import type { UninstallVendorRequest } from "@bindings/UninstallVendorRequest";
+import type { SaveVendorSourceRequest } from "@bindings/SaveVendorSourceRequest";
 import type { ExtensionsResponse } from "@bindings/ExtensionsResponse";
 import type { ExtensionInfo } from "@bindings/ExtensionInfo";
 import type { ExtensionCallAccepted } from "@bindings/ExtensionCallAccepted";
@@ -440,6 +447,36 @@ export const api = {
   upgradePlugin: (name: string) => request<CliInstallAccepted>("POST", `/v1/plugins/${enc(name)}/upgrade`),
   /** Starts the CLI for one tiny session to see whether this version still speaks our protocol (202). */
   selfCheckPlugin: (name: string) => request<void>("POST", `/v1/plugins/${enc(name)}/self-check`),
+  /** Approves one exact snapshot fingerprint of an external plugin directory (`admin`, person). */
+  approvePlugin: (name: string, fingerprint: string) =>
+    request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/approve`, { fingerprint } satisfies ApprovePluginRequest),
+  /** Revokes approval for an external plugin directory (`admin`, person). */
+  revokePlugin: (name: string) => request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/revoke`),
+  /** Enables or disables automatic snapshot approval for an external plugin directory (`admin`, person). */
+  setPluginAutoTrust: (name: string, auto_trust: boolean) =>
+    request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/auto-trust`, { auto_trust } satisfies SetPluginAutoTrustRequest),
+
+  /** Lists configured external vendor sources and their cached catalog entries. */
+  vendorSources: () => request<VendorSourcesResponse>("GET", "/v1/vendor-sources"),
+  /** Syncs one or all enabled external vendor source indexes (`admin`, person). */
+  syncVendorSources: (source_id?: string) =>
+    request<VendorSourcesResponse>(
+      "POST",
+      "/v1/vendor-sources/sync",
+      source_id ? ({ source_id } satisfies SyncVendorSourcesRequest) : {},
+    ),
+  /** Downloads, verifies SHA-256, installs and hot-reloads one catalog entry (`admin`, person). */
+  installVendor: (req: InstallVendorRequest) =>
+    request<VendorSourcesResponse>("POST", "/v1/vendor-sources/install", req),
+  /** Removes an installed external vendor or built-in overlay directory (`admin`, person). */
+  uninstallVendor: (req: UninstallVendorRequest) =>
+    request<VendorSourcesResponse>("POST", "/v1/vendor-sources/uninstall", req),
+  /** Adds or updates a custom external vendor source (`admin`, person). */
+  saveVendorSource: (req: SaveVendorSourceRequest) =>
+    request<VendorSourcesResponse>("POST", "/v1/vendor-sources/sources", req),
+  /** Removes a custom external vendor source (`admin`, person). */
+  removeVendorSource: (id: string) =>
+    request<VendorSourcesResponse>("DELETE", `/v1/vendor-sources/sources/${enc(id)}`),
 
   /** Every extension the hub knows, enabled or not; `current` is the snapshot it runs. */
   listExtensions: () => request<ExtensionsResponse>("GET", "/v1/extensions"),

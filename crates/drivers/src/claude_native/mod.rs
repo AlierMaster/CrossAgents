@@ -99,6 +99,12 @@ impl ClaudeNativeDriver {
         }
     }
 
+    /// Overrides the default API host checked against proxies (e.g. from `plugin.toml`).
+    pub fn with_api_host(mut self, api_host: Option<String>) -> Self {
+        self.inner = self.inner.with_api_host(api_host);
+        self
+    }
+
     /// The CLI behind this driver, as this machine has it.
     pub async fn status(&self) -> CliStatus {
         self.inner.status().await

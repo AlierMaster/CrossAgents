@@ -87,6 +87,13 @@ pub fn required(method: &Method, pattern: &str) -> Level {
             | ("POST", "/v1/plugins/refresh")
             // It starts the CLI for a real (if tiny) session, spending the account's quota.
             | ("POST", "/v1/plugins/{name}/self-check")
+            // Syncing, installing, uninstalling, or editing external vendor sources writes
+            // plugins and can auto-approve official signed adapters.
+            | ("POST", "/v1/vendor-sources/sync")
+            | ("POST", "/v1/vendor-sources/install")
+            | ("POST", "/v1/vendor-sources/uninstall")
+            | ("POST", "/v1/vendor-sources/sources")
+            | ("DELETE", "/v1/vendor-sources/sources/{id}")
     ) || is_terminal(pattern)
         || is_node_control(method, pattern)
         || is_extension_trust(method, pattern);
@@ -279,6 +286,27 @@ mod tests {
         );
         assert_eq!(
             required(&Method::POST, "/v1/plugins/{name}/self-check"),
+            Level::Admin
+        );
+        assert_eq!(required(&Method::GET, "/v1/vendor-sources"), Level::Read);
+        assert_eq!(
+            required(&Method::POST, "/v1/vendor-sources/sync"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/vendor-sources/install"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/vendor-sources/uninstall"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/vendor-sources/sources"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/v1/vendor-sources/sources/{id}"),
             Level::Admin
         );
         // Asking which paths are inside a workspace reads; nothing changes.
