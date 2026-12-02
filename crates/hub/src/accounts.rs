@@ -582,17 +582,42 @@ impl Accounts {
         Ok(())
     }
 
-    /// The account an agent runs on: the one it names, else its provider's own login.
+    /// Resolves the implicit account for an unbound agent (`config.account` absent):
+    /// 1. The provider's `default_home` account if registered (`is_default = true`);
+    /// 2. Otherwise, if the provider has exactly one registered managed account (e.g.
+    ///    `qoder-ustc` in `~/.crossagents/accounts/qoder-ustc` while `~/.qoder-cn` has no login),
+    ///    use that sole account (`is_default = false`) so Desktop, Mobile, CLI, and existing
+    ///    unbound sessions all pick up the user's registered login.
+    async fn implicit_account(&self, plugin: &str) -> Option<(Account, bool)> {
+        let provider = self.get_provider(plugin)?;
+        let accounts: Vec<Account> = self
+            .store()
+            .list_accounts()
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|a| a.provider == plugin)
+            .collect();
+        if let Some(home) = provider.default_home()
+            && let Some(default) = accounts.iter().find(|a| same_path(&a.home, &home))
+        {
+            return Some((default.clone(), true));
+        }
+        if accounts.len() == 1 {
+            return Some((accounts.into_iter().next().unwrap(), false));
+        }
+        None
+    }
+
+    /// The account an agent runs on: the one it names, else its provider's own login (or sole
+    /// registered managed account when no default-home account is registered).
     pub async fn account_for(&self, agent: &Agent) -> Option<String> {
         if let Some(id) = account_of(agent) {
             return Some(id);
         }
-        let home = self.get_provider(&agent.plugin)?.default_home()?;
-        let accounts = self.store().list_accounts().await.ok()?;
-        accounts
-            .into_iter()
-            .find(|a| a.provider == agent.plugin && same_path(&a.home, &home))
-            .map(|a| a.id)
+        self.implicit_account(&agent.plugin)
+            .await
+            .map(|(a, _)| a.id)
     }
 
     /// Records the quota an agent saw. Returns the account it belongs to when the figures
@@ -1345,38 +1370,51 @@ impl Accounts {
                 ));
                 env
             }
-            None => {
-                let mut env = self
-                    .get_provider(&agent.plugin)
-                    .map(|p| p.unbound_agent_env())
-                    .unwrap_or_default();
-                let mut egress = None;
-                if let Some(id) = self.account_for(agent).await
-                    && let Ok(account) = self.store().get_account(&id).await
-                {
+            None => match self.implicit_account(&agent.plugin).await {
+                Some((account, false)) => {
+                    let mut env = self.provider(&account.provider)?.agent_env(&account).await;
                     if agent_proxy.is_none()
                         && let Some(proxy) = account.proxy.as_deref()
                     {
                         apply_proxy_pairs(&mut env, proxy);
                     }
-                    egress = Some(self.egress_for(&account));
+                    env.push((
+                        EGRESS_ENV.to_owned(),
+                        self.egress_for(&account).as_str().to_owned(),
+                    ));
+                    env
                 }
-                let egress = egress.or_else(|| {
-                    let settings = self
-                        .egress
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    settings
-                        .by_provider
-                        .get(&agent.plugin)
-                        .copied()
-                        .or(settings.default)
-                });
-                if let Some(policy) = egress {
-                    env.push((EGRESS_ENV.to_owned(), policy.as_str().to_owned()));
+                default_or_none => {
+                    let mut env = self
+                        .get_provider(&agent.plugin)
+                        .map(|p| p.unbound_agent_env())
+                        .unwrap_or_default();
+                    let mut egress = None;
+                    if let Some((account, true)) = default_or_none {
+                        if agent_proxy.is_none()
+                            && let Some(proxy) = account.proxy.as_deref()
+                        {
+                            apply_proxy_pairs(&mut env, proxy);
+                        }
+                        egress = Some(self.egress_for(&account));
+                    }
+                    let egress = egress.or_else(|| {
+                        let settings = self
+                            .egress
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        settings
+                            .by_provider
+                            .get(&agent.plugin)
+                            .copied()
+                            .or(settings.default)
+                    });
+                    if let Some(policy) = egress {
+                        env.push((EGRESS_ENV.to_owned(), policy.as_str().to_owned()));
+                    }
+                    env
                 }
-                env
-            }
+            },
         };
         if let Some(proxy) = agent_proxy {
             apply_proxy_pairs(&mut env, proxy);
@@ -2689,6 +2727,96 @@ mod login_tests {
             resumed.shutdown().await;
         }
         accounts.shutdown_local_logins().await;
+    }
+
+    #[tokio::test]
+    async fn unbound_agent_uses_sole_managed_account_when_no_default_home_is_registered() {
+        use crossagents_core::NameSource;
+        use crossagents_drivers::qoder_native::QoderRegion;
+        use crossagents_plugins::qoder_account::QoderAccounts;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let accounts = Accounts::new(
+            bus,
+            vec![Arc::new(QoderAccounts::with_command(
+                QoderRegion::China,
+                None,
+            ))],
+            dir.path().join("accounts"),
+        );
+        let agent = Agent {
+            node: None,
+            id: AgentId::new(),
+            name_source: NameSource::Chosen,
+            topic: None,
+            archived_at: None,
+            home: PathBuf::new(),
+            name: "cn-unbound".into(),
+            plugin: "qoder-cn".into(),
+            driver: None,
+            model: Some("Qwen4-Max".into()),
+            role: Role::Worker,
+            cwd: dir.path().to_path_buf(),
+            config: serde_json::json!({ "effort": "medium" }),
+            status: AgentStatus::Stopped,
+            created_at: Utc::now(),
+            profile: Default::default(),
+        };
+
+        // 0 registered accounts: falls back to unbound_agent_env() (default home).
+        assert_eq!(accounts.account_for(&agent).await, None);
+        let env0 = accounts.agent_env(&agent).await.unwrap();
+        let dir0 = env0
+            .iter()
+            .find(|(k, _)| k == "QODERCN_CONFIG_DIR")
+            .map(|(_, v)| v.clone());
+        assert_eq!(
+            dir0,
+            crossagents_drivers::qoder_native::default_home_for(QoderRegion::China)
+                .map(|p| p.display().to_string())
+        );
+
+        // 1 managed account (not at default_home): unbound agent inherits its config dir.
+        let sole = accounts
+            .create(CreateAccountRequest {
+                id: "qoder-ustc".into(),
+                provider: "qoder-cn".into(),
+                codebuddy_site: None,
+                label: None,
+                home: None,
+                import_default: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(accounts.account_for(&agent).await.as_deref(), Some("qoder-ustc"));
+        let env1 = accounts.agent_env(&agent).await.unwrap();
+        let dir1 = env1
+            .iter()
+            .find(|(k, _)| k == "QODERCN_CONFIG_DIR")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(dir1, Some(sole.home.to_string_lossy().as_ref()));
+
+        // 2 managed accounts (neither at default_home): ambiguous, falls back to default home.
+        accounts
+            .create(CreateAccountRequest {
+                id: "qoder-work".into(),
+                provider: "qoder-cn".into(),
+                codebuddy_site: None,
+                label: None,
+                home: None,
+                import_default: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(accounts.account_for(&agent).await, None);
+        let env2 = accounts.agent_env(&agent).await.unwrap();
+        let dir2 = env2
+            .iter()
+            .find(|(k, _)| k == "QODERCN_CONFIG_DIR")
+            .map(|(_, v)| v.clone());
+        assert_eq!(dir2, dir0);
     }
 
     /// A provider whose login tool prints a page and stops, as `agent login` does once the
