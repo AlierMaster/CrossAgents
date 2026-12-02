@@ -12,13 +12,44 @@ use crate::engine::Orchestrator;
 /// How long an approval waits when the run sets no answer timeout.
 const DEFAULT_WAIT_MINUTES: f64 = 30.0;
 
-/// Checks the permission Cursor will receive before a session is handed work.
-pub async fn unusable_for(
+/// The effective permission policy `agent` will receive given an optional run `policy`.
+pub fn effective_permission(agent: &Agent, policy: Option<&RunPolicy>) -> PermissionPolicy {
+    agent
+        .config
+        .get("permission")
+        .and_then(|p| serde_json::from_value::<PermissionPolicy>(p.clone()).ok())
+        .unwrap_or_else(|| match policy.map(|p| p.approvals) {
+            Some(ApprovalPolicy::Guard) => PermissionPolicy::Guard,
+            _ => PermissionPolicy::Bypass,
+        })
+}
+
+/// Evaluates a plugin's `bypass_only_reason` against `agent`'s effective permission under
+/// `policy`. Returns `Some(reason)` when the plugin requires bypass on the target platform and
+/// the effective permission is not `Bypass`.
+pub fn bypass_only_constraint(
+    agent: &Agent,
+    policy: Option<&RunPolicy>,
+    bypass_only_reason: Option<&str>,
+) -> Option<String> {
+    let reason = bypass_only_reason?;
+    if effective_permission(agent, policy) != PermissionPolicy::Bypass {
+        Some(reason.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Checks whether `agent` cannot be handed work under `policy`, given an optional
+/// host/platform permission constraint (`platform_reason`) from the plugin/node configuration.
+pub async fn unusable_for_with_constraint(
     store: &dyn crossagents_core::Store,
     agent: &Agent,
     policy: Option<&RunPolicy>,
+    platform_reason: Option<String>,
 ) -> Result<Option<String>, crossagents_core::CoreError> {
-    if let Some(reason) = unusable_on_platform(agent, policy, cfg!(windows)) {
+    let _ = policy;
+    if let Some(reason) = platform_reason {
         return Ok(Some(reason));
     }
     let Some(model) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
@@ -35,6 +66,16 @@ pub async fn unusable_for(
         .map(|error| format!("Model {model} is unavailable for this account: {error}")))
 }
 
+/// Checks whether `agent` cannot be handed work (learned model unavailability only).
+/// Callers that know plugin/platform metadata should prefer [`unusable_for_with_constraint`].
+pub async fn unusable_for(
+    store: &dyn crossagents_core::Store,
+    agent: &Agent,
+    policy: Option<&RunPolicy>,
+) -> Result<Option<String>, crossagents_core::CoreError> {
+    unusable_for_with_constraint(store, agent, policy, None).await
+}
+
 /// Whether an explicit bypass removes approvals from a guarded run.
 pub fn unguarded(agent: &Agent, policy: Option<&RunPolicy>) -> bool {
     policy.is_some_and(|p| p.approvals == ApprovalPolicy::Guard)
@@ -43,26 +84,6 @@ pub fn unguarded(agent: &Agent, policy: Option<&RunPolicy>) -> bool {
             .get("permission")
             .and_then(|v| serde_json::from_value::<PermissionPolicy>(v.clone()).ok())
             == Some(PermissionPolicy::Bypass)
-}
-
-fn unusable_on_platform(
-    agent: &Agent,
-    policy: Option<&RunPolicy>,
-    windows: bool,
-) -> Option<String> {
-    let permission = agent
-        .config
-        .get("permission")
-        .and_then(|p| serde_json::from_value::<PermissionPolicy>(p.clone()).ok())
-        .unwrap_or_else(|| match policy.map(|p| p.approvals) {
-            Some(ApprovalPolicy::Guard) => PermissionPolicy::Guard,
-            _ => PermissionPolicy::Bypass,
-        });
-    if windows && agent.plugin == "cursor" && permission != PermissionPolicy::Bypass {
-        Some("Cursor cannot use this permission on Windows: set this agent's permission to 自动执行 (bypass), or set the run's approvals to off (全托管).".into())
-    } else {
-        None
-    }
 }
 
 pub const ALLOW: &str = "允许";
@@ -157,6 +178,19 @@ fn guards_with_run(agent: &Agent, guarded_run: bool) -> bool {
 }
 
 impl Orchestrator {
+    /// Checks whether `agent` cannot be handed work under `policy`, combining host-supplied
+    /// platform/plugin permission constraints with learned model unavailability.
+    pub(crate) async fn unusable_agent(
+        &self,
+        agent: &Agent,
+        policy: Option<&RunPolicy>,
+    ) -> Result<Option<String>, crossagents_core::CoreError> {
+        let constraint = self
+            .host
+            .permission_constraint(agent, effective_permission(agent, policy));
+        unusable_for_with_constraint(self.store.as_ref(), agent, policy, constraint).await
+    }
+
     /// Whether `agent` asks before dangerous actions: as its `config.permission` says, else
     /// when it works on a task of a run whose policy guards its workers.
     pub async fn guards(&self, agent: &Agent) -> bool {
@@ -262,13 +296,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_windows_permissions_follow_run_policy() {
+    fn bypass_only_permissions_follow_run_policy() {
         let mut agent = Agent {
             node: None,
             id: crossagents_core::AgentId::new(),
-            name: "Cursor".into(),
+            name: "Worker".into(),
             name_source: Default::default(),
-            plugin: "cursor".into(),
+            plugin: "example-cli".into(),
             driver: None,
             model: None,
             role: crossagents_core::Role::Worker,
@@ -281,26 +315,33 @@ mod tests {
             topic: None,
             archived_at: None,
         };
+        let reason_text = Some(
+            "This plugin cannot use non-bypass permission on this OS: set permission to 自动执行 (bypass), or set approvals to off (全托管).",
+        );
         let mut policy = RunPolicy::default();
-        let reason = unusable_on_platform(&agent, Some(&policy), true).unwrap();
+        assert_eq!(effective_permission(&agent, Some(&policy)), PermissionPolicy::Guard);
+        let reason = bypass_only_constraint(&agent, Some(&policy), reason_text).unwrap();
         assert!(reason.contains("自动执行 (bypass)") && reason.contains("off"));
         assert!(!unguarded(&agent, Some(&policy)));
         assert!(guards_with_run(&agent, true));
         assert!(!guards_with_run(&agent, false));
-        assert!(unusable_on_platform(&agent, None, true).is_none());
-        assert!(unusable_on_platform(&agent, Some(&policy), false).is_none());
+        assert!(bypass_only_constraint(&agent, None, reason_text).is_none());
+        assert!(bypass_only_constraint(&agent, Some(&policy), None).is_none());
         policy.approvals = ApprovalPolicy::Off;
-        assert!(unusable_on_platform(&agent, Some(&policy), true).is_none());
+        assert_eq!(effective_permission(&agent, Some(&policy)), PermissionPolicy::Bypass);
+        assert!(bypass_only_constraint(&agent, Some(&policy), reason_text).is_none());
         policy.approvals = ApprovalPolicy::Guard;
         agent.config = serde_json::json!({"permission": "bypass"});
+        assert_eq!(effective_permission(&agent, Some(&policy)), PermissionPolicy::Bypass);
         assert!(unguarded(&agent, Some(&policy)));
         assert!(!guards_with_run(&agent, true));
-        assert!(unusable_on_platform(&agent, Some(&policy), true).is_none());
+        assert!(bypass_only_constraint(&agent, Some(&policy), reason_text).is_none());
         agent.config = serde_json::json!({"permission": "guard"});
+        assert_eq!(effective_permission(&agent, Some(&policy)), PermissionPolicy::Guard);
         assert!(guards_with_run(&agent, false));
         policy.approvals = ApprovalPolicy::Off;
         assert!(!unguarded(&agent, Some(&policy)));
-        assert!(unusable_on_platform(&agent, Some(&policy), true).is_some());
+        assert!(bypass_only_constraint(&agent, Some(&policy), reason_text).is_some());
     }
 
     #[test]

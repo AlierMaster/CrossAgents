@@ -1,7 +1,7 @@
 // Mock data for the team page and the plugins it offers (preview:mock).
 
 import type { PluginInfo } from "@bindings/PluginInfo";
-import { capabilitiesOf } from "../dev/fixtures";
+import { CLAUDE_SETTINGS_CONTROL, CODEBUDDY_SETTINGS_CONTROL, capabilitiesOf } from "../dev/fixtures";
 
 const CLAUDE_DOCS = "https://docs.claude.com/en/docs/claude-code/setup";
 
@@ -20,6 +20,11 @@ const WITH_MODELS = [
 export const plugins = (): PluginInfo[] => [
   {
     name: "claude",
+    display_name: "Claude",
+    icon: "claude",
+    default_model_family: "claude",
+    reasoning_mode: "effort_flag",
+    settings_control: CLAUDE_SETTINGS_CONTROL,
     models: ["claude-opus-4-1", "claude-sonnet-4-5", "claude-haiku-4-5"],
     all_models: ["claude-opus-4-1", "claude-sonnet-4-5", "claude-haiku-4-5"],
     shown: null,
@@ -53,6 +58,10 @@ export const plugins = (): PluginInfo[] => [
   // no models are offered and the row says why (multica §2.9).
   {
     name: "codex",
+    display_name: "Codex",
+    icon: "codex",
+    default_model_family: "openai",
+    reasoning_mode: "effort_flag",
     models: [],
     all_models: [],
     shown: null,
@@ -85,6 +94,10 @@ export const plugins = (): PluginInfo[] => [
   // Not installed: no models on offer, and the command that installs it.
   {
     name: "codebuddy",
+    display_name: "CodeBuddy",
+    icon: "codebuddy",
+    reasoning_mode: "effort_flag",
+    settings_control: CODEBUDDY_SETTINGS_CONTROL,
     models: [],
     all_models: [],
     shown: null,
@@ -111,6 +124,8 @@ export const plugins = (): PluginInfo[] => [
   // A gateway with dozens of models from many families: the settings page groups them.
   {
     name: "with",
+    display_name: "With",
+    reasoning_mode: "effort_flag",
     models: ["glm-5.3-flash", "gpt-6-sol", "claude-sonnet-5.5"],
     all_models: WITH_MODELS,
     shown: ["claude-sonnet-5.5", "gpt-6-sol", "glm-5.3-flash"],
@@ -149,6 +164,8 @@ export const plugins = (): PluginInfo[] => [
   },
   {
     name: "mock",
+    display_name: "Mock",
+    reasoning_mode: "effort_flag",
     models: ["mock-haiku", "mock-opus"],
     all_models: ["mock-haiku", "mock-opus"],
     shown: null,

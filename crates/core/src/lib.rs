@@ -31,9 +31,10 @@ pub mod store;
 pub mod tool;
 
 pub use account::{
-    Account, AccountProvider, AccountStatus, CodebuddySite, Credits, DataSource, EGRESS_ENV,
-    EgressPolicy, EgressRecord, LimitGroup, LoginCommand, ModelInfo, RateWindow, RequestUsage,
-    ResetCredit, SessionUsage, TokenTotals, mask_email,
+    Account, AccountCreateInput, AccountImportSource, AccountProvider, AccountProviderMeta,
+    AccountStatus, CodebuddySite, Credits, DataSource, EGRESS_ENV, EgressPolicy, EgressRecord,
+    LimitGroup, LoginCommand, ModelInfo, QuotaPolicy, RateWindow, RequestUsage, ResetCredit,
+    SessionUsage, SiteOption, TokenTotals, mask_email,
 };
 pub use attachment::{Attachment, AttachmentKind, AttachmentSupport, Prompt};
 pub use bus::EventBus;
@@ -45,9 +46,10 @@ pub use council::{
 };
 pub use driver::{
     AgentCommand, AgentCommandKind, Capabilities, ContextPart, Driver, DriverKind, DriverSession,
-    ExitCause, FileChange, McpServerSpec, OutputStream, PermissionDecision, PermissionHandler,
-    PermissionPolicy, PermissionRequest, RateLimits, SessionEvent, SessionEventKind, SessionSpec,
-    StopReason, TokenUsage, ToolDetail, ToolStatus, TurnOutcome,
+    ExitCause, FileChange, McpServerSpec, NativeRulesConfig, OutputStream, PermissionDecision,
+    PermissionHandler, PermissionPolicy, PermissionRequest, RateLimits, ReasoningMode,
+    SessionEvent, SessionEventKind, SessionSpec, SettingSourcePreset, SettingsControlMeta,
+    StopReason, TerminalResumeSpec, TokenUsage, ToolDetail, ToolStatus, TurnOutcome, VendorRegion,
 };
 pub use error::CoreError;
 pub use event::{

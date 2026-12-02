@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use crossagents_core::{
     AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession,
     OutputStream, PermissionPolicy, Prompt, SessionEvent, SessionEventKind, SessionSpec,
-    StopReason, TokenUsage, ToolDetail, ToolStatus, TurnOutcome,
+    StopReason, TerminalResumeSpec, TokenUsage, ToolDetail, ToolStatus, TurnOutcome,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -255,7 +255,7 @@ impl Driver for AntigravityDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::AntigravityNative
+        DriverKind::ANTIGRAVITY_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -314,6 +314,13 @@ impl Driver for AntigravityDriver {
 
     async fn cli_status(&self) -> Option<CliStatus> {
         Some(self.cli.status().await)
+    }
+
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        Some(TerminalResumeSpec {
+            args: vec!["--conversation".into()],
+            ..TerminalResumeSpec::default()
+        })
     }
 
     /// Asked at hub startup, in the background: the version, then the model list.

@@ -2,6 +2,10 @@
 import type { Capabilities } from "./Capabilities";
 import type { CliInfo } from "./CliInfo";
 import type { DriverKind } from "./DriverKind";
+import type { PluginTrustInfo } from "./PluginTrustInfo";
+import type { ReasoningMode } from "./ReasoningMode";
+import type { SettingsControlMeta } from "./SettingsControlMeta";
+import type { VendorRegion } from "./VendorRegion";
 
 export type PluginInfo = { name: string, 
 /**
@@ -41,4 +45,38 @@ efforts_by_model: { [key in string]: Array<string> },
  * Where its CLI is on this machine, for native drivers; `None` for ACP agents
  * (docs/DESIGN.md §9.3).
  */
-cli?: CliInfo, };
+cli?: CliInfo, 
+/**
+ * Human-friendly display name for this vendor/profile (e.g. `"CodeBuddy"`, `"Qoder CN"`).
+ */
+display_name?: string, 
+/**
+ * Brand icon key (defaults to `name` when absent, e.g. `"qoder"` for `"qoder-cn"`).
+ */
+icon?: string, 
+/**
+ * Geographic region when a vendor ships distinct regional profiles.
+ */
+region?: VendorRegion, 
+/**
+ * Default model family key for brand icons when a model name is generic (e.g. `"openai"` for Codex).
+ */
+default_model_family?: string, 
+/**
+ * How reasoning effort / thinking modes are expressed by this vendor's CLI.
+ */
+reasoning_mode: ReasoningMode, 
+/**
+ * Present when this plugin cannot use non-bypass permissions (e.g. `guard`) on the target
+ * node's OS, explaining why.
+ */
+bypass_only_reason?: string, 
+/**
+ * Optional CLI setting-sources & hooks configuration metadata for the agent editor.
+ */
+settings_control?: SettingsControlMeta, 
+/**
+ * Snapshot approval state for external directory plugins defining executable adapters
+ * (`account_adapter`, `driver-rpc`) or overriding built-in commands.
+ */
+trust?: PluginTrustInfo, };

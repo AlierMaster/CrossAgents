@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, DataSource, LimitGroup, LoginCommand,
-    ModelInfo, RateWindow, SessionUsage, mask_email,
+    Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, DataSource,
+    LimitGroup, LoginCommand, ModelInfo, RateWindow, SessionUsage, mask_email,
 };
 use crossagents_drivers::locate::{Cli, os_name};
 use crossagents_drivers::process::{hide_console, resolve_program, system_proxy_env};
@@ -588,6 +588,22 @@ impl AccountProvider for CursorAccounts {
         "cursor"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "Cursor".into(),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: false,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: None,
+            copy_import_hint: None,
+            sites: Vec::new(),
+        }
+    }
+
     /// `~/.cursor` (or `CURSOR_DATA_DIR`): the CLI's own directory, whose login is the
     /// machine's.
     fn default_home(&self) -> Option<PathBuf> {
@@ -635,7 +651,7 @@ impl AccountProvider for CursorAccounts {
 
     /// `agent login`, told not to open the browser: it prints the page on stdout and waits
     /// until it is done, so the hub can hand the link to the GUI.
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         let mut command = self.command().unwrap_or_else(|| vec!["agent".into()]);
         command.push("login".into());
         let mut env: Vec<_> = system_proxy_env()
@@ -669,7 +685,7 @@ impl AccountProvider for CursorAccounts {
         self.live.lock().unwrap().remove(&account.home);
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
 }
@@ -772,14 +788,14 @@ mod tests {
         assert_eq!(ids, ["auto", "sonnet-4-thinking", "gpt-5"]);
     }
 
-    #[test]
-    fn a_private_login_moves_only_the_variable_the_login_file_follows() {
+    #[tokio::test]
+    async fn a_private_login_moves_only_the_variable_the_login_file_follows() {
         let provider = CursorAccounts::new(None);
         let Some(default) = provider.default_home() else {
             return;
         };
-        assert!(provider.agent_env(&account(&default)).is_empty());
-        let login = provider.login_command(&account(&default));
+        assert!(provider.agent_env(&account(&default)).await.is_empty());
+        let login = provider.login_command(&account(&default)).await;
         assert!(!login.env.contains_key("CURSOR_DATA_DIR"));
         assert_eq!(
             login.env.get("NO_OPEN_BROWSER").map(String::as_str),
@@ -789,7 +805,7 @@ mod tests {
 
         let home = PathBuf::from("/accounts/cursor-work");
         let private = account(&home);
-        let env: BTreeMap<_, _> = provider.agent_env(&private).into_iter().collect();
+        let env: BTreeMap<_, _> = provider.agent_env(&private).await.into_iter().collect();
         assert_eq!(env["CURSOR_DATA_DIR"], home.display().to_string());
         assert_eq!(env["AGENT_CLI_CREDENTIAL_STORE"], "file");
         // Empty overrides reach an agent as empty strings, which the CLI reads as unset;
@@ -821,7 +837,7 @@ mod tests {
             }
         }
 
-        let login = provider.login_command(&private);
+        let login = provider.login_command(&private).await;
         assert_eq!(login.command.last().map(String::as_str), Some("login"));
         assert_eq!(
             login.env.get("NO_OPEN_BROWSER").map(String::as_str),
@@ -839,6 +855,7 @@ mod tests {
         // Two accounts never share their files.
         let other: BTreeMap<_, _> = provider
             .agent_env(&account(Path::new("/accounts/cursor-home")))
+            .await
             .into_iter()
             .collect();
         assert_ne!(env["CURSOR_DATA_DIR"], other["CURSOR_DATA_DIR"]);

@@ -114,7 +114,7 @@ impl CollabSetup {
             account,
             worktree_env(&self.worktrees, &agent.cwd, self.shims.as_deref()),
         );
-        self.accounts.check_qoder_env(agent, &mut env).await?;
+        self.accounts.validate_agent_env(agent, &mut env).await?;
         Ok(env)
     }
 }
@@ -171,7 +171,10 @@ impl SessionSetup for CollabSetup {
             if crossagents_drivers::process::effective_proxy_url(&agent_env).is_none() {
                 let policy =
                     crossagents_core::EgressPolicy::from_env(&agent_env).unwrap_or_else(|| {
-                        crossagents_core::EgressPolicy::default_for_provider(&agent.plugin)
+                        self.plugins
+                            .config(&agent.plugin)
+                            .and_then(|c| c.default_egress)
+                            .unwrap_or_else(|| self.accounts.default_egress_for(&agent.plugin))
                     });
                 crossagents_drivers::process::check_proxy(&agent_env, None, policy).await?;
             }
@@ -194,7 +197,14 @@ impl SessionSetup for CollabSetup {
                 crossagents_orchestrator::messaging::groups_of(agent, None),
             ),
         };
-        let mut instructions = instructions(agent, &groups, has_mcp, lessons.as_deref());
+        let plugin_config = self.plugins.config(&agent.plugin);
+        let mut instructions = instructions(
+            agent,
+            &groups,
+            has_mcp,
+            lessons.as_deref(),
+            plugin_config.as_ref(),
+        );
         // Enabled extensions' own instructions come last and only add to the hub's (only when MCP
         // tools are actually mounted, since extensions expose their tools via the MCP server).
         if has_mcp && let Some(orchestrator) = self.orchestrator.get() {
@@ -297,11 +307,15 @@ fn instructions(
     groups: &[crossagents_orchestrator::messaging::Group],
     has_mcp: bool,
     lessons: Option<&str>,
+    plugin_config: Option<&crossagents_plugins::PluginConfig>,
 ) -> String {
-    let guide = crossagents_orchestrator::protocol::guide_for_session(agent, groups, has_mcp);
+    let mcp_note = plugin_config.and_then(|c| c.mcp_tool_instructions.as_deref());
+    let guide = crossagents_orchestrator::protocol::guide_for_session_with_note(
+        agent, groups, has_mcp, mcp_note,
+    );
     let mut text = format!("{}\n\n{guide}", agent.identity());
     let local_rules = (!crate::runtime::is_remote_agent(agent))
-        .then(|| crate::rules::for_agent(agent))
+        .then(|| crate::rules::for_agent_with_rules(agent, plugin_config.map(|c| &c.rules)))
         .flatten();
     for section in [local_rules.as_deref(), lessons].into_iter().flatten() {
         text.push_str("\n\n");
@@ -643,6 +657,16 @@ impl AgentHost for HubHost {
 
     async fn renew_session(&self, agent: AgentId) -> Result<bool, CoreError> {
         self.runtime.renew(&AgentKey::Id(agent)).await
+    }
+
+    fn permission_constraint(
+        &self,
+        agent: &Agent,
+        permission: crossagents_core::PermissionPolicy,
+    ) -> Option<String> {
+        let os = self.runtime.target_os(agent);
+        self.runtime
+            .permission_constraint_for_os(&agent.plugin, os, permission)
     }
 
     async fn run_council(

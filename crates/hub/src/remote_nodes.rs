@@ -311,6 +311,21 @@ impl RemoteNodes {
         true
     }
 
+    /// Best-effort synchronous OS lookup for a connected remote node by id, name, or hostname.
+    pub fn online_os(&self, key: &str) -> Option<crossagents_core::DeviceOs> {
+        let key = key.trim();
+        if key.is_empty() || key.eq_ignore_ascii_case("local") {
+            return None;
+        }
+        let nodes = self.nodes.try_read().ok()?;
+        let found = nodes.get(key).or_else(|| {
+            nodes.values().find(|n| {
+                n.info.name.eq_ignore_ascii_case(key) || n.info.hostname.eq_ignore_ascii_case(key)
+            })
+        })?;
+        crossagents_core::DeviceOs::parse_reported(&found.info.os)
+    }
+
     /// Finds an online remote node by id, name, or hostname (case-insensitively).
     pub async fn resolve_online(&self, key: &str) -> Option<RemoteNodeInfo> {
         let key = key.trim();
@@ -388,6 +403,17 @@ impl RemoteNodes {
 
     /// Returns `PluginInfo` entries reported by a connected remote node (empty if offline).
     pub async fn remote_plugins(&self, node_key: &str) -> Result<Vec<PluginInfo>, CoreError> {
+        self.remote_plugins_with(node_key, None).await
+    }
+
+    /// Returns `PluginInfo` entries reported by a connected remote node, enriching them with
+    /// profile metadata from `registry` (falling back to built-in plugin descriptions) evaluated
+    /// against the remote node's OS.
+    pub async fn remote_plugins_with(
+        &self,
+        node_key: &str,
+        registry: Option<&PluginRegistry>,
+    ) -> Result<Vec<PluginInfo>, CoreError> {
         let Some(info) = self.resolve_online(node_key).await else {
             return Ok(Vec::new());
         };
@@ -397,10 +423,12 @@ impl RemoteNodes {
         let Some(reg) = slot.remote.register() else {
             return Ok(Vec::new());
         };
+        let node_os = crossagents_core::DeviceOs::parse_reported(&info.os)
+            .unwrap_or(crossagents_core::DeviceOs::Other);
         Ok(reg
             .plugins
             .into_iter()
-            .map(snapshot_to_plugin_info)
+            .map(|p| snapshot_to_plugin_info(p, node_os, registry))
             .collect())
     }
 
@@ -614,12 +642,20 @@ fn snapshots_to_api(snapshots: &[PluginSnapshot]) -> Vec<NodePluginInfo> {
         .collect()
 }
 
-fn snapshot_to_plugin_info(p: PluginSnapshot) -> PluginInfo {
+fn snapshot_to_plugin_info(
+    p: PluginSnapshot,
+    node_os: crossagents_core::DeviceOs,
+    registry: Option<&PluginRegistry>,
+) -> PluginInfo {
+    let config = registry
+        .and_then(|r| r.config(&p.name))
+        .or_else(|| crossagents_plugins::builtin::config(&p.name).cloned());
+    let config = config.as_ref();
     let driver = p
         .driver
         .as_deref()
         .and_then(|d| DriverKind::from_str(d).ok())
-        .unwrap_or(DriverKind::AcpGeneric);
+        .unwrap_or(DriverKind::ACP_GENERIC);
     let capabilities = p.capabilities.unwrap_or(Capabilities {
         resume: true,
         interrupt: true,
@@ -665,7 +701,18 @@ fn snapshot_to_plugin_info(p: PluginSnapshot) -> PluginInfo {
             protocol_fail_message: None,
             last_good_version: None,
             self_checking: false,
+            deprecation_notice: None,
         }),
+        display_name: config.and_then(|c| c.display_name.clone()),
+        icon: config.and_then(|c| c.icon.clone()),
+        region: config.and_then(|c| c.region),
+        default_model_family: config.and_then(|c| c.default_model_family.clone()),
+        reasoning_mode: config.map(|c| c.reasoning_mode).unwrap_or_default(),
+        bypass_only_reason: config
+            .and_then(|c| c.bypass_only_reason_for(node_os))
+            .map(str::to_owned),
+        settings_control: config.and_then(|c| c.settings_control.clone()),
+        trust: None,
     }
 }
 

@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Event as HubEvent } from "@bindings/Event";
+import type { PluginInfo } from "@bindings/PluginInfo";
 import { api, errorText, getBridge, refuseRequests } from "./api";
 import { ResourceCache } from "./lib/resourceCache";
 import { catalogEvent } from "./lib/catalogEvents";
@@ -216,6 +217,11 @@ onHubEvent((event) => {
 // join this read, and reconnect/identity resets have already discarded the old list.
 statusListeners.add(() => { if (status === "connected") pluginCatalog.ensure(); });
 const refreshPlugins = () => status === "connected" ? pluginCatalog.refresh() : Promise.resolve();
+
+/** Latest cached `PluginInfo` for `name` when already loaded, for non-hook label/icon helpers. */
+export function cachedPlugin(name: string): PluginInfo | undefined {
+  return pluginCatalog.snapshot().data?.find((p) => p.name === name);
+}
 
 /** A shared model list for every picker; no empty flash when Home is mounted again. */
 export function usePlugins() {

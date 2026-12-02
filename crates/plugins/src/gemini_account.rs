@@ -17,8 +17,8 @@ use chrono::Utc;
 
 use async_trait::async_trait;
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, LoginCommand, ModelInfo, RequestUsage,
-    SessionUsage, TokenTotals, mask_email,
+    Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, LoginCommand,
+    ModelInfo, RequestUsage, SessionUsage, TokenTotals, mask_email,
 };
 use crossagents_drivers::gemini_native::wire::parse_models;
 use crossagents_drivers::locate::Cli;
@@ -192,6 +192,22 @@ impl AccountProvider for GeminiAccounts {
         "gemini"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "Gemini".into(),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: false,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: None,
+            copy_import_hint: None,
+            sites: Vec::new(),
+        }
+    }
+
     fn default_home(&self) -> Option<PathBuf> {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
         Some(PathBuf::from(home))
@@ -281,7 +297,7 @@ impl AccountProvider for GeminiAccounts {
 
     /// `<crossagents> gemini-login --command <gemini>`: the ACP handshake that makes the CLI
     /// open its browser page. The hub watches the account until the credential file appears.
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         let mut command = self.login.clone().unwrap_or_else(|| {
             vec![
                 std::env::current_exe()
@@ -315,7 +331,7 @@ impl AccountProvider for GeminiAccounts {
         *self.live.lock().unwrap() = None;
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
 }
@@ -499,7 +515,7 @@ mod tests {
             Some(vec!["crossagents".into(), "gemini-login".into()]),
             Vec::new(),
         );
-        let login = accounts.login_command(&account(home.path()));
+        let login = accounts.login_command(&account(home.path())).await;
         assert_eq!(
             login.command,
             [

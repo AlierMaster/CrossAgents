@@ -25,7 +25,7 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
   const display = (m: string) => modelDisplay(agent.plugin, m, quota.data?.accounts ?? [], account);
   const info = plugins.data?.find((p) => p.name === agent.plugin);
   const models = info?.models ?? [];
-  const variantPlugin = usesVariantReasoning(agent.plugin);
+  const variantPlugin = usesVariantReasoning(info);
   // A model the CLI reports levels for takes exactly those, which may be none at all; one it
   // does not name takes the plugin's list.
   const levels = effortLevels(info?.efforts_by_model?.[agent.model ?? ""] ?? info?.efforts);
@@ -55,7 +55,7 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
     void apply(m, clearEffort);
   };
 
-  const list = reasoningModels(agent.plugin, (agent.model && !models.includes(agent.model) ? [agent.model] : []).concat(models), agent.model);
+  const list = reasoningModels(info, (agent.model && !models.includes(agent.model) ? [agent.model] : []).concat(models), agent.model);
   const toItem = (m: string, prefix = ""): MenuItem => {
     const fkey = favoriteKey(agent.plugin, m, account);
     return {
@@ -64,7 +64,7 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
       label: variantPlugin ? prettyModel(cursorMode(m).base) : display(m).label,
       sub: m,
       searchText: display(m).description ?? undefined,
-      icon: <VendorMark plugin={agent.plugin} size={14} />,
+      icon: <VendorMark plugin={info ?? agent.plugin} size={14} />,
       on: agent.model === m,
       starred: favorites.has(fkey),
       onToggleStar: () => toggleFavorite(fkey),
@@ -110,7 +110,7 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
   return (
     <>
       <ChipMenu
-        icon={<VendorMark plugin={agent.plugin} size={13} />}
+        icon={<VendorMark plugin={info ?? agent.plugin} size={13} />}
         label={label ? `${modelLabel} · ${label}` : modelLabel}
         title={`模型：${agent.model ?? "插件默认"}${label ? ` · 推理 ${label}` : ""} · 下一轮起生效（Ctrl+Shift+M）`}
         items={modelItems}

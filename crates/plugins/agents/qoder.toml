@@ -7,7 +7,9 @@
 # `acp-generic` remains available as a fallback via `qodercli --acp`.
 
 name = "qoder"
+display_name = "Qoder"
 driver = "qoder-native"
+region = "international"
 command = ["qodercli", "--acp"]
 # The upstream series the driver was checked against (docs/DESIGN.md §9.4); outside them
 # the CLI still runs, marked unverified.
@@ -68,3 +70,7 @@ requires = ["npm"]
 # https://www.npmjs.com/package/@qoder-ai/qodercli
 run = ["npm", "install", "-g", "@qoder-ai/qodercli"]
 upgrade = ["npm", "install", "-g", "@qoder-ai/qodercli@latest"]
+
+[rules]
+files = ["AGENTS.md"]
+requires_project_setting_source = true

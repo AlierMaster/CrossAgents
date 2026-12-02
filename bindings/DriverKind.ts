@@ -2,5 +2,8 @@
 
 /**
  * Which driver runs a Profile (`driver = "..."` in its configuration).
+ *
+ * Open slug-backed identifier (`"codex-native"`, `"acp-generic"`, `"driver-rpc"`, or any custom
+ * registered driver id) so new drivers can be added without modifying `crossagents-core`.
  */
-export type DriverKind = "codex-native" | "claude-native" | "codebuddy-native" | "with-native" | "cursor-native" | "gemini-native" | "antigravity-native" | "qoder-native" | "acp-generic";
+export type DriverKind = string;

@@ -3,9 +3,9 @@
 //!
 //! CodeBuddy Code is a fork of Claude Code and keeps its control protocol: `control_request`
 //! / `control_response`, `can_use_tool` permission requests, `--resume`, `--fork-session`,
-//! `--mcp-config`, `--permission-mode`. Sessions therefore run on [`crate::claude_native`]'s
-//! implementation unchanged; what this module adds is the program to launch and the models
-//! it accepts.
+//! `--mcp-config`, `--permission-mode`. Sessions therefore run on [`crate::stream_json`]'s
+//! implementation; what this module adds is the program to launch, environment isolation,
+//! and the models it accepts.
 //!
 //! It needs the standalone CLI (`npm install -g @tencent-ai/codebuddy-code`), signed in once
 //! with `/login` or given `CODEBUDDY_API_KEY`. The copy inside WorkBuddy is not used: it is a
@@ -15,29 +15,149 @@
 //! required", which the session reports as the turn's error.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use crossagents_core::{
     Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession, EgressPolicy,
-    SessionSpec,
+    RateLimits, SessionSpec, TerminalResumeSpec,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
-use crate::claude_native::ClaudeNativeDriver;
-use crate::claude_native::wire::{self, Flavor};
 use crate::locate::Cli;
-use crate::process::{check_proxy, hide_console, system_proxy_env, without_internal_env};
+use crate::process::{check_proxy, system_proxy_env, without_internal_env};
+use crate::stream_json::wire::{
+    self, EffortControl, Start, StreamJsonDialect, UsageAccounting,
+};
+use crate::stream_json::{ENTRYPOINT, StreamJsonDriver, StreamJsonHooks};
 
 /// How long [`probe`] waits for the CLI to answer `initialize`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// `CODEBUDDY_*` variables a session keeps when started from inside another CodeBuddy or
+/// WorkBuddy session: the ones that say how to sign in.
+const CODEBUDDY_KEPT_ENV: [&str; 3] = [
+    "CODEBUDDY_API_KEY",
+    "CODEBUDDY_AUTH_TOKEN",
+    "CODEBUDDY_INTERNET_ENVIRONMENT",
+];
+
+/// Whether an inherited variable is withheld from a CodeBuddy child process.
+pub fn withholds(key: &str) -> bool {
+    key.to_ascii_uppercase().starts_with("CODEBUDDY_")
+        && !CODEBUDDY_KEPT_ENV
+            .iter()
+            .any(|kept| kept.eq_ignore_ascii_case(key))
+}
+
+/// The API host CodeBuddy reaches through the proxy.
+pub fn api_host(env: &[(String, String)]) -> String {
+    if let Some(host) = wire::base_url_host(env) {
+        return host;
+    }
+    let region = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEBUDDY_INTERNET_ENVIRONMENT"))
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("CODEBUDDY_INTERNET_ENVIRONMENT").ok());
+    if region.as_deref() == Some("internal") {
+        "www.workbuddy.cn".to_owned()
+    } else {
+        "www.codebuddy.ai".to_owned()
+    }
+}
+
+struct CodebuddyHooks;
+
+impl StreamJsonHooks for CodebuddyHooks {
+    fn driver_kind(&self) -> DriverKind {
+        DriverKind::CODEBUDDY_NATIVE
+    }
+
+    fn program(&self) -> &'static str {
+        "codebuddy"
+    }
+
+    fn dialect(&self) -> StreamJsonDialect {
+        StreamJsonDialect {
+            pass_verbose: true,
+            strict_mcp_config: false,
+            permission_prompt_tool_stdio: false,
+            replay_user_messages: false,
+            effort_flag: "--effort",
+            snake_case_permission_mode: false,
+            effort_control: EffortControl::SetConfigReasoningEffort,
+            include_allowed_bool_in_permission_response: true,
+            usage_accounting: UsageAccounting::InclusiveCumulative,
+            emit_rate_limit_events: true,
+        }
+    }
+
+    fn replays_on_resume(&self) -> bool {
+        true
+    }
+
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        Some(TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            config_dir_env: Some("CODEBUDDY_CONFIG_DIR".into()),
+            default_config_subdir: Some(".codebuddy".into()),
+            inherit_system_proxy: true,
+            session_file_cwd_scoped: true,
+            ..TerminalResumeSpec::default()
+        })
+    }
+
+    fn default_session_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".to_owned(),
+                "1".to_owned(),
+            ),
+            ("CLAUDE_CODE_ENTRYPOINT".to_owned(), ENTRYPOINT.to_owned()),
+        ]
+    }
+
+    fn api_host(&self, env: &[(String, String)]) -> String {
+        api_host(env)
+    }
+
+    fn prepare_env(&self, env: &mut Vec<(String, String)>) -> Vec<String> {
+        prepare_env(env)
+    }
+
+    fn adopt_transcript(&self, from: &str, cwd: &Path, env: &[(String, String)]) {
+        adopt_transcript(from, cwd, env);
+    }
+
+    fn fork_start(
+        &self,
+        from: &str,
+        id: &str,
+        at: Option<&str>,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<Start, CoreError> {
+        // CodeBuddy's `--fork-session` ignores `--session-id` and names the fork itself,
+        // so the fork is written here, under our id, and resumed.
+        fork_transcript(from, id, at, cwd, env)?;
+        Ok(Start::Resume(id.to_owned()))
+    }
+
+    fn usage_request(&self) -> Option<Value> {
+        Some(json!({ "subtype": "get_usage", "skip_behaviors": true }))
+    }
+
+    fn parse_usage_limits(&self, value: &Value) -> Option<RateLimits> {
+        wire::usage_limits(value)
+    }
+}
+
 /// The `codebuddy-native` driver for one Profile.
 pub struct CodebuddyNativeDriver {
-    inner: ClaudeNativeDriver,
+    inner: StreamJsonDriver,
     /// What to say when a session is asked of a CLI this machine does not have.
     missing: Option<String>,
 }
@@ -50,7 +170,7 @@ impl CodebuddyNativeDriver {
         let name = name.into();
         let missing = cli.missing_message(&name);
         Self {
-            inner: ClaudeNativeDriver::with_flavor(name, cli, models, Flavor::Codebuddy),
+            inner: StreamJsonDriver::new(name, cli, models, Arc::new(CodebuddyHooks)),
             missing,
         }
     }
@@ -77,7 +197,7 @@ impl Driver for CodebuddyNativeDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::CodebuddyNative
+        DriverKind::CODEBUDDY_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -99,6 +219,10 @@ impl Driver for CodebuddyNativeDriver {
 
     async fn cli_status(&self) -> Option<CliStatus> {
         Some(self.inner.status().await)
+    }
+
+    fn terminal_resume_spec(&self, env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        self.inner.terminal_resume_spec(env)
     }
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.
@@ -328,12 +452,12 @@ pub fn default_home() -> Option<PathBuf> {
     Some(PathBuf::from(user).join(".codebuddy"))
 }
 
-/// The inherited variables a CodeBuddy process is started without (see
-/// [`Flavor::withholds`]), for processes this module does not start itself.
+/// The inherited variables a CodeBuddy process is started without (see [`withholds`]), for
+/// processes this module does not start itself.
 pub fn withheld_env() -> Vec<String> {
     std::env::vars_os()
         .map(|(key, _)| key.to_string_lossy().into_owned())
-        .filter(|key| Flavor::Codebuddy.withholds(key))
+        .filter(|key| withholds(key))
         .collect()
 }
 
@@ -377,22 +501,19 @@ pub async fn probe(command: &[String], env: &[(String, String)]) -> Result<Value
         .split_first()
         .ok_or_else(|| CoreError::Agent("empty codebuddy launch command".into()))?;
     // The CLI cannot answer `initialize` without reaching its API through the proxy.
-    let api_host = Flavor::Codebuddy.api_host(env);
+    let host = api_host(env);
     // The hub passes the account's policy in `env`; a CodeBuddy login is domestic and keeps
     // the direct fallback unless the account says otherwise (docs/ACCOUNT-RISK.md).
     let egress = EgressPolicy::from_env(env)
-        .unwrap_or_else(|| EgressPolicy::default_for_provider(Flavor::Codebuddy.program()));
-    let direct = check_proxy(env, Some(&api_host), egress).await?;
+        .unwrap_or_else(|| EgressPolicy::default_for_provider("codebuddy"));
+    let direct = check_proxy(env, Some(&host), egress).await?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
     process_env.extend(direct);
-    let mut child = Command::new(program);
-    for key in prepare_env(&mut process_env) {
-        child.env_remove(key);
-    }
-    child
-        .args(extra)
-        .args([
+    let env_remove = prepare_env(&mut process_env);
+    let mut args = extra.to_vec();
+    args.extend(
+        [
             "-p",
             "--input-format",
             "stream-json",
@@ -400,44 +521,20 @@ pub async fn probe(command: &[String], env: &[(String, String)]) -> Result<Value
             "stream-json",
             "--verbose",
             "--strict-mcp-config",
-        ])
-        .envs(process_env)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    hide_console(&mut child);
-    let mut child = child
-        .spawn()
-        .map_err(|e| CoreError::Agent(format!("cannot start {program}: {e}")))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let ask = async {
-        let mut line =
-            wire::control_request("init", json!({ "subtype": "initialize" })).to_string();
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(message) = serde_json::from_str::<Value>(&line)
-                && let Some((id, answer)) = wire::control_answer(&message)
-                && id == "init"
-            {
-                return Ok(answer);
-            }
-        }
-        Err(std::io::Error::other("codebuddy exited before answering"))
-    };
-    let answer = tokio::time::timeout(PROBE_TIMEOUT, ask).await;
-    let _ = child.start_kill();
-    match answer {
-        Ok(Ok(Ok(init))) => Ok(init),
-        Ok(Ok(Err(e))) => Err(CoreError::Agent(e)),
-        Ok(Err(e)) => Err(CoreError::Agent(e.to_string())),
-        Err(_) => Err(CoreError::Agent("codebuddy did not answer".into())),
-    }
+        ]
+        .map(String::from),
+    );
+    let mut answers = crate::stream_json::probe_control(
+        Path::new(program),
+        &args,
+        process_env,
+        env_remove,
+        &[("init", json!({ "subtype": "initialize" }))],
+        PROBE_TIMEOUT,
+        "codebuddy",
+    )
+    .await?;
+    Ok(answers.pop().unwrap_or(Value::Null))
 }
 
 /// The folder CodeBuddy files a working directory's sessions under: the path with its
@@ -527,7 +624,7 @@ mod tests {
             Cli::at(vec!["my-cbc".into()]),
             vec!["hy3".into()],
         );
-        assert_eq!(configured.kind(), DriverKind::CodebuddyNative);
+        assert_eq!(configured.kind(), DriverKind::CODEBUDDY_NATIVE);
         assert_eq!(configured.name(), "codebuddy");
         assert_eq!(configured.models(), ["hy3"]);
         assert!(configured.missing.is_none());
@@ -689,5 +786,36 @@ mod tests {
             fork_transcript("s1", "f2", Some("nope"), cwd, &env),
             Err(CoreError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn codebuddy_withholds_enclosing_session_and_selects_site_api_host() {
+        for key in [
+            "CODEBUDDY_MCP_CONFIG",
+            "CODEBUDDY_SESSION_ID",
+            "CODEBUDDY_HOST",
+            "CODEBUDDY_SERVICE_PROXY_URL",
+            "codebuddy_force_lite_wb_bundle",
+        ] {
+            assert!(withholds(key), "{key}");
+        }
+        for key in [
+            "CODEBUDDY_API_KEY",
+            "CODEBUDDY_INTERNET_ENVIRONMENT",
+            "HTTPS_PROXY",
+        ] {
+            assert!(!withholds(key), "{key}");
+        }
+        for (region, host) in [
+            ("internal", "www.workbuddy.cn"),
+            ("external", "www.codebuddy.ai"),
+            ("", "www.codebuddy.ai"),
+        ] {
+            let env = vec![
+                ("ANTHROPIC_BASE_URL".into(), String::new()),
+                ("CODEBUDDY_INTERNET_ENVIRONMENT".into(), region.into()),
+            ];
+            assert_eq!(api_host(&env), host);
+        }
     }
 }

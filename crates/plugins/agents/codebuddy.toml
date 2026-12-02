@@ -10,6 +10,7 @@
 # credentials from the WorkBuddy app that launches it, so on its own it waits forever.
 
 name = "codebuddy"
+display_name = "CodeBuddy"
 driver = "codebuddy-native"
 # The upstream series the driver was checked against (docs/DESIGN.md §9.4); outside them the
 # CLI still runs, marked unverified. No `min_version`: the standalone CLI has always spoken
@@ -53,3 +54,24 @@ requires = ["npm"]
 # https://www.npmjs.com/package/@tencent-ai/codebuddy-code
 run = ["npm", "install", "-g", "@tencent-ai/codebuddy-code"]
 upgrade = ["npm", "install", "-g", "@tencent-ai/codebuddy-code@latest"]
+
+[rules]
+files = ["AGENTS.md"]
+requires_project_setting_source = true
+shadowed_by = ["CODEBUDDY.md", "CODEBUDDY.mdc"]
+
+[settings_control]
+label = "读取 CodeBuddy 设置（hooks、权限等；它不读 CLAUDE.md，项目规则总由 CrossAgents 注入）"
+allow_hooks = true
+
+[[settings_control.presets]]
+value = "default"
+label = "项目与本地（缺省）：仓库里 CodeBuddy 自己的设置"
+
+[[settings_control.presets]]
+value = "user,project,local"
+label = "全部：再加本机 ~/.codebuddy 的个人设置与 hooks"
+
+[[settings_control.presets]]
+value = ""
+label = "都不读：只用 CrossAgents 注入的项目规则（最可控）"

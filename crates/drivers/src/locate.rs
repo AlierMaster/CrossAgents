@@ -167,6 +167,8 @@ pub struct Install {
     pub label: Option<String>,
     /// How to install it, in the order to try them: the first one this machine can use wins.
     pub methods: Vec<InstallMethod>,
+    /// Deprecation notices keyed by `installed_via` method id (e.g. `npm = "..."`).
+    pub deprecated_via: BTreeMap<String, String>,
 }
 
 impl Install {
@@ -177,6 +179,7 @@ impl Install {
             && self.notes.is_none()
             && self.label.is_none()
             && self.methods.is_empty()
+            && self.deprecated_via.is_empty()
     }
 
     /// What `other` says wins; what it leaves out stays.
@@ -194,6 +197,9 @@ impl Install {
         }
         if !other.methods.is_empty() {
             self.methods = other.methods.clone();
+        }
+        for (via, notice) in &other.deprecated_via {
+            self.deprecated_via.insert(via.clone(), notice.clone());
         }
     }
 

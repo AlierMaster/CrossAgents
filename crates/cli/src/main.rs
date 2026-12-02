@@ -81,12 +81,25 @@ pub enum Command {
     /// Run one agent process so it outlives the hub (started by the hub).
     #[command(hide = true)]
     RuntimeHost(RuntimeHostArgs),
-    /// Sign in to Gemini CLI through its ACP channel (started by the hub).
+    /// Run a vendor's interactive login helper (started by the hub).
+    #[command(hide = true)]
+    VendorLogin(VendorLoginArgs),
+    /// Compatibility alias for `vendor-login --vendor gemini` (older hubs).
     #[command(hide = true)]
     GeminiLogin(GeminiLoginArgs),
-    /// Sign in to Antigravity CLI through its login page (started by the hub).
+    /// Compatibility alias for `vendor-login --vendor antigravity` (older hubs).
     #[command(hide = true)]
     AgyLogin(AgyLoginArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct VendorLoginArgs {
+    /// Registered vendor id (e.g. `gemini`, `antigravity`).
+    #[arg(long)]
+    pub vendor: String,
+    /// Vendor-specific helper arguments forwarded verbatim.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]

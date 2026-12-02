@@ -9,7 +9,7 @@ import type { PluginInfo } from "@bindings/PluginInfo";
 import type { Key } from "./i18n";
 import { groupModels, vendorLabel } from "./models.ts";
 import { modelDisplay } from "./modelDisplay.ts";
-import { cursorMode } from "./reasoning.ts";
+import { cursorMode, isVariantsOnly, reasoningModeOf } from "./reasoning.ts";
 
 /** The lead, when one is known: its plugin decides whose login a new worker uses. */
 export type LeadRef = { plugin?: string; account?: string };
@@ -82,10 +82,16 @@ export function workerModelGroups(plugins: readonly PluginInfo[], accounts: read
  * "Sonnet 5.5", plus the plugin when another plugin offers a model of the same name: the
  * person must be able to tell the two apart rather than have one guessed for them.
  */
-export function workerModelLabel(option: WorkerModelOption, all: readonly WorkerModelOption[], accounts: readonly AccountQuota[] = []): string {
+export function workerModelLabel(
+  option: WorkerModelOption,
+  all: readonly WorkerModelOption[],
+  accounts: readonly AccountQuota[] = [],
+  plugins?: readonly PluginInfo[],
+): string {
   const shared = all.some((o) => o.model === option.model && o.plugin !== option.plugin);
   const label = modelDisplay(option.plugin, option.model, accounts, option.account).label;
-  return shared ? `${label} · ${vendorLabel(option.plugin)}` : label;
+  const pluginInfo = plugins?.find((p) => p.name === option.plugin);
+  return shared ? `${label} · ${vendorLabel(option.plugin, pluginInfo)}` : label;
 }
 
 /** The `<option>` value for a model: the plugin and the model, unambiguous across vendors. */
@@ -126,10 +132,21 @@ export function workerAgentRequest(target: WorkerTarget, cwd: string): CreateAge
 export type ReasoningChoice = { model: string | null; effort: string };
 
 /** A task-specific template preserves the worker's persona/config without changing it. */
-export function reasoningWorkerRequest(template: Agent | CreateAgentRequest, cwd: string, choice: ReasoningChoice): CreateAgentRequest {
+export function reasoningWorkerRequest(
+  template: Agent | CreateAgentRequest,
+  cwd: string,
+  choice: ReasoningChoice,
+  plugin?: Pick<PluginInfo, "reasoning_mode" | "efforts_by_model"> | null,
+): CreateAgentRequest {
   const config = template.config && typeof template.config === "object" && !Array.isArray(template.config) ? { ...template.config } : {};
-  const suffixedAntigravity = template.plugin === "antigravity" && !!choice.model && !!cursorMode(choice.model).effort;
-  if (choice.effort && template.plugin !== "cursor" && !suffixedAntigravity) config.effort = choice.effort;
+  const mode = reasoningModeOf(plugin);
+  const modelEfforts =
+    choice.model && plugin?.efforts_by_model && Object.prototype.hasOwnProperty.call(plugin.efforts_by_model, choice.model)
+      ? plugin.efforts_by_model[choice.model]
+      : undefined;
+  const modelRefusesEffort = modelEfforts !== undefined && modelEfforts.length === 0;
+  const suffixedHybrid = mode === "hybrid" && !!choice.model && !!cursorMode(choice.model).effort;
+  if (choice.effort && !isVariantsOnly(mode) && !suffixedHybrid && !modelRefusesEffort) config.effort = choice.effort;
   else delete config.effort;
   return {
     plugin: template.plugin, driver: template.driver, model: choice.model, role: "worker", cwd, config,

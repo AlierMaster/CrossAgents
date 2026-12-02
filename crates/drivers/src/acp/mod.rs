@@ -21,11 +21,13 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use self::wire::{method, *};
-use crate::claude_native::wire::Flavor;
 use crate::jsonrpc::{RpcError, RpcHandler, RpcPeer};
 use crate::process::resolve_program;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Optional validator invoked on the effective command before an ACP subprocess launches.
+pub type CommandValidator = Arc<dyn Fn(&[String]) -> Result<(), CoreError> + Send + Sync>;
 
 /// A Profile whose agent speaks ACP.
 pub struct AcpDriver {
@@ -34,6 +36,7 @@ pub struct AcpDriver {
     models: Vec<String>,
     /// Environment variable that receives the session's model, e.g. `ANTHROPIC_MODEL`.
     model_env: Option<String>,
+    command_validator: Option<CommandValidator>,
 }
 
 impl AcpDriver {
@@ -48,7 +51,14 @@ impl AcpDriver {
             command,
             models,
             model_env,
+            command_validator: None,
         }
+    }
+
+    /// Attaches a vendor-specific command validator checked before launching an ACP session.
+    pub fn with_command_validator(mut self, validator: CommandValidator) -> Self {
+        self.command_validator = Some(validator);
+        self
     }
 
     pub fn command(&self) -> &[String] {
@@ -63,7 +73,7 @@ impl Driver for AcpDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::AcpGeneric
+        DriverKind::ACP_GENERIC
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -85,8 +95,8 @@ impl Driver for AcpDriver {
 
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
         let command = spec.command.as_deref().unwrap_or(&self.command);
-        if self.name == "qoder" {
-            crate::qoder_native::validate_command(Flavor::Qoder, command)?;
+        if let Some(validate) = &self.command_validator {
+            validate(command)?;
         }
         let mut launch = AcpLaunch::from_command(command, spec.agent.cwd.clone())?;
         if let (Some(var), Some(model)) = (&self.model_env, &spec.agent.model) {

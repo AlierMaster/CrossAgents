@@ -1070,6 +1070,7 @@ dependencies = [
  "crossagents-node-proto",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -1114,6 +1115,8 @@ dependencies = [
  "chrono",
  "crossagents-core",
  "crossagents-drivers",
+ "crossagents-node",
+ "dunce",
  "reqwest",
  "serde",
  "serde_json",

@@ -27,6 +27,8 @@ import sensenova from "@lobehub/icons-static-svg/icons/sensenova-color.svg";
 import skywork from "@lobehub/icons-static-svg/icons/skywork-color.svg";
 import longcat from "@lobehub/icons-static-svg/icons/longcat-color.svg";
 
+import type { PluginInfo } from "@bindings/PluginInfo";
+
 /** `mono`: a one-colour mark drawn in `currentColor`, which an image cannot inherit, so it is shown as a mask. */
 export type BrandIcon = { src: string; mono?: boolean };
 
@@ -67,3 +69,19 @@ export const VENDOR_ICONS: Record<string, BrandIcon> = {
   qoder: { src: qoder },
   "qoder-cn": { src: qoder },
 };
+
+/** Resolves a vendor icon key and asset, preferring `PluginInfo.icon` over `name`. */
+export function vendorIcon(
+  pluginOrMeta: string | Pick<PluginInfo, "name" | "icon">,
+  iconOverride?: string,
+): { key: string; icon: BrandIcon } | undefined {
+  const raw =
+    typeof pluginOrMeta === "string"
+      ? (iconOverride || pluginOrMeta)
+      : (iconOverride || pluginOrMeta.icon || pluginOrMeta.name);
+  const key = raw.trim().toLowerCase();
+  if (!key) return undefined;
+  if (VENDOR_ICONS[key]) return { key, icon: VENDOR_ICONS[key] };
+  const prefix = Object.keys(VENDOR_ICONS).find((k) => key.startsWith(`${k}-`) || key.startsWith(`${k}_`));
+  return prefix ? { key: prefix, icon: VENDOR_ICONS[prefix] } : undefined;
+}

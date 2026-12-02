@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crossagents_core::Agent;
+use crossagents_core::{Agent, NativeRulesConfig};
 
 /// Bytes of a rules file put into the instructions.
 const LIMIT: usize = 64 * 1024;
@@ -12,10 +12,20 @@ const LIMIT: usize = 64 * 1024;
 const FILES: [&str; 3] = ["CROSSAGENTS.md", "AGENTS.md", "CLAUDE.md"];
 
 /// The rules for `agent`, as a section of its opening instructions, or `None` when there
-/// are none or it reads them itself.
+/// are none or it reads them itself according to its built-in plugin description.
 pub fn for_agent(agent: &Agent) -> Option<String> {
+    let rules = crossagents_plugins::builtin::config(&agent.plugin).map(|c| &c.rules);
+    for_agent_with_rules(agent, rules)
+}
+
+/// The rules for `agent`, evaluated against its plugin's [`NativeRulesConfig`], or `None`
+/// when there are none or its CLI reads that file natively.
+pub fn for_agent_with_rules(
+    agent: &Agent,
+    rules: Option<&NativeRulesConfig>,
+) -> Option<String> {
     let (path, name) = find(&agent.cwd)?;
-    if reads_itself(agent, &path, name) {
+    if reads_itself(agent, &path, name, rules) {
         return None;
     }
     let mut text = std::fs::read_to_string(&path).ok()?;
@@ -69,29 +79,30 @@ fn project_settings_enabled(agent: &Agent) -> bool {
         .is_none_or(|s| s.split(',').any(|p| p.trim() == "project"))
 }
 
-/// Whether the agent's own CLI already loads `file` at `path`.
-fn reads_itself(agent: &Agent, path: &Path, file: &str) -> bool {
-    match file {
-        // Codex, With, Antigravity (`agy`), and Cursor (`agent`) load `AGENTS.md` natively.
-        // Qoder (`qodercli`) loads `AGENTS.md` when project settings are enabled.
-        // CodeBuddy loads `CODEBUDDY.md`/`.mdc` before `AGENTS.md` in each directory (stopping at
-        // the first match), when project settings are enabled.
-        // Gemini CLI defaults to `GEMINI.md` only and Claude Code reads `CLAUDE.md`, so both
-        // still need `AGENTS.md` injected by the hub.
-        "AGENTS.md" => match agent.plugin.as_str() {
-            "codex" | "with" | "antigravity" | "cursor" => true,
-            "qoder" | "qoder-cn" => project_settings_enabled(agent),
-            "codebuddy" => {
-                project_settings_enabled(agent)
-                    && path.parent().is_none_or(|dir| {
-                        !dir.join("CODEBUDDY.md").is_file() && !dir.join("CODEBUDDY.mdc").is_file()
-                    })
-            }
-            _ => false,
-        },
-        "CLAUDE.md" => agent.plugin == "claude" && project_settings_enabled(agent),
-        _ => false,
+/// Whether the agent's own CLI already loads `file` at `path` according to `rules`.
+fn reads_itself(
+    agent: &Agent,
+    path: &Path,
+    file: &str,
+    rules: Option<&NativeRulesConfig>,
+) -> bool {
+    let Some(rules) = rules else {
+        return false;
+    };
+    if !rules.files.iter().any(|f| f == file) {
+        return false;
     }
+    if rules.requires_project_setting_source && !project_settings_enabled(agent) {
+        return false;
+    }
+    if !rules.shadowed_by.is_empty()
+        && path
+            .parent()
+            .is_some_and(|dir| rules.shadowed_by.iter().any(|s| dir.join(s).is_file()))
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -199,5 +210,34 @@ mod tests {
             for_agent(&agent("codex", elsewhere.path(), json!({}))),
             None
         );
+    }
+
+    #[test]
+    fn custom_plugin_rules_respect_setting_sources_and_shadowing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join("AGENTS.md"), "Custom rules.").unwrap();
+
+        let rules = NativeRulesConfig {
+            files: vec!["AGENTS.md".into()],
+            requires_project_setting_source: true,
+            shadowed_by: vec!["SHADOW.md".into()],
+        };
+        assert_eq!(
+            for_agent_with_rules(&agent("custom", repo.path(), json!({})), Some(&rules)),
+            None
+        );
+        assert!(
+            for_agent_with_rules(
+                &agent("custom", repo.path(), json!({ "setting_sources": "user" })),
+                Some(&rules)
+            )
+            .is_some()
+        );
+        std::fs::write(repo.path().join("SHADOW.md"), "Shadow.").unwrap();
+        assert!(
+            for_agent_with_rules(&agent("custom", repo.path(), json!({})), Some(&rules)).is_some()
+        );
+        assert!(for_agent_with_rules(&agent("custom", repo.path(), json!({})), None).is_some());
     }
 }

@@ -67,7 +67,7 @@ import { exportLessons, lessonMatches, type Lesson, type RunIssue } from "../les
 import { effortOf } from "../lib/models";
 import { applyEvent } from "../session";
 import { FEATURES, operationOf } from "../lib/features";
-import { capabilitiesOf, contextParts, driverOf, HUB_MACHINE, tailscaleSample, transcript, uid } from "./fixtures";
+import { capabilitiesOf, contextParts, driverOf, HUB_MACHINE, providerMetaFor, tailscaleSample, transcript, uid } from "./fixtures";
 import { mockContent, mockResolve, mockSearch, mockStatus, mockTree } from "./files.mock";
 import { mockGit } from "./git.mock";
 import { createMockConnection, type MockConnection, type MockConnectionOptions } from "./mockConnection";
@@ -217,6 +217,7 @@ export type Payload = DistributiveOmit<HubEvent, "seq" | "id" | "ts" | "schema">
 export type Step = { at: number; event?: Payload; act?: (s: MockState, bridge: MockBridge) => void };
 
 export function emptyState(): MockState {
+  const providers = ["claude", "codex", "codebuddy", "cursor", "gemini"];
   return {
     agents: [],
     runs: [],
@@ -228,7 +229,7 @@ export function emptyState(): MockState {
     traces: new Map(),
     questions: [],
     notes: [],
-    quota: { accounts: [], providers: ["claude", "codex", "codebuddy", "cursor", "gemini"] },
+    quota: { accounts: [], providers, provider_meta: providerMetaFor(providers) },
     usage: {},
     plugins: [],
   };
@@ -1092,7 +1093,12 @@ export class MockBridge implements CrossAgentsBridge {
         const a = this.agent(decodeURIComponent(m[1]));
         return json(200, { jobs: a ? (s.jobs ?? []).filter((j) => j.agent_id === a.id) : [] });
       }
-      if (p === "/v1/quota") return json(200, s.quota);
+      if (p === "/v1/quota") {
+        return json(200, {
+          ...s.quota,
+          provider_meta: { ...providerMetaFor(s.quota.providers), ...s.quota.provider_meta },
+        });
+      }
       if (p === "/v1/devices") return json(200, { devices: s.devices ?? [] });
       if (p === "/v1/link") return json(200, this.linkStatus());
       if (p === "/v1/accounts/import") return json(200, { candidates: importCandidates() });

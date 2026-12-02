@@ -62,10 +62,15 @@ pub enum ToHub {
         #[serde(default)]
         epoch: String,
         protocol: ProtocolVersion,
+        #[serde(default)]
         capabilities: Vec<String>,
+        #[serde(default)]
         node_version: String,
+        #[serde(default)]
         os: String,
+        #[serde(default)]
         hostname: String,
+        #[serde(default)]
         plugins: Vec<PluginSnapshot>,
     },
     /// The result of a [`ToNode::Call`].

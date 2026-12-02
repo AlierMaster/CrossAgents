@@ -531,6 +531,7 @@ export function StatusView({
                   )
                 : item.status.rate_limits.map((w) => ({ group: null, w, reached: item.status.limit_reached }));
             const plan = planLabel(item.status.plan);
+            const providerMeta = quota.provider_meta?.[item.account.provider];
 
             return (
               <div key={item.account.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
@@ -543,7 +544,7 @@ export function StatusView({
                       {item.account.label || item.account.id}
                     </div>
                     <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                      {vendorName(item.account.provider)}
+                      {vendorName(item.account.provider, providerMeta)}
                       {plan ? ` · ${plan}` : ""}
                       {item.status.email ? ` · ${item.status.email}` : ""}
                     </div>

@@ -8,7 +8,7 @@ import type { QuotaResponse } from "@bindings/QuotaResponse";
 import type { UsageGroup } from "@bindings/UsageGroup";
 import type { UsageResponse } from "@bindings/UsageResponse";
 import { emptyState, type MockState } from "../dev/MockBridge";
-import { ago, team } from "../dev/fixtures";
+import { ago, providerMetaFor, team } from "../dev/fixtures";
 import { plugins } from "./Agents.mock";
 
 const HOUR = 3600;
@@ -47,8 +47,10 @@ function account(
 }
 
 export function quota(): QuotaResponse {
+  const providers = ["claude", "codex", "codebuddy", "cursor"];
   return {
-    providers: ["claude", "codex", "codebuddy", "cursor"],
+    providers,
+    provider_meta: providerMetaFor(providers),
     accounts: [
       account(
         "claude-max",

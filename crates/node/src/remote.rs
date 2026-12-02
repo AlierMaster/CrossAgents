@@ -19,10 +19,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crossagents_core::{
     AgentCommand, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind,
-    DriverSession, PermissionDecision, PermissionHandler, Prompt, SessionEvent, SessionSpec,
-    TurnOutcome,
+    DriverSession, ExitCause, PermissionDecision, PermissionHandler, Prompt, SessionEvent,
+    SessionEventKind, SessionSpec, TurnOutcome,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::protocol::{
     Op, PROTOCOL_V1, PluginSnapshot, ProtocolMismatch, RegisterInfo, SessionInfo, ToHub, ToNode,
@@ -63,6 +63,13 @@ pub trait DriverInfo: Send + Sync {
     async fn cli_status(&self) -> Option<CliStatus> {
         None
     }
+    /// When true, [`RemoteDriver::probe_cli`] follows `Op::ProbeCli` with `Op::CliStatus`
+    /// and delivers the result to [`DriverInfo::on_cli_status`].
+    fn fetch_cli_status_on_probe(&self) -> bool {
+        false
+    }
+    /// Receives the [`CliStatus`] fetched during [`RemoteDriver::probe_cli`].
+    fn on_cli_status(&self, _status: Option<CliStatus>) {}
 }
 
 /// [`DriverInfo`] from a local driver (the built-in node's form).
@@ -124,7 +131,7 @@ impl SnapshotDriverInfo {
             .driver
             .as_deref()
             .and_then(|d| DriverKind::from_str(d).ok())
-            .unwrap_or(DriverKind::AcpGeneric);
+            .unwrap_or(DriverKind::ACP_GENERIC);
         let capabilities = snapshot.capabilities.clone().unwrap_or(Capabilities {
             resume: true,
             interrupt: true,
@@ -146,7 +153,7 @@ impl DriverInfo for SnapshotDriverInfo {
     }
 
     fn kind(&self) -> DriverKind {
-        self.kind
+        self.kind.clone()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -197,11 +204,59 @@ struct Route {
     commands: Arc<Mutex<Option<Vec<AgentCommand>>>>,
 }
 
+/// Lifecycle and reconnect behaviour for a [`RemoteNode`].
+#[derive(Debug, Clone)]
+pub struct RemoteNodeOptions {
+    /// When true, disconnecting immediately fails every pending call and sends
+    /// `SessionEventKind::Exited { cause: Crashed }` to every active session. Appropriate for
+    /// local child-process `driver-rpc` adapters that do not replay unacked frames across
+    /// process restarts.
+    pub fail_on_disconnect: bool,
+    /// When true, the background actor does not connect (or spawn a child process) until the
+    /// first call arrives, and does not respawn in the background while idle after exit.
+    pub lazy_connect: bool,
+    /// Initial delay before retrying a failed non-lazy connect.
+    pub reconnect_initial: Duration,
+    /// Maximum backoff delay between failed non-lazy connects.
+    pub reconnect_max: Duration,
+}
+
+impl Default for RemoteNodeOptions {
+    fn default() -> Self {
+        Self {
+            fail_on_disconnect: false,
+            lazy_connect: false,
+            reconnect_initial: RECONNECT_DELAY,
+            reconnect_max: RECONNECT_DELAY,
+        }
+    }
+}
+
+impl RemoteNodeOptions {
+    /// Options tuned for a local out-of-process `driver-rpc` child over stdio: lazy spawn on
+    /// first call/probe, immediate failure + crashed session notice on child exit, and
+    /// exponential backoff without tight respawn loops.
+    pub fn local_process() -> Self {
+        Self {
+            fail_on_disconnect: true,
+            lazy_connect: true,
+            reconnect_initial: Duration::from_millis(200),
+            reconnect_max: Duration::from_secs(10),
+        }
+    }
+}
+
 struct HubShared {
     link: Arc<dyn HubLink>,
+    options: RemoteNodeOptions,
+    wake: Notify,
+    want_connect: std::sync::atomic::AtomicUsize,
     writer: Mutex<Option<mpsc::UnboundedSender<OutFrame>>>,
     ever_connected: AtomicBool,
     negotiating: AtomicBool,
+    /// Bumped whenever a connect/register attempt fails or a `fail_on_disconnect` link drops.
+    connect_gen: AtomicU64,
+    last_error: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, Route>>,
     /// Events for a handle whose `open`/`fork` has not returned yet.
@@ -217,6 +272,37 @@ struct HubShared {
 impl HubShared {
     fn writer(&self) -> Option<mpsc::UnboundedSender<OutFrame>> {
         self.writer.lock().expect("writer lock poisoned").clone()
+    }
+
+    fn record_error(&self, message: String) {
+        *self.last_error.lock().expect("last_error lock poisoned") = Some(message);
+        self.connect_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fail_all_on_disconnect(&self, message: &str) {
+        let pending = std::mem::take(&mut *self.pending.lock().expect("pending lock poisoned"));
+        for (_, item) in pending {
+            let _ = item.answer.send(WireResult::Err {
+                error: WireError::Agent {
+                    message: message.to_owned(),
+                },
+            });
+        }
+        let sessions = std::mem::take(&mut *self.sessions.lock().expect("sessions lock poisoned"));
+        for (_, route) in sessions {
+            let _ = route.events.send(
+                SessionEventKind::Exited {
+                    cause: Some(ExitCause::Crashed),
+                    code: None,
+                    message: message.to_owned(),
+                }
+                .into(),
+            );
+        }
+        self.unrouted
+            .lock()
+            .expect("unrouted lock poisoned")
+            .clear();
     }
 
     fn send(&self, frame: ToNode) {
@@ -243,10 +329,43 @@ impl HubShared {
         }
     }
 
-    /// A writer for a call, or "offline" at once once the link has been up before.
+    /// A writer for a call, or "offline" at once once a non-lazy link has been up before.
     async fn writer_for_call(&self) -> Result<mpsc::UnboundedSender<OutFrame>, CoreError> {
         if let Some(writer) = self.writer() {
             return Ok(writer);
+        }
+        if self.options.lazy_connect {
+            struct WantGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for WantGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.want_connect.fetch_add(1, Ordering::SeqCst);
+            let _guard = WantGuard(&self.want_connect);
+            let before_gen = self.connect_gen.load(Ordering::SeqCst);
+            self.wake.notify_one();
+            let deadline = tokio::time::Instant::now() + INITIAL_CONNECT_TIMEOUT;
+            loop {
+                tokio::time::sleep(RECONNECT_DELAY).await;
+                if let Some(writer) = self.writer() {
+                    return Ok(writer);
+                }
+                if self.connect_gen.load(Ordering::SeqCst) != before_gen
+                    && !self.negotiating.load(Ordering::SeqCst)
+                {
+                    let msg = self
+                        .last_error
+                        .lock()
+                        .expect("last_error lock poisoned")
+                        .clone()
+                        .unwrap_or_else(|| OFFLINE.to_owned());
+                    return Err(CoreError::Agent(msg));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(offline());
+                }
+            }
         }
         if self.ever_connected.load(Ordering::SeqCst) && !self.negotiating.load(Ordering::SeqCst) {
             return self.writer().ok_or_else(offline);
@@ -378,9 +497,16 @@ impl HubShared {
 }
 
 async fn run(shared: Arc<HubShared>) {
+    let mut backoff = shared.options.reconnect_initial;
     loop {
+        if shared.options.lazy_connect {
+            while shared.want_connect.load(Ordering::SeqCst) == 0 {
+                shared.wake.notified().await;
+            }
+        }
         match shared.link.connect().await {
             Ok(conn) => {
+                backoff = shared.options.reconnect_initial;
                 shared.negotiating.store(true, Ordering::SeqCst);
                 let (writer, frames) = mpsc::unbounded_channel();
                 tokio::spawn(write_loop(shared.clone(), conn.clone(), frames));
@@ -413,11 +539,35 @@ async fn run(shared: Arc<HubShared>) {
                     }
                 }
                 // The connection is gone; frames that never made it fail their calls, and
-                // calls already written wait for the node's replay after the next connect.
+                // calls already written wait for the node's replay after the next connect
+                // (unless `fail_on_disconnect` is enabled for a local child process).
                 *shared.writer.lock().expect("writer lock poisoned") = None;
                 shared.negotiating.store(false, Ordering::SeqCst);
+                if shared.options.fail_on_disconnect || !accepted {
+                    let message = conn.last_error().unwrap_or_else(|| {
+                        if accepted {
+                            "driver-rpc process exited unexpectedly".to_owned()
+                        } else {
+                            "driver-rpc process exited before registering".to_owned()
+                        }
+                    });
+                    shared.record_error(message.clone());
+                    if shared.options.fail_on_disconnect {
+                        shared.fail_all_on_disconnect(&message);
+                    }
+                }
+                if !shared.options.lazy_connect && shared.options.fail_on_disconnect {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(shared.options.reconnect_max);
+                }
             }
-            Err(_) => tokio::time::sleep(RECONNECT_DELAY).await,
+            Err(err) => {
+                shared.record_error(err.0);
+                if !shared.options.lazy_connect {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(shared.options.reconnect_max);
+                }
+            }
         }
     }
 }
@@ -569,12 +719,21 @@ pub struct RemoteNode {
 
 impl RemoteNode {
     pub fn new(link: Arc<dyn HubLink>) -> Self {
+        Self::with_options(link, RemoteNodeOptions::default())
+    }
+
+    pub fn with_options(link: Arc<dyn HubLink>, options: RemoteNodeOptions) -> Self {
         let (register_tx, _) = watch::channel(None);
         let shared = Arc::new(HubShared {
             link,
+            options,
+            wake: Notify::new(),
+            want_connect: std::sync::atomic::AtomicUsize::new(0),
             writer: Mutex::new(None),
             ever_connected: AtomicBool::new(false),
             negotiating: AtomicBool::new(false),
+            connect_gen: AtomicU64::new(0),
+            last_error: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             unrouted: Mutex::new(HashMap::new()),
@@ -781,6 +940,19 @@ impl Driver for RemoteDriver {
                 None,
             )
             .await;
+        if self.info.fetch_cli_status_on_probe()
+            && let Ok(WireReply::CliStatus { status }) = self
+                .call(
+                    Op::CliStatus {
+                        plugin: self.plugin.clone(),
+                        driver: self.driver.clone(),
+                    },
+                    None,
+                )
+                .await
+        {
+            self.info.on_cli_status(status.map(Into::into));
+        }
     }
 
     fn refresh_cli(&self) {

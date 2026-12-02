@@ -9,6 +9,7 @@
 # until it has answered.
 
 name = "with"
+display_name = "With"
 driver = "with-native"
 command = ["with-cli", "acp", "--no-update"]
 # What the driver was checked against (docs/DESIGN.md §9.4): `with-cli chat -o stream-json`
@@ -46,3 +47,6 @@ macos = ["~/background_agent_cli/bin/with-cli", "/opt/homebrew/bin/with-cli", "/
 label = "With CLI"
 hint = "install the With desktop app, which brings with-cli and signs it in"
 docs = "https://with.woa.com"
+
+[rules]
+files = ["AGENTS.md"]

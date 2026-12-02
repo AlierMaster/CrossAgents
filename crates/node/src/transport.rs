@@ -36,6 +36,10 @@ pub trait Transport: Send + Sync {
     async fn send_line(&self, line: String) -> Result<(), TransportError>;
     /// The next line, or `None` once the other end went away.
     async fn recv_line(&self) -> Option<String>;
+    /// Diagnostic error or stderr tail reported when a local process transport closes.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The node's side of a link: hands out one [`Transport`] per accepted connection.

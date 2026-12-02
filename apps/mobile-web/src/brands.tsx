@@ -29,7 +29,7 @@ import spark from "@lobehub/icons-static-svg/icons/spark-color.svg";
 import sensenova from "@lobehub/icons-static-svg/icons/sensenova-color.svg";
 import skywork from "@lobehub/icons-static-svg/icons/skywork-color.svg";
 import longcat from "@lobehub/icons-static-svg/icons/longcat-color.svg";
-import type { Agent, AgentStatus, RateWindow } from "./types";
+import type { Agent, AgentStatus, PluginInfo, RateWindow } from "./types";
 
 type BrandIcon = { src: string; mono?: boolean };
 
@@ -66,6 +66,7 @@ const VENDOR_ICONS: Record<string, BrandIcon> = {
   codex: { src: codex },
   codebuddy: { src: codebuddy },
   qoder: { src: qoder },
+  "qoder-cn": { src: qoder },
 };
 
 const GATEWAY_PREFIX = /^(tokenhub|ext|azure|bedrock|vertex|openrouter)[_-]/;
@@ -101,38 +102,55 @@ const FAMILIES: readonly { key: string; name: string; match: RegExp }[] = [
   { key: "longcat", name: "LongCat", match: /longcat/ },
 ];
 
-export function modelFamily(plugin: string, model: string | null | undefined): { key: string; name: string } | null {
+export type VendorMeta = {
+  display_name?: string | null;
+  icon?: string | null;
+};
+
+export function modelFamily(
+  plugin: string,
+  model: string | null | undefined,
+  defaultFamily?: string | null,
+): { key: string; name: string } | null {
   const id = model ? bareModel(model) : "";
   if (id) return FAMILIES.find((f) => f.match.test(id)) ?? null;
+  if (defaultFamily) {
+    const key = defaultFamily.trim().toLowerCase();
+    const explicit = FAMILIES.find((f) => f.key === key);
+    if (explicit) return explicit;
+  }
   const p = plugin.trim().toLowerCase();
-  if (p.startsWith("claude")) return FAMILIES[0];
-  if (p.startsWith("codex")) return FAMILIES[1];
-  if (p.startsWith("gemini")) return FAMILIES[2];
-  return null;
+  if (!p) return null;
+  return FAMILIES.find((f) => f.match.test(p)) ?? null;
 }
 
-export function vendorOf(plugin: string): string {
-  const p = plugin.toLowerCase();
-  if (p.startsWith("claude")) return "claude";
-  if (p.startsWith("codex")) return "codex";
-  if (p.startsWith("codebuddy")) return "codebuddy";
-  if (p.startsWith("antigravity")) return "antigravity";
-  if (p.startsWith("cursor")) return "cursor";
-  if (p.startsWith("gemini")) return "gemini";
-  if (p.startsWith("qoder")) return "qoder";
-  return "other";
+function resolveVendorIcon(
+  pluginOrMeta: string | Pick<PluginInfo, "name" | "icon">,
+  iconOverride?: string,
+): { key: string; icon: BrandIcon } | undefined {
+  const raw =
+    typeof pluginOrMeta === "string"
+      ? (iconOverride || pluginOrMeta)
+      : (iconOverride || pluginOrMeta.icon || pluginOrMeta.name);
+  const key = raw.trim().toLowerCase();
+  if (!key) return undefined;
+  if (VENDOR_ICONS[key]) return { key, icon: VENDOR_ICONS[key] };
+  const prefix = Object.keys(VENDOR_ICONS).find((k) => key.startsWith(`${k}-`) || key.startsWith(`${k}_`));
+  return prefix ? { key: prefix, icon: VENDOR_ICONS[prefix] } : undefined;
 }
 
-export function vendorName(plugin: string): string {
-  const v = vendorOf(plugin);
-  if (v === "claude") return "Claude";
-  if (v === "codex") return "Codex";
-  if (v === "codebuddy") return "CodeBuddy";
-  if (v === "antigravity") return "Antigravity";
-  if (v === "cursor") return "Cursor";
-  if (v === "gemini") return "Gemini";
-  if (v === "qoder") return "Qoder";
-  return plugin ? plugin[0].toUpperCase() + plugin.slice(1) : plugin;
+export function vendorName(
+  pluginOrMeta: string | Pick<PluginInfo, "name" | "display_name">,
+  meta?: VendorMeta | null,
+): string {
+  const name = typeof pluginOrMeta === "string" ? pluginOrMeta : pluginOrMeta.name;
+  const display = (meta?.display_name ?? (typeof pluginOrMeta === "string" ? undefined : pluginOrMeta.display_name))?.trim();
+  if (display) return display;
+  // Fallback for older hubs that omit `display_name`.
+  const p = name.toLowerCase();
+  if (p === "codebuddy") return "CodeBuddy";
+  if (p === "qoder-cn") return "Qoder CN";
+  return name ? name[0].toUpperCase() + name.slice(1) : name;
 }
 
 /** "claude-opus-4-1" → "Opus 4.1", "gpt-5-codex" → "GPT-5 Codex". */
@@ -272,10 +290,17 @@ function BrandImage({ icon, size, className = "" }: { icon: BrandIcon; size: num
   return <img className={className} src={icon.src} width={size} height={size} alt="" aria-hidden="true" draggable={false} />;
 }
 
-export function VendorMark({ plugin, size = 14 }: { plugin: string; size?: number }) {
-  const vendor = vendorOf(plugin);
-  const icon = VENDOR_ICONS[vendor];
-  if (icon) return <BrandImage icon={icon} size={size} className={`vendor-mark ${vendor}`} />;
+export function VendorMark({
+  plugin,
+  icon,
+  size = 14,
+}: {
+  plugin: string | Pick<PluginInfo, "name" | "icon">;
+  icon?: string;
+  size?: number;
+}) {
+  const resolved = resolveVendorIcon(plugin, icon);
+  if (resolved) return <BrandImage icon={resolved.icon} size={size} className={`vendor-mark ${resolved.key}`} />;
   return (
     <svg className="vendor-mark other" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
       <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
@@ -283,12 +308,24 @@ export function VendorMark({ plugin, size = 14 }: { plugin: string; size?: numbe
   );
 }
 
-export function ModelMark({ plugin, model, size = 14 }: { plugin: string; model?: string | null; size?: number }) {
-  const fam = modelFamily(plugin, model);
-  const icon = fam && MODEL_ICONS[fam.key];
+export function ModelMark({
+  plugin,
+  model,
+  defaultFamily,
+  icon,
+  size = 14,
+}: {
+  plugin: string;
+  model?: string | null;
+  defaultFamily?: string;
+  icon?: string;
+  size?: number;
+}) {
+  const fam = modelFamily(plugin, model, defaultFamily);
+  const famIcon = fam && MODEL_ICONS[fam.key];
   return (
     <span className="model-mark" aria-hidden="true">
-      {icon ? <BrandImage icon={icon} size={size} /> : <VendorMark plugin={plugin} size={size} />}
+      {famIcon ? <BrandImage icon={famIcon} size={size} /> : <VendorMark plugin={plugin} icon={icon} size={size} />}
     </span>
   );
 }

@@ -5,28 +5,11 @@ use std::sync::LazyLock;
 
 use crossagents_drivers::locate::Cli;
 
-use crate::{PluginConfig, manifest};
+use crate::{PluginConfig, vendor::VendorRegistry};
 
 /// In the order `GET /v1/plugins` lists them.
-static BUILTIN: LazyLock<Vec<(String, PluginConfig)>> = LazyLock::new(|| {
-    [
-        ("claude", include_str!("../agents/claude.toml")),
-        ("codex", include_str!("../agents/codex.toml")),
-        ("codebuddy", include_str!("../agents/codebuddy.toml")),
-        ("with", include_str!("../agents/with.toml")),
-        ("cursor", include_str!("../agents/cursor.toml")),
-        ("gemini", include_str!("../agents/gemini.toml")),
-        ("antigravity", include_str!("../agents/antigravity.toml")),
-        ("qoder", include_str!("../agents/qoder.toml")),
-        ("qoder-cn", include_str!("../agents/qoder-cn.toml")),
-    ]
-    .into_iter()
-    .map(|(name, text)| {
-        manifest::parse(text, name)
-            .unwrap_or_else(|err| panic!("built-in agent description {name}.toml: {err}"))
-    })
-    .collect()
-});
+static BUILTIN: LazyLock<Vec<(String, PluginConfig)>> =
+    LazyLock::new(|| VendorRegistry::builtin().manifests());
 
 /// Every built-in description, in the order the API lists them.
 pub fn all() -> &'static [(String, PluginConfig)] {

@@ -21,7 +21,7 @@ async fn project_rules_reach_a_codex_agent() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },

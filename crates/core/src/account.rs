@@ -202,8 +202,9 @@ pub struct Credits {
 }
 
 /// Everything known about an account right now.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct AccountStatus {
     pub logged_in: bool,
     /// e.g. `chatgpt` or `api_key`.
@@ -218,10 +219,8 @@ pub struct AccountStatus {
     pub credits: Option<Credits>,
     /// Every separate limit with its windows (when the vendor has several, e.g. one per
     /// model); `rate_limits` is the main one.
-    #[serde(default)]
     pub limits: Vec<LimitGroup>,
     /// Credits that reset the limits once.
-    #[serde(default)]
     pub reset_credits: Vec<ResetCredit>,
     /// Where the quota figures came from, and when.
     pub source: Option<DataSource>,
@@ -233,6 +232,7 @@ pub struct AccountStatus {
 /// Token counts of one group of sessions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct TokenTotals {
     pub sessions: u32,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
@@ -246,7 +246,6 @@ pub struct TokenTotals {
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub reasoning_output_tokens: u64,
     /// Credits spent, for vendors that bill in credits (CodeBuddy); 0 elsewhere.
-    #[serde(default)]
     pub credits: f64,
 }
 
@@ -276,9 +275,12 @@ pub struct SessionUsage {
     /// The vendor's session id (for ACP agents, the ACP session id).
     pub session_id: String,
     pub started_at: DateTime<Utc>,
+    #[serde(default)]
     pub model: Option<String>,
     /// Who started it, e.g. `crossagents` or the vendor's own CLI.
+    #[serde(default)]
     pub originator: Option<String>,
+    #[serde(default)]
     pub totals: TokenTotals,
     /// Each model call of the session, oldest first, when the vendor's logs time them.
     /// Empty when only the session total is known: a session is then counted on the day it
@@ -294,8 +296,10 @@ pub struct RequestUsage {
     /// When the request was made (UTC; a usage series buckets it by local time).
     pub at: DateTime<Utc>,
     /// The model it asked for, when the log says (a session may switch models mid-way).
+    #[serde(default)]
     pub model: Option<String>,
     /// What it used. `sessions` stays 0: a request is not a session.
+    #[serde(default)]
     pub totals: TokenTotals,
 }
 
@@ -304,8 +308,11 @@ pub struct RequestUsage {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
     pub context_window: Option<u64>,
     /// What a call costs relative to the vendor's base rate, for vendors that bill in
@@ -321,9 +328,11 @@ pub struct ModelInfo {
 }
 
 /// How a login is carried out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginCommand {
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Inherited variables the login tool must not see.
     #[serde(default)]
@@ -340,11 +349,174 @@ pub struct LoginCommand {
     pub opens_browser: bool,
 }
 
+/// One selectable site/endpoint option for a provider (e.g. China vs International).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SiteOption {
+    pub id: String,
+    pub label: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Declarative UI & capability metadata for one [`AccountProvider`], exposed on `GET /v1/quota`
+/// so clients do not hardcode provider names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AccountProviderMeta {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub region: Option<crate::VendorRegion>,
+    #[serde(default = "default_true")]
+    pub supports_new_home: bool,
+    #[serde(default = "default_true")]
+    pub supports_local_home: bool,
+    #[serde(default)]
+    pub supports_copy_import: bool,
+    #[serde(default)]
+    pub local_browser_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub login_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub shared_login_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reset_credit_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub copy_import_hint: Option<String>,
+    #[serde(default)]
+    pub sites: Vec<SiteOption>,
+}
+
+/// Where a machine-wide vendor login lives for one-click copy-import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountImportSource {
+    /// Subdirectory under the user's home directory (e.g. `".codex"`, `".claude"`).
+    pub directory: &'static str,
+    /// Credential file inside `directory` (e.g. `"auth.json"`, `".credentials.json"`).
+    pub file: &'static str,
+    /// Warning shown to the user before copying.
+    pub warning: &'static str,
+}
+
+/// Inputs passed to [`AccountProvider::prepare_account_create`].
+#[derive(Debug, Clone)]
+pub struct AccountCreateInput<'a> {
+    pub id: &'a str,
+    pub provider: &'a str,
+    pub home: Option<&'a str>,
+    pub import_default: bool,
+    pub codebuddy_site: Option<CodebuddySite>,
+}
+
+fn default_provider_display_name(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Vendor-specific rules for interpreting rate-limit windows, limit groups and credits
+/// when judging account health.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuotaPolicy {
+    /// When true, `reached` is derived solely from 100% windows: once every exhausted
+    /// window's `resets_at` has passed, `reached` is cleared even if other non-exhausted
+    /// windows remain active.
+    pub reached_from_windows: bool,
+    /// When true, `credits` represent optional overage rather than the baseline subscription
+    /// and never exhaust account health on their own.
+    pub overage_credits: bool,
+    /// When true, a limit group without an explicit `model` (and `id != "all"`) scopes
+    /// itself by matching `group.id` against alphanumeric segments of the model name.
+    pub group_id_is_model_scope: bool,
+    /// When non-empty, limit groups for specific models only apply when `group.name`
+    /// contains one of these family tokens and the model id starts with that token.
+    pub group_name_families: &'static [&'static str],
+}
+
 /// One vendor's accounts (docs/tasks/M5.md §3).
 #[async_trait]
 pub trait AccountProvider: Send + Sync {
     /// The provider name, matching the plugin it serves (e.g. `codex`).
     fn name(&self) -> &str;
+    /// Declarative UI/capability metadata for clients (`GET /v1/quota`).
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: default_provider_display_name(self.name()),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: self.import_source().is_some(),
+            local_browser_only: self.local_login_host().is_some(),
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: None,
+            copy_import_hint: None,
+            sites: Vec::new(),
+        }
+    }
+    /// Default egress policy when an account and `config.toml` do not set one.
+    fn default_egress_policy(&self) -> EgressPolicy {
+        EgressPolicy::default_for_provider(self.name())
+    }
+    /// Rules for interpreting quota windows, limit groups and credits when judging health.
+    fn quota_policy(&self) -> QuotaPolicy {
+        QuotaPolicy::default()
+    }
+    /// Sibling provider names whose homes/sessions must remain strictly isolated from this
+    /// provider (e.g. `qoder` <-> `qoder-cn`).
+    fn disjoint_providers(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Whether this provider's model list is ordered default-first, so the first non-alias
+    /// entry identifies the account's default model.
+    fn default_model_from_list(&self) -> bool {
+        false
+    }
+    /// Machine-wide login source eligible for one-click copy-import (`GET /v1/accounts/import`).
+    fn import_source(&self) -> Option<AccountImportSource> {
+        None
+    }
+    /// Optional content validation for the copied credential file during import.
+    fn validate_import_file(&self, _bytes: &[u8]) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Validates and prepares an account home path before creation. Runs after basic home
+    /// resolution and before saving the account record.
+    fn prepare_account_create(
+        &self,
+        _req: &AccountCreateInput<'_>,
+        _home: &mut PathBuf,
+        _existing: &[Account],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Validates and adjusts the environment built for a session using this provider.
+    fn validate_agent_env(
+        &self,
+        _agent: &crate::Agent,
+        _env: &mut Vec<(String, String)>,
+        _existing: &[Account],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Extra environment variables applied to an unbound agent of this provider.
+    fn unbound_agent_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// True when binding an agent to a mismatched provider account must always fail in
+    /// `agent_env` as well as on create.
+    fn requires_strict_binding(&self) -> bool {
+        false
+    }
     /// Where a new account's files go if none is given.
     fn default_home(&self) -> Option<PathBuf>;
     /// Login state, plan, quota and credits. Never fails: problems go into `note`.
@@ -360,10 +532,10 @@ pub trait AccountProvider: Send + Sync {
     /// Models this account may use, best first. Empty if unknown.
     async fn models(&self, account: &Account) -> Vec<ModelInfo>;
     /// The command that logs this account in (interactive, usually opens a browser).
-    fn login_command(&self, account: &Account) -> LoginCommand;
+    async fn login_command(&self, account: &Account) -> LoginCommand;
     /// If set, the hub opens this exact HTTPS host on the execution machine. The login
     /// command's output is private and its URL never goes in API responses or events.
-    fn local_login_host(&self) -> Option<&'static str> {
+    fn local_login_host(&self) -> Option<String> {
         None
     }
     /// Verify the credentials after a local browser login tool exits successfully.
@@ -374,14 +546,14 @@ pub trait AccountProvider: Send + Sync {
     /// For a login no command can carry out for the user (it happens inside the vendor's
     /// interactive CLI): what to type in a terminal, step by step. The hub then shows these
     /// instead of running [`Self::login_command`].
-    fn manual_login(&self, _account: &Account) -> Option<Vec<String>> {
+    async fn manual_login(&self, _account: &Account) -> Option<Vec<String>> {
         None
     }
     /// Drops any status kept for this account, so the next [`Self::status`] asks the
     /// vendor (used while a login is being watched).
     fn forget_status(&self, _account: &Account) {}
     /// Environment for an agent process that uses this account.
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)>;
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)>;
 }
 
 /// `zhang@gmail.com` -> `z***@gmail.com`.

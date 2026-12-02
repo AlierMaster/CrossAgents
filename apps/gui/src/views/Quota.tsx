@@ -1,8 +1,10 @@
 // Account quota at a glance, with management and usage history on demand.
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import type { AccountProviderMeta } from "@bindings/AccountProviderMeta";
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { AccountUsageGroup } from "@bindings/AccountUsageGroup";
+import type { CodebuddySite } from "@bindings/CodebuddySite";
 import type { ImportableAccount } from "@bindings/ImportableAccount";
 import type { LoginStarted } from "@bindings/LoginStarted";
 import type { ModelInfo } from "@bindings/ModelInfo";
@@ -85,6 +87,7 @@ export function QuotaSection() {
     [],
   );
   const accounts = quota.data?.accounts ?? [];
+  const providerMeta = quota.data?.provider_meta ?? {};
   const vendors = [...new Set(accounts.map(({ account }) => account.provider))];
   const vendor = vendors.includes(vendorFilter) ? vendorFilter : "all";
   const filtered = accounts.filter((a) => vendor === "all" || a.account.provider === vendor);
@@ -107,9 +110,9 @@ export function QuotaSection() {
         {!adding && <button className="primary" onClick={() => setAdding(true)}>添加账号</button>}
       </div>
       <ErrorBox error={quota.error} />
-      {adding && <AddAccount providers={quota.data?.providers ?? []} onDone={() => (setAdding(false), quota.reload())} />}
+      {adding && <AddAccount providers={quota.data?.providers ?? []} providerMeta={providerMeta} onDone={() => (setAdding(false), quota.reload())} />}
       {quota.data && !accounts.length && !adding && (
-        <p className="muted">还没有账号。登录过 Claude Code、Codex 或 CodeBuddy 的话，hub 启动时会自动把本机登录加进来；也可以手动添加。</p>
+        <p className="muted">还没有账号。已在本机登录过的 CLI 账号会在 hub 启动时自动发现，也可以手动添加。</p>
       )}
       {accounts.length > 0 && (
         <>
@@ -117,7 +120,7 @@ export function QuotaSection() {
             {vendors.length > 1 && (
               <select aria-label="按服务筛选" value={vendor} onChange={(e) => setVendorFilter(e.target.value)}>
                 <option value="all">全部服务</option>
-                {vendors.map((v) => <option key={v} value={v}>{vendorName(v)}</option>)}
+                {vendors.map((v) => <option key={v} value={v}>{vendorName(v, providerMeta[v])}</option>)}
               </select>
             )}
             <select aria-label="按额度状态筛选" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as AccountHealth | "all")}>
@@ -139,6 +142,7 @@ export function QuotaSection() {
                 <AccountRow
                   key={a.account.id}
                   quota={a}
+                  meta={providerMeta[a.account.provider]}
                   color={seriesColor(accounts.indexOf(a))}
                   meterMode={meterMode}
                   open={open === a.account.id}
@@ -149,7 +153,7 @@ export function QuotaSection() {
               ))}
             </div>
           ) : <p className="muted quota-no-match">没有匹配的账号。</p>}
-          <AllUsage accounts={accounts} />
+          <AllUsage accounts={accounts} providerMeta={providerMeta} />
         </>
       )}
     </section>
@@ -198,6 +202,7 @@ function QuotaMeter({ window: w, reached, mode, group }: { window: RateWindow; r
 }
 function AccountRow({
   quota,
+  meta,
   color,
   meterMode,
   open,
@@ -206,6 +211,7 @@ function AccountRow({
   onChange,
 }: {
   quota: AccountQuota;
+  meta?: AccountProviderMeta;
   color: string;
   meterMode: MeterMode;
   open: boolean;
@@ -221,13 +227,19 @@ function AccountRow({
   const plugins = usePlugins();
   const connection = useConnectionState();
   // A discovered CLI only means the program is there; whether the account is signed in is
-  // `status`, never `cli.installed` (docs: Qoder CN regions).
-  const cli = plugins.data?.find((p) => p.name === account.provider)?.cli;
+  // `status`, never `cli.installed`.
+  const plugin = plugins.data?.find((p) => p.name === account.provider);
+  const cli = plugin?.cli;
   const cliMissing = !!cli && !cli.installed;
-  const region = vendorRegion(account.provider);
-  // Qoder CN signs in on the hub machine only, and only once its CLI is installed.
-  const cnLocalOnly = region === "china";
-  const remoteCn = cnLocalOnly && connection?.mode === "remote";
+  const providerLabelText = vendorName(account.provider, meta ?? plugin);
+  const region = vendorRegion(meta ?? plugin);
+  // Providers with `local_browser_only` sign in on the hub machine only, and only once the CLI is installed.
+  const localBrowserOnly = meta?.local_browser_only ?? false;
+  const remoteLocalOnly = localBrowserOnly && connection?.mode === "remote";
+  const siteLabel = account.codebuddy_site
+    ? (meta?.sites?.find((s) => s.id === account.codebuddy_site)?.label ??
+        (account.codebuddy_site === "china" ? "国内站" : "国际站"))
+    : undefined;
   const name = account.label || account.id;
   const plan = planLabel(status.plan);
   const credits = status.credits;
@@ -237,7 +249,7 @@ function AccountRow({
   const windows = status.rate_limits;
   const extraGroups = status.limits.slice(1).filter((g) => g.windows.length > 0);
   const hasWindows = windows.length > 0 || extraGroups.length > 0;
-  const cursor = usesVariantReasoning(account.provider);
+  const cursor = usesVariantReasoning(plugin);
   const models = cursor ? byBase(quota.models) : quota.models;
   const egress = egressOf(quota.egress);
   const health = accountHealth(quota);
@@ -254,9 +266,9 @@ function AccountRow({
   // The POST that starts a sign-in, before its answer arrives: a second click must not start
   // another one (the hub would answer `already running`) and steal this row's attempt flag.
   const [starting, setStarting] = useState(false);
-  // A Qoder CN sign-in is already under way for this account (started here, or by the add
+  // A local-browser sign-in is already under way for this account (started here, or by the add
   // form): starting another is refused by the hub, so the button waits instead.
-  const cnSigningIn = cnLocalOnly && (starting || !!login || signingIn);
+  const localSigningIn = localBrowserOnly && (starting || !!login || signingIn);
 
   const wasLoggedIn = useRef(status.logged_in);
   useEffect(() => {
@@ -324,14 +336,14 @@ function AccountRow({
       <div className="account-summary">
         <header className="account-heading">
           <span className="account-vendor" style={{ borderColor: color }}>
-            <VendorMark plugin={account.provider} size={19} />
+            <VendorMark plugin={plugin ?? account.provider} size={19} />
           </span>
           <div className="account-identity">
             <h3 className="account-name" title={name}>{name}</h3>
             <p className="account-meta">
-              {vendorName(account.provider)}
+              {providerLabelText}
               {region && ` · ${regionLabel(region)}`}
-              {account.codebuddy_site && ` · ${account.codebuddy_site === "china" ? "国内站" : "国际站"}`}
+              {siteLabel && ` · ${siteLabel}`}
               {plan && ` · ${plan}`}
             </p>
           </div>
@@ -380,16 +392,16 @@ function AccountRow({
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk || remoteCn || (cnLocalOnly && cliMissing) || cnSigningIn}
+              disabled={!!atRisk || remoteLocalOnly || (localBrowserOnly && cliMissing) || localSigningIn}
               title={
                 atRisk
                   ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
-                  : remoteCn
-                    ? "Qoder CN 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录"
-                    : cnLocalOnly && cliMissing
-                      ? `本机没有找到 ${vendorName(account.provider)} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
-                      : cnSigningIn
-                        ? "Qoder CN 授权正在进行：请在厂商页面上完成，或先取消当前授权"
+                  : remoteLocalOnly
+                    ? `${providerLabelText} 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录`
+                    : localBrowserOnly && cliMissing
+                      ? `本机没有找到 ${providerLabelText} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                      : localSigningIn
+                        ? `${providerLabelText} 授权正在进行：请在厂商页面上完成，或先取消当前授权`
                         : undefined
               }
             >
@@ -424,14 +436,14 @@ function AccountRow({
               <span className="account-alert-hint">确认前不会用这个出口启动会话。在通知里选「允许」，再重新启动就能解开。</span>
             </div>
           )}
-          {remoteCn && (
+          {remoteLocalOnly && (
             <div className="notice">
-              当前是远程连接。Qoder CN 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
+              当前是远程连接。{providerLabelText} 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
             </div>
           )}
-          {cnLocalOnly && !remoteCn && signingIn && !login && (
+          {localBrowserOnly && !remoteLocalOnly && signingIn && !login && (
             <div className="notice">
-              这个账号的 Qoder CN 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
+              这个账号的 {providerLabelText} 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
             </div>
           )}
 
@@ -459,9 +471,9 @@ function AccountRow({
               ) : (
                 <div className="account-login-pending">
                   <span title={login.command}>
-                    {region === "china"
-                      ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权；CrossAgents 不接收密码或令牌。"
-                      : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动变成已登录。"}
+                    {meta?.login_notice
+                      ? `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页。${meta.login_notice}`
+                      : `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页，完成授权后这里会自动变成已登录。`}
                   </span>
                   <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
                     {cancelling ? "正在取消…" : "取消登录"}
@@ -508,7 +520,7 @@ function AccountRow({
               </div>
             </div>
           )}
-          <ResetCredits credits={status.reset_credits} />
+          <ResetCredits credits={status.reset_credits} hint={meta?.reset_credit_hint} />
           {models.length > 0 && (
             <details className="account-models">
               <summary>{models.length} 个可用模型</summary>
@@ -538,13 +550,17 @@ function AccountRow({
 }
 
 /** Every account's tokens per day in one chart, stacked by account in the accounts' colours. */
-function AllUsage({ accounts }: { accounts: AccountQuota[] }) {
+function AllUsage({ accounts, providerMeta }: { accounts: AccountQuota[]; providerMeta: Record<string, AccountProviderMeta> }) {
   const [metric, setMetric] = useState<Metric>("output");
   const ids = accounts.map((a) => a.account.id);
   const usage = useHubData(() => Promise.all(ids.map((id) => api.accountUsage(id, "day"))), [ids.join(",")], (e) => e.type === "agent.usage");
   const metrics = metricsFor(usage.data?.map((u) => u.total) ?? []);
   const m = metrics.find((x) => x.key === metric) ?? metrics[0];
-  const series = accounts.map((a, i) => ({ key: a.account.id, label: `${vendorName(a.account.provider)} · ${a.account.label || a.account.id}`, color: seriesColor(i) }));
+  const series = accounts.map((a, i) => ({
+    key: a.account.id,
+    label: `${vendorName(a.account.provider, providerMeta[a.account.provider])} · ${a.account.label || a.account.id}`,
+    color: seriesColor(i),
+  }));
   const data = usage.data ? dailySeries(usage.data.map((u) => u.rows.map((r) => ({ day: r.key, value: m.of(r.totals) })))) : [];
   const total = usage.data?.reduce((s, u) => s + m.of(u.total), 0) ?? 0;
   return (
@@ -569,7 +585,7 @@ function AllUsage({ accounts }: { accounts: AccountQuota[] }) {
 }
 
 /** "额度重置券 · 3 张可用 · 最早 11月21日 过期", the titles on hover. */
-function ResetCredits({ credits }: { credits: ResetCredit[] }) {
+function ResetCredits({ credits, hint }: { credits: ResetCredit[]; hint?: string }) {
   const available = credits.filter((c) => c.status === "available");
   if (!available.length) return null;
   const soonest = available
@@ -581,7 +597,7 @@ function ResetCredits({ credits }: { credits: ResetCredit[] }) {
     <div className="account-balance" title={available.map((c) => `${c.title}${c.description ? ` — ${c.description}` : ""}`).join("\n")}>
       <div>
         额度重置券
-        <div className="quota-sub">用一张可以把限额清零，在 Codex 里使用</div>
+        <div className="quota-sub">{hint || "用一张可以把限额清零"}</div>
       </div>
       <strong>
         {available.length} 张可用{date ? ` · 最早 ${date.getMonth() + 1}月${date.getDate()}日过期` : ""}
@@ -704,9 +720,17 @@ function TokenUsage({ id }: { id: string }) {
   );
 }
 
-type LoginWait = { id: string; region: "china" | "international" | undefined };
+type LoginWait = { id: string; providerName: string; loginNotice?: string };
 
-function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => void }) {
+function AddAccount({
+  providers,
+  providerMeta,
+  onDone,
+}: {
+  providers: string[];
+  providerMeta: Record<string, AccountProviderMeta>;
+  onDone: () => void;
+}) {
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
   const plugins = usePlugins();
@@ -714,7 +738,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
   const [selectedSource, setSource] = useState<"local" | "new" | "copy">("new");
-  const [site, setSite] = useState<"china" | "international">("china");
+  const [site, setSite] = useState<string>("");
   const [candidates, setCandidates] = useState<ImportableAccount[]>();
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string>();
@@ -731,15 +755,39 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
   const chosen = provider || providers[0] || "";
-  const sharedLogin = chosen === "antigravity";
-  const isQoderCn = chosen === "qoder-cn";
-  // Qoder CN and the international service need separate config directories, so CN is always
-  // its own login; copying a Codex/Claude login into it would be the wrong vendor anyway.
-  const source = sharedLogin ? "local" : isQoderCn ? (selectedSource === "local" ? "local" : "new") : selectedSource;
+  const chosenPlugin = plugins.data?.find((p) => p.name === chosen);
+  const meta = providerMeta[chosen];
+  const chosenLabel = vendorName(chosen, meta ?? chosenPlugin);
+  // Older hubs omit `provider_meta`: fall back to allowing all three sources cleanly.
+  const supportsNew = meta ? meta.supports_new_home : true;
+  const supportsLocal = meta ? meta.supports_local_home : true;
+  const supportsCopy = meta ? meta.supports_copy_import : true;
+  const localBrowserOnly = meta?.local_browser_only ?? false;
+  const sites = meta?.sites ?? [];
+  const activeSite = sites.length > 0 ? (sites.some((s) => s.id === site) ? site : sites[0].id) : null;
+  const source: "local" | "new" | "copy" =
+    selectedSource === "new" && supportsNew
+      ? "new"
+      : selectedSource === "local" && supportsLocal
+        ? "local"
+        : selectedSource === "copy" && supportsCopy
+          ? "copy"
+          : supportsNew
+            ? "new"
+            : supportsLocal
+              ? "local"
+              : "copy";
   const candidate = candidates?.find((c) => c.provider === chosen);
-  const cnCli = plugins.data?.find((p) => p.name === "qoder-cn")?.cli;
-  const cnCliMissing = isQoderCn && !!cnCli && !cnCli.installed;
-  const cnRemote = isQoderCn && isRemote;
+  const cli = chosenPlugin?.cli;
+  const localCliMissing = localBrowserOnly && !!cli && !cli.installed;
+  const localRemote = localBrowserOnly && isRemote;
+  const copyImportProviders = providers
+    .map((p) => ({ id: p, meta: providerMeta[p] }))
+    .filter((x) => x.meta?.supports_copy_import);
+  const copyImportNames = copyImportProviders.map((x) => vendorName(x.id, x.meta)).join(" / ");
+  const copyImportSummary = copyImportProviders
+    .map((x) => x.meta?.copy_import_hint?.trim() || vendorName(x.id, x.meta))
+    .join("、");
 
   // The logins this machine has are only needed once copying is picked.
   useEffect(() => {
@@ -773,7 +821,11 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
         cancelRequested.current = false;
         // A real failure: leave the waiting card and say why, so the detail can retry.
         setWaiting(undefined);
-        setFailed(e.data.message ? `Qoder CN 授权没有完成：${e.data.message}` : "Qoder CN 授权没有完成，请到账号详情重新登录。");
+        setFailed(
+          e.data.message
+            ? `${w.providerName} 授权没有完成：${e.data.message}`
+            : `${w.providerName} 授权没有完成，请到账号详情重新登录。`,
+        );
       }),
     [],
   );
@@ -808,23 +860,28 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
         onDone();
         return;
       }
+      // Backward compatibility: `CreateAccountRequest` carries `codebuddy_site` for CodeBuddy accounts.
+      const codebuddySite: CodebuddySite | null =
+        chosen === "codebuddy" && source === "new" && (activeSite === "china" || activeSite === "international")
+          ? activeSite
+          : null;
       const account = await api.createAccount({
-        codebuddy_site: chosen === "codebuddy" && source === "new" ? site : null,
+        codebuddy_site: codebuddySite,
         id: id.trim(),
         provider: chosen,
         label: label.trim() || null,
         home: null,
         import_default: source === "local",
       });
-      if (chosen === "codebuddy" && source === "new" && account.codebuddy_site !== site) {
+      if (codebuddySite && account.codebuddy_site !== codebuddySite) {
         await api.deleteAccount(account.id);
         throw new Error("当前 hub 不支持独立站点登录；请同时更新 hub 和 GUI。此次未启动登录，刚登记的账号已撤回。");
       }
-      // A fresh login home starts logged out: open the login right away. With the CN CLI
-      // missing there is nothing to start; the account's detail says how to install it.
-      if (source === "new" && !(isQoderCn && cnCliMissing)) {
+      // A fresh login home starts logged out: open the login right away. With a local-browser
+      // CLI missing there is nothing to start; the account's detail says how to install it.
+      if (source === "new" && !(localBrowserOnly && localCliMissing)) {
         // Track this account before asking the hub to start: the finish may beat the answer.
-        const tracked: LoginWait = { id: account.id, region: vendorRegion(chosen) };
+        const tracked: LoginWait = { id: account.id, providerName: chosenLabel, loginNotice: meta?.login_notice };
         waitRef.current = tracked;
         waitDone.current = false;
         cancelRequested.current = false;
@@ -858,9 +915,9 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
     return (
       <div className="card form">
         <div className="notice">
-          {waiting.region === "china"
-            ? "已在 Hub 所在电脑的浏览器打开 Qoder CN 授权页。请用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，在厂商页面上完成授权。完成后这里会自动关闭。"
-            : "已在 Hub 所在电脑的浏览器里打开授权页，完成授权后这里会自动关闭。"}
+          {waiting.loginNotice
+            ? `已在 Hub 所在电脑的浏览器打开 ${waiting.providerName} 授权页。${waiting.loginNotice}完成后这里会自动关闭。`
+            : `已在 Hub 所在电脑的浏览器打开 ${waiting.providerName} 授权页，完成授权后这里会自动关闭。`}
         </div>
         <div className="row">
           <button type="button" className="ghost" onClick={cancelWait} disabled={cancelling}>
@@ -890,7 +947,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
     <form className="card form" onSubmit={submit}>
       {isRemote && (
         <div className="notice">
-          当前处于远程模式：这里管理的是<strong>中心电脑</strong>上的账号（需要 admin 权限）。要使用当前这台电脑本地已登录的 Codex / Claude，连上中心后会自动作为执行节点接入，不需要在这里添加账号。
+          当前处于远程模式：这里管理的是<strong>中心电脑</strong>上的账号（需要 admin 权限）。要使用当前这台电脑本地已登录的 CLI，连上中心后会自动作为执行节点接入，不需要在这里添加账号。
         </div>
       )}
       <div className="row" style={{ alignItems: "flex-start" }}>
@@ -903,7 +960,7 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
             }}
           >
             {providers.map((p) => (
-              <option key={p} value={p}>{providerLabel(p)}</option>
+              <option key={p} value={p}>{providerLabel(p, providerMeta[p])}</option>
             ))}
           </select>
         </Field>
@@ -914,51 +971,52 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
           <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="工作账号" />
         </Field>
       </div>
-      {isQoderCn ? (
-        <div className="choice">
+      <div className="choice">
+        {supportsNew && (
           <label>
-            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（Hub 所在电脑会打开 Qoder CN 授权页）
+            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} />{" "}
+            {localBrowserOnly
+              ? `新的独立登录（Hub 所在电脑会打开 ${chosenLabel} 授权页）`
+              : "新的独立登录（会打开浏览器登录）"}
           </label>
+        )}
+        {supportsLocal && (
           <label>
-            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的 Qoder CN 登录（与本机 CLI 共用）
+            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} />{" "}
+            {localBrowserOnly
+              ? `使用本机已有的 ${chosenLabel} 登录（与本机 CLI 共用）`
+              : "使用本机已有的登录（与本机共用）"}
           </label>
-        </div>
-      ) : (
-        <div className="choice">
-          {!sharedLogin && <label>
-            <input type="radio" checked={source === "new"} onChange={() => setSource("new")} /> 新的独立登录（会打开浏览器登录）
-          </label>}
+        )}
+        {supportsCopy && (
           <label>
-            <input type="radio" checked={source === "local"} onChange={() => setSource("local")} /> 使用本机已有的登录（与本机共用）
+            <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} />{" "}
+            从本机登录复制一份到独立目录
           </label>
-          {!sharedLogin && <label>
-            <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} /> 从本机登录复制一份到独立目录
-          </label>}
-        </div>
-      )}
-      {isQoderCn && (
+        )}
+      </div>
+      {meta?.login_notice && <div className="notice">{meta.login_notice}</div>}
+      {localRemote && (
         <div className="notice">
-          Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。
+          当前是远程连接。{chosenLabel} 授权需要在本机（Hub 所在电脑）的桌面上完成，请到中心电脑上添加；这里只显示中心已有的账号。
         </div>
       )}
-      {cnRemote && (
+      {localCliMissing && (
         <div className="notice">
-          当前是远程连接。Qoder CN 授权需要在本机（Hub 所在电脑）的桌面上完成，请到中心电脑上添加；这里只显示中心已有的账号。
+          本机没有检测到 {chosenLabel} CLI。可以先登记账号，再到「本机的 CLI」安装；装好后在账号详情里点「登录」。
         </div>
       )}
-      {cnCliMissing && (
-        <div className="notice">
-          本机没有检测到 Qoder CN CLI。可以先登记账号，再到「本机的 CLI」安装；装好后在账号详情里点「登录」。
-        </div>
-      )}
-      {sharedLogin && <p className="muted small">Antigravity 的登录保存在系统钥匙串中，与本机 CLI 共用。添加后可点击「登录」或「重新登录」；重新登录会同时切换本机 CLI 使用的账号。</p>}
+      {meta?.shared_login_notice && <p className="muted small">{meta.shared_login_notice}</p>}
       {source === "copy" && (
         <div className="choice">
           {!candidates ? (
-            <p className="muted small">正在查找本机的 Codex 与 Claude 登录…</p>
+            <p className="muted small">
+              {copyImportNames ? `正在查找本机的 ${copyImportNames} 登录…` : "正在查找本机可导入的登录…"}
+            </p>
           ) : !candidate ? (
             <p className="muted small">
-              本机没有找到 {chosen} 的登录。可以导入 Codex（~/.codex/auth.json）与 Claude（~/.claude/.credentials.json）的登录。
+              本机没有找到 {chosenLabel} 的登录。
+              {copyImportSummary ? `支持导入：${copyImportSummary}。` : ""}
             </p>
           ) : (
             <>
@@ -973,18 +1031,19 @@ function AddAccount({ providers, onDone }: { providers: string[]; onDone: () => 
           )}
         </div>
       )}
-      {chosen === "codebuddy" && source === "new" && (
-        <Field label="CodeBuddy 站点">
-          <select value={site} onChange={(e) => setSite(e.target.value as "china" | "international")}>
-            <option value="china">国内站</option>
-            <option value="international">国际站</option>
+      {sites.length > 0 && source === "new" && (
+        <Field label={`${chosenLabel} 站点`}>
+          <select value={activeSite ?? ""} onChange={(e) => setSite(e.target.value)}>
+            {sites.map((s) => (
+              <option key={s.id} value={s.id}>{s.label}</option>
+            ))}
           </select>
-          <span className="muted">两个站点请分别添加账号。登录页中选择相应站点完成登录，之后可分别绑定给队友。</span>
+          <span className="muted">不同站点请分别添加账号。登录页中选择相应站点完成登录，之后可分别绑定给队友。</span>
         </Field>
       )}
       <ErrorBox error={error} />
       <div className="row">
-        <button type="submit" className="primary" disabled={busy || cnRemote || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
+        <button type="submit" className="primary" disabled={busy || localRemote || !id.trim() || !chosen || (source === "copy" && (!candidate || !confirmed))}>
           添加
         </button>
         <button type="button" className="ghost" onClick={onDone}>

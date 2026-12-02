@@ -26,27 +26,88 @@ pub mod claude_account;
 pub mod codebuddy_account;
 pub mod codex_account;
 pub mod cursor_account;
+pub mod external_account;
 pub mod gemini_account;
 pub mod manifest;
 pub mod qoder_account;
+pub mod vendor;
 pub mod version;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use crossagents_core::{CoreError, Driver, DriverKind};
-use crossagents_drivers::acp::AcpDriver;
-use crossagents_drivers::antigravity_native::AntigravityDriver;
-use crossagents_drivers::claude_native::ClaudeNativeDriver;
-use crossagents_drivers::codebuddy_native::CodebuddyNativeDriver;
-use crossagents_drivers::codex_native::CodexNativeDriver;
-use crossagents_drivers::cursor_native::CursorNativeDriver;
-use crossagents_drivers::gemini_native::GeminiNativeDriver;
+use crossagents_core::{
+    CoreError, DeviceOs, Driver, DriverKind, EgressPolicy, NativeRulesConfig, ReasoningMode,
+    SettingsControlMeta, VendorRegion,
+};
 use crossagents_drivers::locate::{Cli, Install, Locator};
-use crossagents_drivers::qoder_native::QoderNativeDriver;
-use crossagents_drivers::with_native::WithNativeDriver;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+pub use external_account::ExternalAccountProvider;
+pub use vendor::{
+    DriverBuildContext, DriverFactory, DriverFactoryRegistry, VendorContext, VendorDescriptor,
+    VendorLoginHelper, VendorRegistry,
+};
+
+/// Configuration for an out-of-process account adapter (`account_adapter = [...]` or
+/// `[account]` in `plugin.toml` / `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AccountAdapterConfig {
+    /// Executable and arguments (run directly without a shell).
+    pub command: Vec<String>,
+    /// Default account home directory for local login discovery (`~` and `%USERPROFILE%` expanded).
+    pub default_home: Option<String>,
+    /// Fast-path environment variable pointing isolated accounts at `account.home` without
+    /// spawning the adapter on every session start.
+    pub home_env: Option<String>,
+    /// Hostname for local-browser login flows (e.g. `"qoder.cn"`).
+    pub local_login_host: Option<String>,
+    /// Per-call timeout in seconds (clamped to `1..=120`, default `30`).
+    pub timeout_secs: Option<u32>,
+    /// Static manual login instructions when interactive login is not automated.
+    pub manual_login: Option<Vec<String>>,
+    /// Supported operations (`status`, `models`, `sessions`, `usage_sessions`, `login_command`,
+    /// `manual_login`, `agent_env`). Empty means all standard ops are supported.
+    pub ops: Vec<String>,
+    /// Default egress policy for accounts of this provider.
+    pub default_egress: Option<EgressPolicy>,
+}
+
+impl AccountAdapterConfig {
+    pub fn timeout(&self) -> Duration {
+        external_account::clamp_timeout(self.timeout_secs)
+    }
+
+    pub fn supports_op(&self, op: &str) -> bool {
+        self.ops.is_empty() || self.ops.iter().any(|candidate| candidate == op)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AccountAdapterField {
+    Command(Vec<String>),
+    Table(AccountAdapterConfig),
+}
+
+pub(crate) fn deserialize_account_adapter<'de, D>(
+    deserializer: D,
+) -> Result<Option<AccountAdapterConfig>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<AccountAdapterField>::deserialize(deserializer)?;
+    Ok(raw.map(|field| match field {
+        AccountAdapterField::Command(command) => AccountAdapterConfig {
+            command,
+            ..Default::default()
+        },
+        AccountAdapterField::Table(config) => config,
+    }))
+}
 
 /// What `CliInfo.described_by` says for one of the built-in descriptions, and for an entry
 /// in `config.toml` (a plugin directory's manifest reports its own path).
@@ -96,6 +157,56 @@ pub struct PluginConfig {
     /// the directory it ran in (docs/tasks/S1.md §3.1).
     #[serde(default)]
     pub move_cwd: Option<bool>,
+    /// Human-readable display name shown in UIs (defaults to the plugin slug when absent).
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Icon identifier (defaults to the plugin slug when absent, e.g. `"qoder"` for `"qoder-cn"`).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Geographic service region (`china` / `international`), when a vendor separates them.
+    #[serde(default)]
+    pub region: Option<VendorRegion>,
+    /// Default model family used when choosing a fallback model for this plugin.
+    #[serde(default)]
+    pub default_model_family: Option<String>,
+    /// How this CLI expresses reasoning / thinking levels (`effort_flag`, `model_variants`, `hybrid`).
+    #[serde(default)]
+    pub reasoning_mode: ReasoningMode,
+    /// Default egress policy for accounts/sessions of this plugin when not explicitly set.
+    #[serde(default)]
+    pub default_egress: Option<EgressPolicy>,
+    /// Treat any reported version as unverified while `verified` is empty.
+    #[serde(default)]
+    pub unverified_when_empty: bool,
+    /// Drivers permitted for this plugin; empty allows any driver supported by its config.
+    #[serde(default)]
+    pub allowed_drivers: Vec<DriverKind>,
+    /// Which project rules files the CLI loads natively so the hub avoids duplicating them.
+    #[serde(default)]
+    pub rules: NativeRulesConfig,
+    /// Extra vendor-specific instructions explaining how to invoke mounted MCP tools.
+    #[serde(default)]
+    pub mcp_tool_instructions: Option<String>,
+    /// Operating systems where interactive permission prompts cannot run and bypass is required.
+    #[serde(default)]
+    pub bypass_only_os: Vec<DeviceOs>,
+    /// Explanation shown when interactive permissions are refused on one of `bypass_only_os`.
+    #[serde(default)]
+    pub bypass_only_reason: Option<String>,
+    /// Declarative UI controls for CLIs supporting configurable setting sources and hooks.
+    #[serde(default)]
+    pub settings_control: Option<SettingsControlMeta>,
+    /// Out-of-process account adapter (`account_adapter = [...]` or `[account]` table).
+    #[serde(
+        default,
+        alias = "account",
+        deserialize_with = "deserialize_account_adapter"
+    )]
+    pub account_adapter: Option<AccountAdapterConfig>,
+    /// Directory owning this plugin's manifest (or its sealed approved snapshot), used as
+    /// working directory for relative script paths in `account_adapter` and `driver-rpc`.
+    #[serde(skip)]
+    pub plugin_dir: Option<PathBuf>,
     /// Where this description came from (`built-in`, a manifest's path, `config.toml`),
     /// filled by [`PluginRegistry`]: what the install confirmation shows.
     #[serde(skip)]
@@ -104,7 +215,7 @@ pub struct PluginConfig {
 
 impl PluginConfig {
     pub fn default_driver(&self) -> DriverKind {
-        self.driver.unwrap_or_default()
+        self.driver.clone().unwrap_or_default()
     }
 
     /// Whether the CLI that reported `version` is older than `min_version`. `false` when
@@ -131,6 +242,24 @@ impl PluginConfig {
         })
     }
 
+    /// Whether the CLI reporting `version` should be treated as unverified, including plugins
+    /// marked `unverified_when_empty` while `verified` has no series yet.
+    pub fn is_unverified(&self, version: Option<&str>) -> bool {
+        (self.unverified_when_empty && self.verified.is_empty() && version.is_some())
+            || self.unverified(version)
+    }
+
+    /// Reason this plugin cannot ask before each action on `os`, if it requires bypass there.
+    pub fn bypass_only_reason_for(&self, os: DeviceOs) -> Option<&str> {
+        if self.bypass_only_os.contains(&os) {
+            Some(self.bypass_only_reason.as_deref().unwrap_or(
+                "This agent cannot ask before each action on this OS; set permission to 自动执行 (bypass)",
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The CLI this entry launches, found once it is first asked for.
     pub fn cli(&self) -> Cli {
         Cli::new(
@@ -141,21 +270,37 @@ impl PluginConfig {
         .with_description(self.described_by.clone())
     }
 
-    /// A built-in adjusted by its `config.toml` entry: launch commands, driver, models and
-    /// effort levels.
-    fn overlay(mut self, over: &PluginConfig) -> Self {
+    /// Whether an external directory plugin defines executable adapters or overrides a built-in
+    /// command and therefore must pass the hub's snapshot approval gate before loading.
+    pub fn requires_trust(&self, overrides_builtin: bool) -> bool {
+        let has_account_adapter = self
+            .account_adapter
+            .as_ref()
+            .is_some_and(|adapter| !adapter.command.is_empty());
+        let is_driver_rpc = self.driver.as_ref().is_some_and(DriverKind::is_driver_rpc);
+        let overrides_exec = overrides_builtin
+            && (!self.command.is_empty() || !self.native_command.is_empty());
+        has_account_adapter || is_driver_rpc || overrides_exec
+    }
+
+    /// A built-in (or plugin directory manifest) adjusted by a higher-precedence entry:
+    /// launch commands, driver, models, effort levels, metadata and external adapters.
+    pub fn overlay(mut self, over: &PluginConfig) -> Self {
         if !over.command.is_empty() {
             self.command = over.command.clone();
             // An ACP command alone means the entry is about ACP, as before drivers existed.
-            if over.native_command.is_empty() {
+            if over.native_command.is_empty() && over.driver.is_none() {
                 self.driver = None;
             }
         }
         if over.driver.is_some() {
-            self.driver = over.driver;
+            self.driver = over.driver.clone();
         }
         if !over.native_command.is_empty() {
             self.native_command = over.native_command.clone();
+        }
+        if over.model_env.is_some() {
+            self.model_env = over.model_env.clone();
         }
         if !over.efforts.is_empty() {
             self.efforts = over.efforts.clone();
@@ -177,6 +322,51 @@ impl PluginConfig {
         }
         if !over.verified.is_empty() {
             self.verified = over.verified.clone();
+        }
+        if over.display_name.is_some() {
+            self.display_name = over.display_name.clone();
+        }
+        if over.icon.is_some() {
+            self.icon = over.icon.clone();
+        }
+        if over.region.is_some() {
+            self.region = over.region;
+        }
+        if over.default_model_family.is_some() {
+            self.default_model_family = over.default_model_family.clone();
+        }
+        if over.reasoning_mode != ReasoningMode::default() {
+            self.reasoning_mode = over.reasoning_mode;
+        }
+        if over.default_egress.is_some() {
+            self.default_egress = over.default_egress;
+        }
+        if over.unverified_when_empty {
+            self.unverified_when_empty = true;
+        }
+        if !over.allowed_drivers.is_empty() {
+            self.allowed_drivers = over.allowed_drivers.clone();
+        }
+        if over.rules != NativeRulesConfig::default() {
+            self.rules = over.rules.clone();
+        }
+        if over.mcp_tool_instructions.is_some() {
+            self.mcp_tool_instructions = over.mcp_tool_instructions.clone();
+        }
+        if !over.bypass_only_os.is_empty() {
+            self.bypass_only_os = over.bypass_only_os.clone();
+        }
+        if over.bypass_only_reason.is_some() {
+            self.bypass_only_reason = over.bypass_only_reason.clone();
+        }
+        if over.settings_control.is_some() {
+            self.settings_control = over.settings_control.clone();
+        }
+        if over.account_adapter.is_some() {
+            self.account_adapter = over.account_adapter.clone();
+        }
+        if over.plugin_dir.is_some() {
+            self.plugin_dir = over.plugin_dir.clone();
         }
         self
     }
@@ -213,88 +403,44 @@ impl Profile {
         }
     }
 
-    fn resolve(&self, kind: DriverKind) -> Result<Resolved, CoreError> {
-        if self.name == "qoder-cn" && kind != DriverKind::QoderNative {
-            return Err(CoreError::Conflict(
-                "the selected driver belongs to a different Qoder plugin".into(),
-            ));
+    fn resolve(
+        &self,
+        kind: &DriverKind,
+        factories: &DriverFactoryRegistry,
+    ) -> Result<Resolved, CoreError> {
+        if !self.config.allowed_drivers.is_empty() && !self.config.allowed_drivers.contains(kind) {
+            return Err(CoreError::Conflict(format!(
+                "driver {kind} is not allowed for plugin {:?}",
+                self.name
+            )));
         }
         let warning = None;
         let mut drivers = self.drivers.lock().expect("driver cache poisoned");
-        if let Some(driver) = drivers.get(&kind) {
+        if let Some(driver) = drivers.get(kind) {
             return Ok(Resolved {
                 driver: driver.clone(),
                 warning,
             });
         }
-        let driver: Arc<dyn Driver> = match kind {
-            DriverKind::AcpGeneric => {
-                if self.config.command.is_empty() {
-                    return Err(CoreError::Unsupported(format!(
-                        "plugin {:?} has no ACP command for the acp-generic driver",
-                        self.name
-                    )));
-                }
-                Arc::new(AcpDriver::new(
-                    &self.name,
-                    self.config.command.clone(),
-                    self.config.models.clone(),
-                    self.config.model_env.clone(),
-                ))
-            }
-            DriverKind::CodexNative => Arc::new(CodexNativeDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::ClaudeNative => Arc::new(ClaudeNativeDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::CodebuddyNative => Arc::new(CodebuddyNativeDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::WithNative => Arc::new(
-                WithNativeDriver::new(&self.name, self.config.cli(), self.config.models.clone())
-                    .pinned(self.pinned_models),
-            ),
-            DriverKind::CursorNative => Arc::new(CursorNativeDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::GeminiNative => Arc::new(GeminiNativeDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::AntigravityNative => Arc::new(AntigravityDriver::new(
-                &self.name,
-                self.config.cli(),
-                self.config.models.clone(),
-            )),
-            DriverKind::QoderNative => {
-                use crossagents_drivers::claude_native::wire::Flavor;
-                let flavor = if self.name == "qoder-cn" {
-                    Flavor::QoderCn
-                } else {
-                    Flavor::Qoder
-                };
-                Arc::new(
-                    QoderNativeDriver::with_flavor(
-                        &self.name,
-                        self.config.cli(),
-                        self.config.models.clone(),
-                        flavor,
-                    )
-                    .pinned(self.pinned_models),
-                )
-            }
+        let Some(factory) = factories.get(kind) else {
+            let names: Vec<String> = factories
+                .kinds()
+                .into_iter()
+                .map(|k| k.as_str().to_owned())
+                .collect();
+            return Err(CoreError::Unsupported(format!(
+                "driver {:?} (registered: {})",
+                kind.as_str(),
+                names.join(", ")
+            )));
         };
-        drivers.insert(kind, driver.clone());
+        let ctx = DriverBuildContext {
+            plugin_name: &self.name,
+            config: &self.config,
+            pinned_models: self.pinned_models,
+        };
+        let driver = factory.build(&ctx)?;
+        drivers.insert(kind.clone(), driver.clone());
         Ok(Resolved { driver, warning })
     }
 }
@@ -307,12 +453,63 @@ pub trait DriverWrap: Send + Sync {
     fn wrap(&self, plugin: &str, kind: DriverKind, local: Arc<dyn Driver>) -> Arc<dyn Driver>;
 }
 
-/// Plugins by name. Cheap to clone; clones share drivers.
-#[derive(Clone, Default)]
+/// Plugins by name. Cheap to clone; clones share drivers and observe [`PluginRegistry::reload`].
+#[derive(Clone)]
 pub struct PluginRegistry {
-    profiles: BTreeMap<String, Arc<Profile>>,
+    profiles: Arc<RwLock<BTreeMap<String, Arc<Profile>>>>,
+    factories: Arc<DriverFactoryRegistry>,
     /// When set, `driver`, `get` and `defaults` return what it wraps; `local_driver` never does.
     wrap: Option<Arc<dyn DriverWrap>>,
+}
+
+impl Default for PluginRegistry {
+    fn default() -> Self {
+        Self {
+            profiles: Arc::new(RwLock::new(BTreeMap::new())),
+            factories: Arc::new(DriverFactoryRegistry::builtin()),
+            wrap: None,
+        }
+    }
+}
+
+fn build_entries(
+    configs: &BTreeMap<String, PluginConfig>,
+    dir_plugins: &[(String, PluginConfig, PathBuf)],
+) -> BTreeMap<String, (PluginConfig, bool)> {
+    let mut entries: BTreeMap<String, (PluginConfig, bool)> = BTreeMap::new();
+    // Layer 1: built-ins.
+    for (name, built_in) in builtin::all() {
+        let mut config = built_in.clone();
+        config.described_by = Some(BUILT_IN_ORIGIN.to_owned());
+        entries.insert((*name).to_owned(), (config, false));
+    }
+    // Layer 2: external plugin directories (`plugins/<name>/plugin.toml`), overlaying built-ins
+    // field by field rather than wiping metadata.
+    for (name, dir_cfg, path) in dir_plugins {
+        let origin = path.display().to_string();
+        let (mut config, pinned) = match entries.remove(name) {
+            Some((base, base_pinned)) => {
+                let pinned = base_pinned || !dir_cfg.models.is_empty();
+                (base.overlay(dir_cfg), pinned)
+            }
+            None => (dir_cfg.clone(), !dir_cfg.models.is_empty()),
+        };
+        config.described_by = Some(origin);
+        entries.insert(name.clone(), (config, pinned));
+    }
+    // Layer 3: `config.toml` entries win field by field over both built-ins and plugin dirs.
+    for (name, over) in configs {
+        let (mut config, pinned) = match entries.remove(name) {
+            Some((base, base_pinned)) => {
+                let pinned = base_pinned || !over.models.is_empty();
+                (base.overlay(over), pinned)
+            }
+            None => (over.clone(), !over.models.is_empty()),
+        };
+        config.described_by = Some(CONFIG_ORIGIN.to_owned());
+        entries.insert(name.clone(), (config, pinned));
+    }
+    entries
 }
 
 impl PluginRegistry {
@@ -323,76 +520,137 @@ impl PluginRegistry {
         self
     }
 
+    /// Registers an additional [`DriverFactory`] (e.g. an out-of-process `driver-rpc` or test
+    /// driver) without modifying `crossagents-core`.
+    pub fn with_driver_factory(mut self, factory: Arc<dyn DriverFactory>) -> Self {
+        let mut factories = (*self.factories).clone();
+        factories.register(factory);
+        self.factories = Arc::new(factories);
+        self
+    }
+
+    /// Whether `driver` is a valid slug with a registered factory in this registry.
+    pub fn has_driver(&self, driver: &str) -> bool {
+        driver
+            .parse::<DriverKind>()
+            .ok()
+            .is_some_and(|kind| self.factories.contains(&kind))
+    }
+
+    /// Every driver id registered in this registry, sorted.
+    pub fn driver_kinds(&self) -> Vec<DriverKind> {
+        self.factories.kinds()
+    }
+
     /// The built-in plugins, adjusted and extended by `config.toml` entries.
     pub fn with_config(configs: &BTreeMap<String, PluginConfig>) -> Self {
-        let mut registry = Self::default();
-        for (name, built_in) in builtin::all() {
-            let mut config = match configs.get(name) {
-                Some(over) => built_in.clone().overlay(over),
-                None => built_in.clone(),
-            };
-            config.described_by = Some(match configs.contains_key(name) {
-                true => CONFIG_ORIGIN.to_owned(),
-                false => BUILT_IN_ORIGIN.to_owned(),
-            });
-            let pinned = configs.get(name).is_some_and(|c| !c.models.is_empty());
-            registry.insert(name, config, pinned);
+        Self::from_sources(configs, &[])
+    }
+
+    /// Built-ins, overlaid by pre-validated plugin directory entries, overlaid by `config.toml`.
+    pub fn from_sources(
+        configs: &BTreeMap<String, PluginConfig>,
+        dir_plugins: &[(String, PluginConfig, PathBuf)],
+    ) -> Self {
+        let entries = build_entries(configs, dir_plugins);
+        let profiles = entries
+            .into_iter()
+            .map(|(name, (config, pinned))| (name.clone(), Arc::new(Profile::new(&name, config, pinned))))
+            .collect();
+        Self {
+            profiles: Arc::new(RwLock::new(profiles)),
+            ..Self::default()
         }
-        for (name, config) in configs {
-            if !registry.profiles.contains_key(name) {
-                let mut config = config.clone();
-                config.described_by = Some(CONFIG_ORIGIN.to_owned());
-                let pinned = !config.models.is_empty();
-                registry.insert(name, config, pinned);
-            }
-        }
-        registry
     }
 
     /// Built-ins, then plugin directories under `plugins_dir`, then `config.toml` entries;
-    /// later sources win. Returns warnings for plugin manifests that were skipped.
+    /// later sources overlay earlier ones field by field. Returns warnings for plugin
+    /// manifests that were skipped.
     pub fn load(
         configs: &BTreeMap<String, PluginConfig>,
         plugins_dir: &Path,
     ) -> (Self, Vec<String>) {
         let (found, warnings) = manifest::load_dir(plugins_dir);
-        let mut registry = Self::with_config(configs);
-        for (name, mut config, path) in found {
-            // Directory plugins replace built-ins unless config.toml says otherwise.
-            if !configs.contains_key(&name) {
-                config.described_by = Some(path.display().to_string());
-                let pinned = !config.models.is_empty();
-                registry.insert(&name, config, pinned);
-            }
-        }
-        (registry, warnings)
+        (Self::from_sources(configs, &found), warnings)
     }
 
-    fn insert(&mut self, name: &str, config: PluginConfig, pinned_models: bool) {
-        self.profiles.insert(
-            name.to_owned(),
-            Arc::new(Profile::new(name, config, pinned_models)),
-        );
+    /// Hot-reloads the registry from updated `config.toml` and approved plugin directory entries.
+    /// Unchanged profiles keep their existing [`Profile`] (and live driver instances); only
+    /// added, removed, or modified plugins are swapped. Returns the sorted list of changed
+    /// plugin names.
+    pub fn reload(
+        &self,
+        configs: &BTreeMap<String, PluginConfig>,
+        dir_plugins: &[(String, PluginConfig, PathBuf)],
+    ) -> Vec<String> {
+        let next = build_entries(configs, dir_plugins);
+        let mut profiles = self
+            .profiles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changed = Vec::new();
+        for existing_name in profiles.keys() {
+            if !next.contains_key(existing_name) {
+                changed.push(existing_name.clone());
+            }
+        }
+        let mut updated = BTreeMap::new();
+        for (name, (config, pinned)) in next {
+            if let Some(existing) = profiles.get(&name)
+                && existing.config == config
+                && existing.pinned_models == pinned
+            {
+                updated.insert(name, existing.clone());
+            } else {
+                changed.push(name.clone());
+                updated.insert(name.clone(), Arc::new(Profile::new(&name, config, pinned)));
+            }
+        }
+        *profiles = updated;
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
+    fn profile(&self, name: &str) -> Option<Arc<Profile>> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.profiles.contains_key(name)
+        self.profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(name)
     }
 
-    pub fn config(&self, name: &str) -> Option<&PluginConfig> {
-        self.profiles.get(name).map(|p| &p.config)
+    pub fn config(&self, name: &str) -> Option<PluginConfig> {
+        self.profile(name).map(|p| p.config.clone())
+    }
+
+    /// Snapshot of every active plugin's resolved [`PluginConfig`], sorted by name.
+    pub fn configs(&self) -> BTreeMap<String, PluginConfig> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(name, profile)| (name.clone(), profile.config.clone()))
+            .collect()
     }
 
     /// Whether the plugin's models were listed by hand (`models` in its `config.toml` entry
     /// or its manifest): then they are what is offered, not what its accounts report.
     pub fn models_pinned(&self, name: &str) -> bool {
-        self.profiles.get(name).is_some_and(|p| p.pinned_models)
+        self.profile(name).is_some_and(|p| p.pinned_models)
     }
 
     /// The driver for an agent of plugin `name`: `driver` if the agent names one, else the
     /// plugin's default.
     pub fn driver(&self, name: &str, driver: Option<&str>) -> Result<Resolved, CoreError> {
-        let profile = self.profiles.get(name).ok_or_else(|| CoreError::NotFound {
+        let profile = self.profile(name).ok_or_else(|| CoreError::NotFound {
             kind: "plugin",
             id: name.to_owned(),
         })?;
@@ -400,7 +658,7 @@ impl PluginRegistry {
             Some(driver) => driver.parse()?,
             None => profile.config.default_driver(),
         };
-        self.serve(profile, kind)
+        self.serve(&profile, kind)
     }
 
     /// The plugin's own driver for an agent of plugin `name` (as [`Self::driver`] picks it),
@@ -410,7 +668,7 @@ impl PluginRegistry {
         name: &str,
         driver: Option<&str>,
     ) -> Result<Arc<dyn Driver>, CoreError> {
-        let profile = self.profiles.get(name).ok_or_else(|| CoreError::NotFound {
+        let profile = self.profile(name).ok_or_else(|| CoreError::NotFound {
             kind: "plugin",
             id: name.to_owned(),
         })?;
@@ -418,18 +676,18 @@ impl PluginRegistry {
             Some(driver) => driver.parse()?,
             None => profile.config.default_driver(),
         };
-        Ok(profile.resolve(kind)?.driver)
+        Ok(profile.resolve(&kind, &self.factories)?.driver)
     }
 
     /// The driver `kind` of `profile` as this registry hands it out.
     fn serve(&self, profile: &Profile, kind: DriverKind) -> Result<Resolved, CoreError> {
-        let local = profile.resolve(kind)?;
+        let local = profile.resolve(&kind, &self.factories)?;
         let Some(wrap) = &self.wrap else {
             return Ok(local);
         };
         let mut served = profile.served.lock().expect("served driver cache poisoned");
         let driver = served
-            .entry(kind)
+            .entry(kind.clone())
             .or_insert_with(|| wrap.wrap(&profile.name, kind, local.driver))
             .clone();
         Ok(Resolved {
@@ -444,15 +702,27 @@ impl PluginRegistry {
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.profiles.keys().cloned().collect()
+        self.profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Every plugin's default driver, in name order (plugins whose driver cannot be built
     /// are skipped).
     pub fn defaults(&self) -> Vec<Arc<dyn Driver>> {
-        self.profiles
+        let snapshot: Vec<Arc<Profile>> = self
+            .profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .filter_map(|p| self.serve(p, p.config.default_driver()).ok())
+            .cloned()
+            .collect();
+        snapshot
+            .into_iter()
+            .filter_map(|p| self.serve(&p, p.config.default_driver()).ok())
             .map(|r| r.driver)
             .collect()
     }
@@ -477,7 +747,7 @@ mod tests {
         assert_eq!(claude.models, ["opus", "sonnet", "haiku"]);
         assert_eq!(claude.efforts, ["low", "medium", "high", "xhigh", "max"]);
         assert_eq!(claude.model_env.as_deref(), Some("ANTHROPIC_MODEL"));
-        assert_eq!(claude.driver, Some(DriverKind::ClaudeNative));
+        assert_eq!(claude.driver, Some(DriverKind::CLAUDE_NATIVE));
         assert!(claude.native_command.is_empty());
 
         let codex = builtin::config("codex").unwrap();
@@ -488,7 +758,7 @@ mod tests {
         assert!(codex.models.is_empty());
         assert_eq!(codex.efforts, ["low", "medium", "high"]);
         assert_eq!(codex.model_env, None);
-        assert_eq!(codex.driver, Some(DriverKind::CodexNative));
+        assert_eq!(codex.driver, Some(DriverKind::CODEX_NATIVE));
         assert!(codex.native_command.is_empty());
 
         let codebuddy = builtin::config("codebuddy").unwrap();
@@ -508,7 +778,7 @@ mod tests {
             codebuddy.efforts,
             ["minimal", "low", "medium", "high", "xhigh", "max"]
         );
-        assert_eq!(codebuddy.driver, Some(DriverKind::CodebuddyNative));
+        assert_eq!(codebuddy.driver, Some(DriverKind::CODEBUDDY_NATIVE));
         assert!(codebuddy.native_command.is_empty());
         // The copy inside WorkBuddy is never looked for.
         assert!(codebuddy.locate.bundled.is_empty());
@@ -638,7 +908,7 @@ mod tests {
     fn drivers_default_to_acp_and_can_be_chosen() {
         let config: PluginConfig = toml::from_str("command = [\"x\"]").unwrap();
         assert_eq!(config.driver, None);
-        assert_eq!(config.default_driver(), DriverKind::AcpGeneric);
+        assert_eq!(config.default_driver(), DriverKind::ACP_GENERIC);
 
         let mut configs = BTreeMap::new();
         configs.insert(
@@ -648,30 +918,30 @@ mod tests {
         let registry = PluginRegistry::with_config(&configs);
         // The built-in keeps its ACP command, so agents can still pick acp-generic.
         let codex = registry.driver("codex", None).unwrap();
-        assert_eq!(codex.driver.kind(), DriverKind::CodexNative);
+        assert_eq!(codex.driver.kind(), DriverKind::CODEX_NATIVE);
         assert!(codex.driver.capabilities().resume);
         let acp = registry.driver("codex", Some("acp-generic")).unwrap();
-        assert_eq!(acp.driver.kind(), DriverKind::AcpGeneric);
+        assert_eq!(acp.driver.kind(), DriverKind::ACP_GENERIC);
         // The same driver instance is handed out each time (it owns the app-server pool).
         let again = registry.driver("codex", Some("codex-native")).unwrap();
         assert!(Arc::ptr_eq(&codex.driver, &again.driver));
 
         // Without config the built-in codex is native; config can move it back to ACP.
         let plain = PluginRegistry::with_config(&BTreeMap::new());
-        assert_eq!(plain.get("codex").unwrap().kind(), DriverKind::CodexNative);
+        assert_eq!(plain.get("codex").unwrap().kind(), DriverKind::CODEX_NATIVE);
         configs.insert(
             "codex".to_owned(),
             toml::from_str::<PluginConfig>("driver = \"acp-generic\"").unwrap(),
         );
         let acp = PluginRegistry::with_config(&configs);
-        assert_eq!(acp.get("codex").unwrap().kind(), DriverKind::AcpGeneric);
+        assert_eq!(acp.get("codex").unwrap().kind(), DriverKind::ACP_GENERIC);
         // So does an entry that only replaces the ACP command.
         configs.insert(
             "codex".to_owned(),
             toml::from_str::<PluginConfig>("command = [\"my-codex-acp\"]").unwrap(),
         );
         let custom = PluginRegistry::with_config(&configs);
-        assert_eq!(custom.get("codex").unwrap().kind(), DriverKind::AcpGeneric);
+        assert_eq!(custom.get("codex").unwrap().kind(), DriverKind::ACP_GENERIC);
     }
 
     #[test]
@@ -679,16 +949,27 @@ mod tests {
         let registry = PluginRegistry::with_config(&BTreeMap::new());
         assert_eq!(
             registry.get("claude").unwrap().kind(),
-            DriverKind::ClaudeNative
+            DriverKind::CLAUDE_NATIVE
         );
         let acp = registry.driver("claude", Some("acp-generic")).unwrap();
-        assert_eq!(acp.driver.kind(), DriverKind::AcpGeneric);
+        assert_eq!(acp.driver.kind(), DriverKind::ACP_GENERIC);
         assert!(acp.warning.is_none());
+        assert!(!registry.has_driver("nope"));
         assert!(matches!(
             registry.driver("claude", Some("nope")),
             Err(CoreError::Unsupported(_))
         ));
-        assert!(toml::from_str::<PluginConfig>("driver = \"nope\"").is_err());
+        // Syntax errors still fail at TOML parse time; valid custom slugs are accepted
+        // at parse time so external/registered drivers can use them.
+        assert!(toml::from_str::<PluginConfig>("driver = \"Bad Name\"").is_err());
+        assert_eq!(
+            toml::from_str::<PluginConfig>("driver = \"custom-native\"")
+                .unwrap()
+                .driver
+                .as_ref()
+                .map(DriverKind::as_str),
+            Some("custom-native")
+        );
     }
 
     #[test]
@@ -728,7 +1009,7 @@ mod tests {
     fn codebuddy_is_built_in_and_runs_on_its_native_driver() {
         let registry = PluginRegistry::with_config(&BTreeMap::new());
         let driver = registry.get("codebuddy").unwrap();
-        assert_eq!(driver.kind(), DriverKind::CodebuddyNative);
+        assert_eq!(driver.kind(), DriverKind::CODEBUDDY_NATIVE);
         // The same protocol as Claude Code: sessions stream, resume, fork and ask.
         let capabilities = driver.capabilities();
         assert!(capabilities.streaming && capabilities.resume && capabilities.fork);
@@ -748,7 +1029,7 @@ mod tests {
     fn with_is_built_in_and_runs_on_its_native_driver() {
         let registry = PluginRegistry::with_config(&BTreeMap::new());
         let driver = registry.get("with").unwrap();
-        assert_eq!(driver.kind(), DriverKind::WithNative);
+        assert_eq!(driver.kind(), DriverKind::WITH_NATIVE);
         let capabilities = driver.capabilities();
         assert!(capabilities.resume && capabilities.set_model && capabilities.mcp);
         assert!(!capabilities.fork && !capabilities.permission_callback);
@@ -757,14 +1038,14 @@ mod tests {
         assert_eq!(config.efforts, ["low", "medium", "high", "xhigh", "max"]);
         // `with-cli acp` stays available as the fallback.
         let acp = registry.driver("with", Some("acp-generic")).unwrap();
-        assert_eq!(acp.driver.kind(), DriverKind::AcpGeneric);
+        assert_eq!(acp.driver.kind(), DriverKind::ACP_GENERIC);
     }
 
     #[test]
     fn cursor_is_built_in_and_keeps_acp_as_a_fallback() {
         let registry = PluginRegistry::with_config(&BTreeMap::new());
         let driver = registry.get("cursor").unwrap();
-        assert_eq!(driver.kind(), DriverKind::CursorNative);
+        assert_eq!(driver.kind(), DriverKind::CURSOR_NATIVE);
         assert!(driver.capabilities().resume && driver.capabilities().mcp);
         // `result.usage` gives the driver per-turn tokens; per-action permissions do not exist.
         assert!(!driver.capabilities().permission_callback && driver.capabilities().usage);
@@ -778,7 +1059,7 @@ mod tests {
                 .unwrap()
                 .driver
                 .kind(),
-            DriverKind::AcpGeneric
+            DriverKind::ACP_GENERIC
         );
     }
 
@@ -786,7 +1067,7 @@ mod tests {
     fn qoder_is_built_in_and_runs_on_its_native_driver() {
         let registry = PluginRegistry::with_config(&BTreeMap::new());
         let driver = registry.get("qoder").unwrap();
-        assert_eq!(driver.kind(), DriverKind::QoderNative);
+        assert_eq!(driver.kind(), DriverKind::QODER_NATIVE);
         let caps = driver.capabilities();
         assert!(
             caps.streaming
@@ -815,7 +1096,7 @@ mod tests {
                 .unwrap()
                 .driver
                 .kind(),
-            DriverKind::AcpGeneric
+            DriverKind::ACP_GENERIC
         );
     }
 
@@ -861,7 +1142,7 @@ mod tests {
         // The node's own calls go through the local form, which is never wrapped, and a
         // clone taken before the wrap hands out the plain drivers.
         let local = wrapped.local_driver("claude", None).unwrap();
-        assert_eq!(local.kind(), DriverKind::ClaudeNative);
+        assert_eq!(local.kind(), DriverKind::CLAUDE_NATIVE);
         assert_eq!(
             counting.0.load(std::sync::atomic::Ordering::SeqCst),
             plugins.names().len()
@@ -871,5 +1152,145 @@ mod tests {
             counting.0.load(std::sync::atomic::Ordering::SeqCst),
             plugins.names().len()
         );
+    }
+
+    #[test]
+    fn built_in_metadata_and_helpers_match_vendor_rules() {
+        let registry = PluginRegistry::with_config(&BTreeMap::new());
+
+        let claude = registry.config("claude").unwrap();
+        assert_eq!(claude.display_name.as_deref(), Some("Claude"));
+        assert_eq!(claude.default_model_family.as_deref(), Some("claude"));
+        assert_eq!(claude.default_egress, Some(EgressPolicy::ProxyOnly));
+        assert_eq!(claude.rules.files, ["CLAUDE.md"]);
+        assert!(claude.rules.requires_project_setting_source);
+        assert!(claude.install.deprecated_via.contains_key("npm"));
+        let claude_ctrl = claude.settings_control.as_ref().unwrap();
+        assert!(claude_ctrl.allow_hooks);
+        assert_eq!(claude_ctrl.presets.len(), 3);
+
+        let codex = registry.config("codex").unwrap();
+        assert_eq!(codex.display_name.as_deref(), Some("Codex"));
+        assert_eq!(codex.default_model_family.as_deref(), Some("openai"));
+        assert_eq!(codex.default_egress, Some(EgressPolicy::ProxyOnly));
+        assert_eq!(codex.rules.files, ["AGENTS.md"]);
+        assert!(
+            codex
+                .mcp_tool_instructions
+                .as_deref()
+                .is_some_and(|s| s.contains("mcp__crossagents__task_complete"))
+        );
+
+        let codebuddy = registry.config("codebuddy").unwrap();
+        assert_eq!(codebuddy.display_name.as_deref(), Some("CodeBuddy"));
+        assert_eq!(codebuddy.rules.files, ["AGENTS.md"]);
+        assert!(codebuddy.rules.requires_project_setting_source);
+        assert_eq!(codebuddy.rules.shadowed_by, ["CODEBUDDY.md", "CODEBUDDY.mdc"]);
+        assert_eq!(
+            codebuddy.settings_control.as_ref().unwrap().presets.len(),
+            3
+        );
+
+        let cursor = registry.config("cursor").unwrap();
+        assert_eq!(cursor.reasoning_mode, ReasoningMode::ModelVariants);
+        assert!(cursor.bypass_only_reason_for(DeviceOs::Windows).is_some());
+        assert!(cursor.bypass_only_reason_for(DeviceOs::Linux).is_none());
+
+        let antigravity = registry.config("antigravity").unwrap();
+        assert_eq!(antigravity.reasoning_mode, ReasoningMode::Hybrid);
+        assert_eq!(antigravity.rules.files, ["AGENTS.md"]);
+
+        let gemini = registry.config("gemini").unwrap();
+        assert_eq!(gemini.default_model_family.as_deref(), Some("gemini"));
+        assert!(gemini.rules.files.is_empty());
+
+        let qoder = registry.config("qoder").unwrap();
+        assert_eq!(qoder.region, Some(VendorRegion::International));
+        assert!(qoder.rules.requires_project_setting_source);
+
+        let qoder_cn = registry.config("qoder-cn").unwrap();
+        assert_eq!(qoder_cn.display_name.as_deref(), Some("Qoder CN"));
+        assert_eq!(qoder_cn.icon.as_deref(), Some("qoder"));
+        assert_eq!(qoder_cn.region, Some(VendorRegion::China));
+        assert!(qoder_cn.unverified_when_empty);
+        assert!(qoder_cn.is_unverified(Some("1.1.103")));
+        assert!(!qoder_cn.is_unverified(None));
+        assert_eq!(qoder_cn.allowed_drivers, [DriverKind::QODER_NATIVE]);
+        assert!(matches!(
+            registry.driver("qoder-cn", Some("acp-generic")),
+            Err(CoreError::Conflict(_))
+        ));
+
+        // Overlaying an unrelated field keeps built-in metadata intact.
+        let over: PluginConfig = toml::from_str("models = [\"auto\"]").unwrap();
+        let merged = PluginRegistry::with_config(&BTreeMap::from([("cursor".to_owned(), over)]));
+        let merged_cursor = merged.config("cursor").unwrap();
+        assert_eq!(merged_cursor.reasoning_mode, ReasoningMode::ModelVariants);
+        assert!(merged_cursor.bypass_only_reason_for(DeviceOs::Windows).is_some());
+    }
+
+    #[test]
+    fn load_layers_builtin_plugin_toml_and_config_toml_and_reload_preserves_unchanged_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("plugin.toml"),
+            r#"
+            name = "claude"
+            verified = ["2.2"]
+            account_adapter = ["node", "claude-acct.mjs"]
+            "#,
+        )
+        .unwrap();
+
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "claude".to_owned(),
+            toml::from_str::<PluginConfig>(r#"models = ["opus-custom"]"#).unwrap(),
+        );
+        let (registry, warnings) = PluginRegistry::load(&configs, dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Built-in -> plugin.toml -> config.toml all merge without dropping lower layers.
+        let claude = registry.config("claude").unwrap();
+        assert_eq!(claude.default_driver(), DriverKind::CLAUDE_NATIVE);
+        assert_eq!(claude.verified, ["2.2"]);
+        assert_eq!(claude.models, ["opus-custom"]);
+        assert_eq!(
+            claude.account_adapter.as_ref().unwrap().command,
+            ["node", "claude-acct.mjs"]
+        );
+        assert_eq!(claude.plugin_dir.as_deref(), Some(claude_dir.as_path()));
+        assert_eq!(claude.efforts, ["low", "medium", "high", "xhigh", "max"]);
+
+        // Reloading with codex unchanged keeps the exact same Arc<dyn Driver>, while changing
+        // claude swaps only claude and adds any new plugin.
+        let codex_before = registry.get("codex").unwrap();
+        let claude_before = registry.get("claude").unwrap();
+        let extra = (
+            "extra".to_owned(),
+            PluginConfig {
+                command: vec!["extra-acp".into()],
+                models: vec!["e1".into()],
+                ..Default::default()
+            },
+            dir.path().join("extra").join("plugin.toml"),
+        );
+        configs.insert(
+            "claude".to_owned(),
+            toml::from_str::<PluginConfig>(r#"models = ["opus-v2"]"#).unwrap(),
+        );
+        let changed = registry.reload(&configs, &[extra]);
+        assert_eq!(changed, ["claude", "extra"]);
+        assert!(Arc::ptr_eq(&codex_before, &registry.get("codex").unwrap()));
+        assert!(!Arc::ptr_eq(&claude_before, &registry.get("claude").unwrap()));
+        assert_eq!(registry.config("claude").unwrap().models, ["opus-v2"]);
+        assert_eq!(registry.config("extra").unwrap().models, ["e1"]);
+
+        // Removing `extra` reports it as changed and drops it.
+        let removed = registry.reload(&configs, &[]);
+        assert_eq!(removed, ["extra"]);
+        assert!(!registry.contains("extra"));
     }
 }

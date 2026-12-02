@@ -7,7 +7,7 @@ import type { PluginInfo } from "@bindings/PluginInfo";
 import { hasKey, t } from "./i18n.ts";
 import { modelPickValue, parseModelPick, pluginBlock, reasoningWorkerRequest, workerAgentRequest, workerModelGroups, workerModelLabel, workerTarget } from "./workerModels.ts";
 
-const plugin = (name: string, models: string[]): PluginInfo => ({
+const plugin = (name: string, models: string[], extra: Partial<PluginInfo> = {}): PluginInfo => ({
   name,
   models,
   all_models: models,
@@ -17,6 +17,8 @@ const plugin = (name: string, models: string[]): PluginInfo => ({
   capabilities: {} as Capabilities,
   efforts: [],
   efforts_by_model: {},
+  reasoning_mode: "effort_flag",
+  ...extra,
 });
 
 const account = (id: string, provider: string, logged_in: boolean): AccountQuota => ({
@@ -39,15 +41,21 @@ test("task reasoning overrides are isolated and preserve login, driver and perso
   assert.equal(low.driver, "codex-native");
   assert.equal(low.profile.persona, "Review carefully");
   assert.deepEqual(reasoningWorkerRequest(template, "/task", { model: template.model, effort: "" }).config, { account: "work", setting_sources: ["project"] });
-  const cursor = reasoningWorkerRequest({ ...template, plugin: "cursor" }, "/task", { model: "claude-opus-5-thinking-max", effort: "max" });
+  const variantsPlugin = plugin("cursor", [], { reasoning_mode: "model_variants" });
+  const cursor = reasoningWorkerRequest({ ...template, plugin: "cursor" }, "/task", { model: "claude-opus-5-thinking-max", effort: "max" }, variantsPlugin);
   assert.equal(cursor.model, "claude-opus-5-thinking-max");
   assert.deepEqual(cursor.config, { account: "work", setting_sources: ["project"] });
-  const agySuffixed = reasoningWorkerRequest({ ...template, plugin: "antigravity" }, "/task", { model: "gemini-4-neon-xhigh", effort: "medium" });
+  const hybridPlugin = plugin("antigravity", [], { reasoning_mode: "hybrid" });
+  const agySuffixed = reasoningWorkerRequest({ ...template, plugin: "antigravity" }, "/task", { model: "gemini-4-neon-xhigh", effort: "medium" }, hybridPlugin);
   assert.equal(agySuffixed.model, "gemini-4-neon-xhigh");
   assert.deepEqual(agySuffixed.config, { account: "work", setting_sources: ["project"] });
-  const agyBare = reasoningWorkerRequest({ ...template, plugin: "antigravity" }, "/task", { model: "gemini-3.8-flash", effort: "medium" });
+  const agyBare = reasoningWorkerRequest({ ...template, plugin: "antigravity" }, "/task", { model: "gemini-3.8-flash", effort: "medium" }, hybridPlugin);
   assert.equal(agyBare.model, "gemini-3.8-flash");
   assert.deepEqual(agyBare.config, { account: "work", effort: "medium", setting_sources: ["project"] });
+  // A model whose `efforts_by_model` entry is empty never gets `config.effort`.
+  const perModelPlugin = plugin("with", [], { reasoning_mode: "effort_flag", efforts_by_model: { "deepseek-v3.1": [] } });
+  const noEffortModel = reasoningWorkerRequest({ ...template, plugin: "with" }, "/task", { model: "deepseek-v3.1", effort: "high" }, perModelPlugin);
+  assert.deepEqual(noEffortModel.config, { account: "work", setting_sources: ["project"] });
 });
 
 test("every installed plugin's models are listed, grouped by family", () => {

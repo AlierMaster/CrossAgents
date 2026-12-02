@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useAvatarImage } from "./avatarImages";
 import { MermaidBlock } from "./mermaid";
 import { modelFamily } from "./lib/modelFamily";
-import { MODEL_ICONS, VENDOR_ICONS, type BrandIcon } from "./modelIcons";
+import { MODEL_ICONS, vendorIcon, type BrandIcon } from "./modelIcons";
 import {
   Activity,
   Archive,
@@ -51,17 +51,18 @@ import {
 } from "lucide-react";
 import type { Agent } from "@bindings/Agent";
 import type { AgentStatus } from "@bindings/AgentStatus";
+import type { PluginInfo } from "@bindings/PluginInfo";
 import type { RunStatus } from "@bindings/RunStatus";
 import type { TaskStatus } from "@bindings/TaskStatus";
 import { api, errorText } from "./api";
-import { useHubData } from "./hub";
+import { cachedPlugin, useHubData, usePlugins } from "./hub";
 import { parseBlocks, parseInline, softBreaks, type Block, type Inline, type InlineMediaKind } from "./lib/markdown";
 import { MediaCard } from "./MediaCard";
 import { codeFileTarget, docLinkPath } from "./lib/filelinks";
 import type { FileScope } from "./api";
 import { openFile } from "./FileViewer";
 import { useResolved } from "./fileResolve";
-import { prettyModel } from "./lib/models";
+import { prettyModel, vendorLabel, type VendorMeta } from "./lib/models";
 import { isLeading, nowOf, relationKind, relationText, sessionLabel } from "./lib/relations";
 export { relationText, sessionLabel, strengthsOf, relationKind, isLeading } from "./lib/relations";
 import { full, when } from "./lib/time";
@@ -701,26 +702,13 @@ export function colorOf(agent: Agent): string {
   return hueOf(agent.name);
 }
 
-type Vendor = "claude" | "codex" | "codebuddy" | "antigravity" | "cursor" | "gemini" | "qoder" | "qoder-cn" | "other";
-
-/** Which vendor runs a plugin (or account provider). */
-export function vendorOf(plugin: string): Vendor {
-  const p = plugin.toLowerCase();
-  if (p.startsWith("claude")) return "claude";
-  if (p.startsWith("codex")) return "codex";
-  if (p.startsWith("codebuddy")) return "codebuddy";
-  if (p.startsWith("antigravity")) return "antigravity";
-  if (p.startsWith("cursor")) return "cursor";
-  if (p.startsWith("gemini")) return "gemini";
-  if (p === "qoder-cn") return "qoder-cn";
-  if (p.startsWith("qoder")) return "qoder";
-  return "other";
-}
-
-/** "Claude", "Codex", "CodeBuddy", "Qoder", "Qoder CN", or the plugin's own name. */
-export function vendorName(plugin: string): string {
-  const v = vendorOf(plugin);
-  return v === "claude" ? "Claude" : v === "codex" ? "Codex" : v === "codebuddy" ? "CodeBuddy" : v === "antigravity" ? "Antigravity" : v === "cursor" ? "Cursor" : v === "gemini" ? "Gemini" : v === "qoder-cn" ? "Qoder CN" : v === "qoder" ? "Qoder" : plugin;
+/** Display name for a vendor/plugin: prefers `display_name` metadata (from `PluginInfo` or `AccountProviderMeta`). */
+export function vendorName(
+  plugin: string | Pick<PluginInfo, "name" | "display_name">,
+  meta?: VendorMeta | null,
+): string {
+  if (typeof plugin !== "string") return vendorLabel(plugin.name, meta ?? plugin);
+  return vendorLabel(plugin, meta ?? cachedPlugin(plugin));
 }
 
 /** An official mark: as an image, or as a mask over the text colour when it is one-colour. */
@@ -733,10 +721,20 @@ function BrandImage({ icon, size, className = "" }: { icon: BrandIcon; size: num
 }
 
 /** The vendor's official mark, or a ring for a plugin we have none for. */
-export function VendorMark({ plugin, size = 12 }: { plugin: string; size?: number }) {
-  const vendor = vendorOf(plugin);
-  const icon = VENDOR_ICONS[vendor];
-  if (icon) return <BrandImage icon={icon} size={size} className={`vendor-mark ${vendor}`} />;
+export function VendorMark({
+  plugin,
+  icon,
+  size = 12,
+}: {
+  plugin: string | Pick<PluginInfo, "name" | "icon">;
+  icon?: string;
+  size?: number;
+}) {
+  const plugins = usePlugins();
+  const name = typeof plugin === "string" ? plugin : plugin.name;
+  const info = typeof plugin === "string" ? plugins.data?.find((p) => p.name === name) : plugin;
+  const resolved = vendorIcon(info ?? name, icon);
+  if (resolved) return <BrandImage icon={resolved.icon} size={size} className={`vendor-mark ${resolved.key}`} />;
   return (
     <svg className="vendor-mark other" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
       <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
@@ -745,12 +743,24 @@ export function VendorMark({ plugin, size = 12 }: { plugin: string; size?: numbe
 }
 
 /** The mark of the model behind a session; the vendor's when the model's family is not known. */
-export function ModelMark({ plugin, model, size = 13 }: { plugin: string; model?: string | null; size?: number }) {
-  const family = modelFamily(plugin, model);
+export function ModelMark({
+  plugin,
+  model,
+  defaultFamily,
+  size = 13,
+}: {
+  plugin: string;
+  model?: string | null;
+  defaultFamily?: string;
+  size?: number;
+}) {
+  const plugins = usePlugins();
+  const info = plugins.data?.find((p) => p.name === plugin);
+  const family = modelFamily(plugin, model, defaultFamily ?? info?.default_model_family);
   const icon = family && MODEL_ICONS[family.key];
   return (
-    <span className="model-mark" title={[family?.name ?? vendorName(plugin), model].filter(Boolean).join(" · ")}>
-      {icon ? <BrandImage icon={icon} size={size} /> : <VendorMark plugin={plugin} size={size} />}
+    <span className="model-mark" title={[family?.name ?? vendorName(plugin, info), model].filter(Boolean).join(" · ")}>
+      {icon ? <BrandImage icon={icon} size={size} /> : <VendorMark plugin={info ?? plugin} size={size} />}
     </span>
   );
 }
@@ -764,10 +774,13 @@ export function FamilyMark({ familyKey, size = 14 }: { familyKey: string; size?:
 
 /** Who runs an agent: the vendor's mark, then the model (or the vendor's name). */
 export function Vendor({ plugin, model, title }: { plugin: string; model?: string | null; title?: string }) {
+  const plugins = usePlugins();
+  const info = plugins.data?.find((p) => p.name === plugin);
+  const label = vendorName(plugin, info);
   return (
-    <span className="vendor" title={title ?? `${vendorName(plugin)}${model ? " · " + model : ""}`}>
-      <VendorMark plugin={plugin} />
-      <span className="model">{model || vendorName(plugin)}</span>
+    <span className="vendor" title={title ?? `${label}${model ? " · " + model : ""}`}>
+      <VendorMark plugin={info ?? plugin} />
+      <span className="model">{model || label}</span>
     </span>
   );
 }

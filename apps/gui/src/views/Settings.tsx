@@ -378,9 +378,9 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
   const all = p.all_models;
   const on = new Set(p.models);
   const allOn = !p.shown;
-  // Cursor and Antigravity offer every mode of a model as its own ID; list them as one line
+  // Variant-reasoning plugins offer every mode of a model as its own ID; list them as one line
   // per base model, turned on and off together (the hub still needs the exact variant IDs).
-  const cursor = usesVariantReasoning(p.name);
+  const cursor = usesVariantReasoning(p);
   const rows: ModelRows[] = cursor
     ? cursorFamilies(all).map((f) => ({ key: f.base, label: prettyModel(f.base), id: f.base, models: f.variants }))
     : all.map((m) => ({ key: m, label: prettyModel(m), id: m, models: [m] }));
@@ -422,8 +422,8 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
   return (
     <section className="settings-section">
       <div className="settings-head">
-        <VendorMark plugin={p.name} size={16} />
-        <h2>{vendorLabel(p.name)}</h2>
+        <VendorMark plugin={p} size={16} />
+        <h2>{vendorLabel(p.name, p)}</h2>
         <span className="chip">{cursor ? `${onRows.length} / ${rows.length}` : `${on.size} / ${all.length}`}</span>
         <span className="spacer" />
         {query ? (

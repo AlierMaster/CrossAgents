@@ -15,8 +15,8 @@ use crossagents_api_types::{
 };
 use crossagents_core::{
     Account, AccountProvider, AccountStatus, Agent, AgentId, AgentKey, AgentStatus, CoreError,
-    DataSource, EGRESS_ENV, EgressPolicy, Event, EventBus, EventKind, RateLimits, Role, RunId,
-    Store, TokenTotals, validate_slug,
+    DataSource, EGRESS_ENV, EgressPolicy, Event, EventBus, EventKind, QuotaPolicy, RateLimits,
+    Role, RunId, Store, TokenTotals, validate_slug,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
@@ -93,7 +93,11 @@ impl LoginProcess {
 
 pub struct Accounts {
     bus: Arc<EventBus>,
-    providers: BTreeMap<String, Arc<dyn AccountProvider>>,
+    builtins: BTreeMap<String, Arc<dyn AccountProvider>>,
+    /// Approved external account adapters loaded from `plugins/<name>/plugin.toml`.
+    /// Entries here shadow built-ins with the same provider name so users can hot-patch
+    /// or add account providers without recompiling.
+    external: std::sync::RwLock<BTreeMap<String, Arc<dyn AccountProvider>>>,
     /// Where new accounts' homes go: `<crossagents home>/accounts`.
     root: PathBuf,
     /// Running login processes by account id.
@@ -185,7 +189,7 @@ impl Accounts {
         self.store().update_account(&account).await?;
         self.statuses.lock().unwrap().remove(id);
         self.model_reads.lock().unwrap().entries.remove(id);
-        if let Ok(provider) = self.provider(&account.provider).cloned() {
+        if let Ok(provider) = self.provider(&account.provider) {
             provider.forget_status(&account);
             self.refresh_status(account.clone(), provider);
         }
@@ -263,7 +267,7 @@ impl Accounts {
                 .iter()
                 .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()));
         let certain_proxy = EgressPolicy::from_env(env)
-            .unwrap_or_else(|| EgressPolicy::default_for_provider(&agent.plugin))
+            .unwrap_or_else(|| self.default_egress_for(&agent.plugin))
             == EgressPolicy::ProxyOnly
             && !no_proxy;
         let _guard = self.fingerprint_lock.lock().await;
@@ -395,10 +399,11 @@ impl Accounts {
     ) -> Self {
         Self {
             bus,
-            providers: providers
+            builtins: providers
                 .into_iter()
                 .map(|p| (p.name().to_owned(), p))
                 .collect(),
+            external: std::sync::RwLock::default(),
             root,
             logins: Arc::default(),
             local_logins: Arc::default(),
@@ -438,6 +443,51 @@ impl Accounts {
         self
     }
 
+    /// Replaces the dynamic external account providers (from approved `plugin.toml` adapters).
+    /// Providers present here shadow built-ins with the same name; cached statuses and model
+    /// reads are invalidated so subsequent requests observe the new adapters immediately.
+    pub fn set_external_providers(
+        &self,
+        providers: BTreeMap<String, Arc<dyn AccountProvider>>,
+    ) {
+        *self
+            .external
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = providers;
+        self.statuses.lock().unwrap().clear();
+        self.model_reads.lock().unwrap().entries.clear();
+        self.default_models.lock().unwrap().clear();
+    }
+
+    fn get_provider(&self, name: &str) -> Option<Arc<dyn AccountProvider>> {
+        self.external
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .or_else(|| self.builtins.get(name))
+            .cloned()
+    }
+
+    fn all_providers(&self) -> BTreeMap<String, Arc<dyn AccountProvider>> {
+        let mut all = self.builtins.clone();
+        let external = self
+            .external
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (name, provider) in external.iter() {
+            all.insert(name.clone(), provider.clone());
+        }
+        all
+    }
+
+    /// Default egress policy for `provider` from the registered [`AccountProvider`], falling back
+    /// to [`EgressPolicy::default_for_provider`] when the provider is not registered.
+    pub fn default_egress_for(&self, provider: &str) -> EgressPolicy {
+        self.get_provider(provider)
+            .map(|p| p.default_egress_policy())
+            .unwrap_or_else(|| EgressPolicy::default_for_provider(provider))
+    }
+
     /// The egress policy for an account: a per-account override, then what the account
     /// itself stores, then a per-provider override, then `[accounts] egress_default`, then
     /// the provider default. The finer key wins: a broad provider table must not overturn
@@ -454,7 +504,7 @@ impl Accounts {
             .or(account.egress)
             .or_else(|| settings.by_provider.get(&account.provider).copied())
             .or(settings.default)
-            .unwrap_or_else(|| EgressPolicy::default_for_provider(&account.provider))
+            .unwrap_or_else(|| self.default_egress_for(&account.provider))
     }
 
     /// Registers each provider's own login (e.g. `~/.codex`) as an account, if it is
@@ -463,12 +513,12 @@ impl Accounts {
         use futures::{StreamExt, stream::FuturesUnordered};
         let mut existing = self.store().list_accounts().await?;
         let mut probes = FuturesUnordered::new();
-        for (name, provider) in &self.providers {
+        for (name, provider) in self.all_providers() {
             let Some(home) = provider.default_home() else {
                 continue;
             };
             if existing.iter().any(|a| same_path(&a.home, &home))
-                || self.conflicts_with_qoder_region(name, &home, &existing)
+                || self.conflicts_with_disjoint_provider(&name, &home, &existing)
             {
                 continue;
             }
@@ -482,18 +532,26 @@ impl Accounts {
                 home: home.clone(),
                 created_at: Utc::now(),
             };
-            probes.push(async move { (name, provider.status(&probe).await.logged_in, probe) });
+            let display_name = provider.meta().display_name;
+            probes.push(async move {
+                (
+                    name,
+                    display_name,
+                    provider.status(&probe).await.logged_in,
+                    probe,
+                )
+            });
         }
         // Register each login as soon as it answers. An unrelated slow quota/status
         // provider must not delay discovering another provider's accounts or models.
-        while let Some((name, logged_in, probe)) = probes.next().await {
+        while let Some((name, display_name, logged_in, probe)) = probes.next().await {
             if !logged_in || existing.iter().any(|a| same_path(&a.home, &probe.home)) {
                 continue;
             }
             let _creating = self.creating.lock().await;
             existing = self.store().list_accounts().await?;
             if existing.iter().any(|a| same_path(&a.home, &probe.home))
-                || self.conflicts_with_qoder_region(name, &probe.home, &existing)
+                || self.conflicts_with_disjoint_provider(&name, &probe.home, &existing)
             {
                 continue;
             }
@@ -504,7 +562,7 @@ impl Accounts {
                 .expect("an unused account id");
             let account = Account {
                 id,
-                label: format!("本机 {} 登录", capitalize(name)),
+                label: format!("本机 {display_name} 登录"),
                 ..probe
             };
             self.store().insert_account(&account).await?;
@@ -521,7 +579,7 @@ impl Accounts {
         if let Some(id) = account_of(agent) {
             return Some(id);
         }
-        let home = self.providers.get(&agent.plugin)?.default_home()?;
+        let home = self.get_provider(&agent.plugin)?.default_home()?;
         let accounts = self.store().list_accounts().await.ok()?;
         accounts
             .into_iter()
@@ -596,16 +654,54 @@ impl Accounts {
     }
 
     pub fn provider_names(&self) -> Vec<String> {
-        self.providers.keys().cloned().collect()
+        self.all_providers().into_keys().collect()
+    }
+
+    /// Declarative UI/capability metadata for every registered account provider.
+    pub fn provider_meta(&self) -> BTreeMap<String, crossagents_core::AccountProviderMeta> {
+        self.all_providers()
+            .into_iter()
+            .map(|(name, p)| (name, p.meta()))
+            .collect()
+    }
+
+    /// Registered providers that declare a machine login copy-import source.
+    pub(crate) fn import_sources(
+        &self,
+    ) -> Vec<(
+        String,
+        Arc<dyn AccountProvider>,
+        crossagents_core::AccountImportSource,
+    )> {
+        self.all_providers()
+            .into_iter()
+            .filter_map(|(name, p)| {
+                let source = p.import_source()?;
+                Some((name, p, source))
+            })
+            .collect()
+    }
+
+    /// Copy-import source for `name`, if registered and importable.
+    pub(crate) fn import_source_for(
+        &self,
+        name: &str,
+    ) -> Option<(
+        Arc<dyn AccountProvider>,
+        crossagents_core::AccountImportSource,
+    )> {
+        let provider = self.get_provider(name)?;
+        let source = provider.import_source()?;
+        Some((provider, source))
     }
 
     /// Whether `plugin` runs on accounts the hub manages (Claude, Codex); others need none.
     pub fn manages(&self, plugin: &str) -> bool {
-        self.providers.contains_key(plugin)
+        self.get_provider(plugin).is_some()
     }
 
-    fn provider(&self, name: &str) -> Result<&Arc<dyn AccountProvider>, CoreError> {
-        self.providers.get(name).ok_or_else(|| {
+    fn provider(&self, name: &str) -> Result<Arc<dyn AccountProvider>, CoreError> {
+        self.get_provider(name).ok_or_else(|| {
             CoreError::Conflict(format!(
                 "no account support for {name:?} (available: {})",
                 self.provider_names().join(", ")
@@ -613,139 +709,90 @@ impl Accounts {
         })
     }
 
-    fn conflicts_with_qoder_region(
+    fn conflicts_with_disjoint_provider(
         &self,
         provider: &str,
         home: &Path,
         accounts: &[Account],
     ) -> bool {
-        let other = match provider {
-            "qoder" => "qoder-cn",
-            "qoder-cn" => "qoder",
-            _ => return false,
-        };
+        let all = self.all_providers();
+        let disjoint: &[&str] = all
+            .get(provider)
+            .map(|p| p.disjoint_providers())
+            .unwrap_or(&[]);
         let identity = crossagents_core::exec::identity(home);
         let matches = |dir: &Path| crossagents_core::exec::identity(dir) == identity;
-        self.providers
-            .get(other)
-            .and_then(|p| p.default_home())
-            .is_some_and(|dir| matches(&dir))
-            || accounts
-                .iter()
-                .any(|a| a.provider == other && matches(&a.home))
+        let is_disjoint = |other: &str| {
+            disjoint.contains(&other)
+                || all
+                    .get(other)
+                    .is_some_and(|p| p.disjoint_providers().contains(&provider))
+        };
+        all.iter().any(|(other, p)| {
+            other != provider
+                && is_disjoint(other)
+                && p.default_home().is_some_and(|dir| matches(&dir))
+        }) || accounts
+            .iter()
+            .any(|a| a.provider != provider && is_disjoint(&a.provider) && matches(&a.home))
     }
 
-    /// Check the directory the merged environment selects before the driver reads it.
-    pub(crate) async fn check_qoder_env(
+    /// Validates and adjusts the merged session environment with the agent's provider before
+    /// launch (for example, checking region-isolated config directories and pinning paths).
+    pub(crate) async fn validate_agent_env(
         &self,
         agent: &Agent,
         env: &mut Vec<(String, String)>,
     ) -> Result<(), CoreError> {
-        use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
-        let flavor = match agent.plugin.as_str() {
-            "qoder" => Flavor::Qoder,
-            "qoder-cn" => Flavor::QoderCn,
-            _ => return Ok(()),
+        let Some(provider) = self.get_provider(&agent.plugin) else {
+            return Ok(());
         };
-        let home = qoder_native::home_for(flavor, env).ok_or_else(|| {
-            CoreError::Conflict("cannot determine the Qoder config directory".into())
-        })?;
-        // Resolve relative paths against the CLI's working directory. The hub also reads
-        // this path directly to find transcripts and MCP settings.
-        let relative = !home.is_absolute();
-        let home = if relative { agent.cwd.join(home) } else { home };
-        if !home.is_absolute() {
-            return Err(CoreError::Conflict(
-                "cannot resolve Qoder config directory from the agent working directory".into(),
-            ));
-        }
-        if self.conflicts_with_qoder_region(
-            &agent.plugin,
-            &home,
-            &self.store().list_accounts().await?,
-        ) {
-            return Err(CoreError::Conflict(
-                "Qoder session config directory belongs to the other Qoder region".into(),
-            ));
-        }
-        // Pin the checked directory for every launcher, including ACP and terminal
-        // resume, which can otherwise inherit a different config directory.
-        let (name, _) = qoder_native::config_root(flavor);
-        env.retain(|(key, _)| key != name && !(cfg!(windows) && key.eq_ignore_ascii_case(name)));
-        env.push((name.into(), home.display().to_string()));
-        Ok(())
+        let existing = self.store().list_accounts().await?;
+        provider.validate_agent_env(agent, env, &existing)
     }
 
     pub async fn create(&self, req: CreateAccountRequest) -> Result<Account, CoreError> {
         let _creating = self.creating.lock().await;
         validate_slug(&req.id)?;
-        if req.codebuddy_site.is_some() && (req.provider != "codebuddy" || req.import_default) {
-            return Err(CoreError::Conflict("a CodeBuddy site requires a new, independent CodeBuddy login; it cannot import the machine login".into()));
-        }
         let provider = self.provider(&req.provider)?;
-        if req.provider == "antigravity" && (!req.import_default || req.home.is_some()) {
-            return Err(CoreError::Conflict(
-                "Antigravity uses the machine keyring login; use import_default without a custom home".into(),
-            ));
+        if req.codebuddy_site.is_some() && provider.meta().sites.is_empty() {
+            return Err(CoreError::Conflict(format!(
+                "provider {:?} does not support site selection",
+                req.provider
+            )));
         }
-        let explicit_home = req.home.is_some();
-        let home = match (req.home, req.import_default) {
+        let mut home = match (req.home.as_deref(), req.import_default) {
             (Some(home), _) => PathBuf::from(home),
             (None, true) => provider.default_home().ok_or_else(|| {
                 CoreError::Conflict(format!("{} has no default home to import", req.provider))
             })?,
             (None, false) => self.root.join(&req.id),
         };
-        let home = if req.provider == "qoder-cn" && !home.is_absolute() {
-            if explicit_home {
-                return Err(CoreError::Conflict(
-                    "Qoder CN account home must be an absolute path".into(),
-                ));
-            }
-            std::path::absolute(home)
-                .map_err(|e| CoreError::Storage(format!("cannot resolve Qoder CN account home: {e}")))?
-        } else {
-            home
+        let existing = self.store().list_accounts().await?;
+        let input = crossagents_core::AccountCreateInput {
+            id: &req.id,
+            provider: &req.provider,
+            home: req.home.as_deref(),
+            import_default: req.import_default,
+            codebuddy_site: req.codebuddy_site,
         };
+        provider.prepare_account_create(&input, &mut home, &existing)?;
         std::fs::create_dir_all(&home)
             .map_err(|e| CoreError::Storage(format!("cannot create {}: {e}", home.display())))?;
-        let accounts = self.store().list_accounts().await?;
-        if self.conflicts_with_qoder_region(&req.provider, &home, &accounts)
-            || accounts.iter().any(|a| {
-                (req.provider == "qoder-cn" || a.provider == "qoder-cn")
+        if self.conflicts_with_disjoint_provider(&req.provider, &home, &existing)
+            || existing.iter().any(|a| {
+                a.provider != req.provider
                     && same_path(&a.home, &home)
+                    && (provider.requires_strict_binding()
+                        || self
+                            .get_provider(&a.provider)
+                            .is_some_and(|p| p.requires_strict_binding()))
             })
         {
             return Err(CoreError::Conflict(
-                "Qoder CN and other accounts require separate config directories".into(),
+                "account home conflicts with a separate provider's config directory".into(),
             ));
         }
-        let home = if req.codebuddy_site.is_some() {
-            let home = dunce::canonicalize(&home)
-                .map_err(|e| CoreError::Storage(format!("cannot resolve account home: {e}")))?;
-            if provider
-                .default_home()
-                .is_some_and(|default| same_path(&default, &home))
-                || self
-                    .store()
-                    .list_accounts()
-                    .await?
-                    .iter()
-                    .any(|a| same_path(&a.home, &home))
-            {
-                return Err(CoreError::Conflict(
-                    "use a separate home for each CodeBuddy site account".into(),
-                ));
-            }
-            for directory in ["profile/AppData/Roaming", "profile/AppData/Local"] {
-                std::fs::create_dir_all(home.join(directory)).map_err(|e| {
-                    CoreError::Storage(format!("cannot create private login profile: {e}"))
-                })?;
-            }
-            home
-        } else {
-            home
-        };
         let account = Account {
             codebuddy_site: req.codebuddy_site,
             egress: None,
@@ -799,7 +846,7 @@ impl Accounts {
             return Ok(cached.unwrap_or_else(|| paused_status(reason)));
         }
         let account = self.store().get_account(id).await?;
-        let provider = self.provider(&account.provider)?.clone();
+        let provider = self.provider(&account.provider)?;
         let cached = self.statuses.lock().unwrap().get(id).cloned();
         let mut status = match cached {
             Some((read_at, status)) => {
@@ -907,6 +954,10 @@ impl Accounts {
         let model = model
             .filter(|m| !matches!(*m, "" | "default" | "auto"))
             .or(default_model.as_deref());
+        let quota_policy = self
+            .get_provider(&account.provider)
+            .map(|p| p.quota_policy())
+            .unwrap_or_default();
         let health = judge_for_model_with_top(
             &windows,
             &groups,
@@ -915,7 +966,7 @@ impl Accounts {
             credits.as_ref(),
             top_group.as_deref(),
             refusal.as_deref(),
-            &account.provider,
+            quota_policy,
         );
         let now = Utc::now();
         let running: Vec<&crossagents_core::RateWindow> = windows
@@ -1072,9 +1123,9 @@ impl Accounts {
                     })
                     .await;
             }
-            // Claude's initialize list is explicitly default-first; aliases such as
-            // `default` do not identify a model and must not exclude other groups.
-            if account.provider == "claude" {
+            // Providers whose model list is default-first identify the account's default model;
+            // aliases such as `default` do not identify a model and must not exclude other groups.
+            if provider.default_model_from_list() {
                 let models = provider.models(&account).await;
                 let resolved = models
                     .first()
@@ -1107,7 +1158,7 @@ impl Accounts {
     /// The model ids `plugin`'s logins report, each once, in the order the first login to
     /// report it lists them. Empty when the plugin has no accounts or none reported yet.
     pub async fn offered_models(&self, plugin: &str) -> Vec<String> {
-        let Ok(provider) = self.provider(plugin).cloned() else {
+        let Ok(provider) = self.provider(plugin) else {
             return Vec::new();
         };
         let Ok(accounts) = self.store().list_accounts().await else {
@@ -1243,12 +1294,16 @@ impl Accounts {
         let mut env = match account_of(agent) {
             Some(id) => {
                 let account = self.store().get_account(&id).await?;
-                if matches!(agent.plugin.as_str(), "qoder" | "qoder-cn")
-                    || matches!(account.provider.as_str(), "qoder" | "qoder-cn")
-                {
+                let strict = self
+                    .get_provider(&agent.plugin)
+                    .is_some_and(|p| p.requires_strict_binding())
+                    || self
+                        .get_provider(&account.provider)
+                        .is_some_and(|p| p.requires_strict_binding());
+                if strict {
                     check_account_provider(&agent.plugin, &account)?;
                 }
-                let mut env = self.provider(&account.provider)?.agent_env(&account);
+                let mut env = self.provider(&account.provider)?.agent_env(&account).await;
                 if agent_proxy.is_none()
                     && let Some(proxy) = account.proxy.as_deref()
                 {
@@ -1261,13 +1316,10 @@ impl Accounts {
                 env
             }
             None => {
-                let mut env = Vec::new();
-                if agent.plugin == "qoder-cn" {
-                    let provider = self.provider(&agent.plugin)?;
-                    if let Some(home) = provider.default_home() {
-                        env.push(("QODERCN_CONFIG_DIR".into(), home.display().to_string()));
-                    }
-                }
+                let mut env = self
+                    .get_provider(&agent.plugin)
+                    .map(|p| p.unbound_agent_env())
+                    .unwrap_or_default();
                 let mut egress = None;
                 if let Some(id) = self.account_for(agent).await
                     && let Ok(account) = self.store().get_account(&id).await
@@ -1439,7 +1491,7 @@ impl Accounts {
                 .start_local_login(id, host, crate::local_login::open_browser)
                 .await;
         }
-        if let Some(steps) = provider.manual_login(&account) {
+        if let Some(steps) = provider.manual_login(&account).await {
             return Ok(LoginStarted {
                 url: None,
                 command: steps.join(" → "),
@@ -1447,7 +1499,7 @@ impl Accounts {
                 local_browser: None,
             });
         }
-        let login = provider.login_command(&account);
+        let login = provider.login_command(&account).await;
         let (program, args) = login
             .command
             .split_first()
@@ -1518,7 +1570,7 @@ impl Accounts {
         // Wait for the login to finish in the background.
         let bus = self.bus.clone();
         let id_owned = id.to_owned();
-        let provider = self.provider(&account.provider)?.clone();
+        let provider = self.provider(&account.provider)?;
         let logins = self.logins.clone();
         let statuses = self.statuses.clone();
         tokio::spawn(async move {
@@ -1578,7 +1630,7 @@ impl Accounts {
     async fn start_local_login<F>(
         &self,
         id: &str,
-        host: &'static str,
+        host: String,
         open: impl FnOnce(reqwest::Url) -> F + Send + 'static,
     ) -> Result<LoginStarted, CoreError>
     where
@@ -1586,9 +1638,9 @@ impl Accounts {
     {
         let _creating = self.creating.lock().await;
         let account = self.store().get_account(id).await?;
-        let provider = self.provider(&account.provider)?.clone();
-        if provider.local_login_host() != Some(host)
-            || self.conflicts_with_qoder_region(
+        let provider = self.provider(&account.provider)?;
+        if provider.local_login_host().as_deref() != Some(host.as_str())
+            || self.conflicts_with_disjoint_provider(
                 &account.provider,
                 &account.home,
                 &self.store().list_accounts().await?,
@@ -1598,7 +1650,7 @@ impl Accounts {
                 "Qoder CN needs a separate account configuration".into(),
             ));
         }
-        let login = provider.login_command(&account);
+        let login = provider.login_command(&account).await;
         let (program, args) = login
             .command
             .split_first()
@@ -1641,7 +1693,7 @@ impl Accounts {
         let bus = self.bus.clone();
         self.local_login_tasks.spawn(async move {
             let sign_in = async {
-                crate::local_login::follow(&mut process.child, host, LOGIN_URL_WAIT, open).await?;
+                crate::local_login::follow(&mut process.child, &host, LOGIN_URL_WAIT, open).await?;
                 let status = provider.confirm_login(&account).await;
                 let ok = status.logged_in;
                 record_status(&statuses, &id, status);
@@ -1861,7 +1913,7 @@ impl Accounts {
                 }
             }
             EventKind::PluginChanged { name } => {
-                let Ok(provider) = self.provider(name).cloned() else {
+                let Ok(provider) = self.provider(name) else {
                     return;
                 };
                 let Ok(accounts) = self.store().list_accounts().await else {
@@ -2004,18 +2056,6 @@ fn keep_last_quota(previous: Option<&AccountStatus>, fresh: AccountStatus) -> Ac
     }
 }
 
-/// `codex` -> `Codex`, `codebuddy` -> `CodeBuddy`.
-fn capitalize(word: &str) -> String {
-    if word == "codebuddy" {
-        return "CodeBuddy".into();
-    }
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
 fn check_account_provider(agent_plugin: &str, account: &Account) -> Result<(), CoreError> {
     if account.provider != agent_plugin {
         return Err(CoreError::Conflict(format!(
@@ -2145,11 +2185,7 @@ pub(crate) fn session_owner<'a>(
     provider: &str,
     session_id: &str,
 ) -> Option<&'a Owner> {
-    if matches!(provider, "qoder" | "qoder-cn") {
-        owners.get(&format!("{provider}:{session_id}"))
-    } else {
-        owners.get(session_id)
-    }
+    owners.get(&format!("{provider}:{session_id}"))
 }
 
 async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, CoreError> {
@@ -2185,13 +2221,10 @@ async fn session_owners(store: &dyn Store) -> Result<HashMap<String, Owner>, Cor
     }
     Ok(sessions
         .into_iter()
-        .filter_map(|(mut session_id, agent)| {
+        .filter_map(|(session_id, agent)| {
             let (name, role, provider) = agents.get(&agent)?.clone();
-            if matches!(provider.as_str(), "qoder" | "qoder-cn") {
-                session_id = format!("{provider}:{session_id}");
-            }
             Some((
-                session_id,
+                format!("{provider}:{session_id}"),
                 Owner {
                     name,
                     role,
@@ -2421,7 +2454,8 @@ mod login_tests {
     async fn qoder_regions_coexist_and_cn_sign_in_stays_local_through_start_and_resume() {
         use crossagents_core::{Driver, NameSource, PermissionPolicy, SessionSpec};
         use crossagents_drivers::{
-            claude_native::wire::Flavor, locate::Cli, qoder_native::QoderNativeDriver,
+            locate::Cli,
+            qoder_native::{QoderNativeDriver, QoderRegion},
         };
         use crossagents_plugins::qoder_account::QoderAccounts;
 
@@ -2441,7 +2475,7 @@ mod login_tests {
             vec![
                 Arc::new(QoderAccounts::new(Some(intl_cli.clone()))),
                 Arc::new(QoderAccounts::with_command(
-                    Flavor::QoderCn,
+                    QoderRegion::China,
                     Some(cn_cli.clone()),
                 )),
             ],
@@ -2504,7 +2538,7 @@ mod login_tests {
         ] {
             std::fs::write(&mode, value).unwrap();
             accounts
-                .start_local_login(&cn.id, "qoder.cn", |_| async { true })
+                .start_local_login(&cn.id, "qoder.cn".into(), |_| async { true })
                 .await
                 .unwrap();
             assert_eq!(
@@ -2515,7 +2549,7 @@ mod login_tests {
         std::fs::write(&mode, "cancel").unwrap();
         let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
         accounts
-            .start_local_login(&cn.id, "qoder.cn", |_| async move {
+            .start_local_login(&cn.id, "qoder.cn".into(), |_| async move {
                 opened_tx.send(()).unwrap();
                 true
             })
@@ -2533,7 +2567,7 @@ mod login_tests {
 
         let approved = cn.home.join("mock-browser-approved");
         let started = accounts
-            .start_local_login(&cn.id, "qoder.cn", |url| async move {
+            .start_local_login(&cn.id, "qoder.cn".into(), |url| async move {
                 assert_eq!(url.host_str(), Some("qoder.cn"));
                 std::fs::write(approved, "").unwrap();
                 true
@@ -2594,14 +2628,14 @@ mod login_tests {
                 events: mpsc::unbounded_channel().0,
             }
         };
-        for (flavor, account, command, model) in [
-            (Flavor::Qoder, &intl, intl_cli, "intl-model"),
-            (Flavor::QoderCn, &cn, cn_cli, "cn-model"),
+        for (region, account, command, model) in [
+            (QoderRegion::International, &intl, intl_cli, "intl-model"),
+            (QoderRegion::China, &cn, cn_cli, "cn-model"),
         ] {
             let file = serde_json::json!({ "mcpServers": { (model): { "command": "mock-mcp" } } });
             std::fs::write(account.home.join("settings.json"), file.to_string()).unwrap();
             let driver =
-                QoderNativeDriver::with_flavor(&account.provider, Cli::at(command), vec![], flavor);
+                QoderNativeDriver::with_region(&account.provider, Cli::at(command), vec![], region);
             let session = driver
                 .open(spec(account, model, "mock-explicit-legacy-key").await)
                 .await
@@ -2676,7 +2710,7 @@ mod login_tests {
                 Vec::new()
             }
         }
-        fn login_command(&self, _account: &Account) -> LoginCommand {
+        async fn login_command(&self, _account: &Account) -> LoginCommand {
             // `echo` on either system: the tool writes the link to stdout and exits.
             let command = if cfg!(windows) {
                 vec![
@@ -2699,7 +2733,7 @@ mod login_tests {
                 opens_browser: false,
             }
         }
-        fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }
@@ -2770,11 +2804,11 @@ mod login_tests {
         async fn models(&self, account: &Account) -> Vec<ModelInfo> {
             self.base.models(account).await
         }
-        fn login_command(&self, account: &Account) -> LoginCommand {
-            self.base.login_command(account)
+        async fn login_command(&self, account: &Account) -> LoginCommand {
+            self.base.login_command(account).await
         }
-        fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
-            self.base.agent_env(account)
+        async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+            self.base.agent_env(account).await
         }
     }
 
@@ -2911,10 +2945,10 @@ mod login_tests {
                 efforts: Some(vec!["low".into(), "high".into()]),
             }]
         }
-        fn login_command(&self, _: &Account) -> LoginCommand {
+        async fn login_command(&self, _: &Account) -> LoginCommand {
             panic!("no login in model test")
         }
-        fn agent_env(&self, _: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }
@@ -3469,7 +3503,7 @@ mod login_tests {
         async fn models(&self, _account: &Account) -> Vec<ModelInfo> {
             Vec::new()
         }
-        fn login_command(&self, _account: &Account) -> LoginCommand {
+        async fn login_command(&self, _account: &Account) -> LoginCommand {
             let command = if cfg!(windows) {
                 vec![
                     "cmd.exe".into(),
@@ -3487,7 +3521,7 @@ mod login_tests {
                 opens_browser: true,
             }
         }
-        fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }
@@ -3660,15 +3694,14 @@ fn windows_expired(windows: &[crossagents_core::RateWindow]) -> bool {
             .all(|w| w.resets_at.is_some_and(|at| at <= Utc::now()))
 }
 
-// Claude's usage parser derives reached directly from the 100% windows. Other
-// providers may report an independent refusal, so do not infer that it expired
-// while any of their windows is still active or has no reset time.
+// When a provider derives `reached` strictly from 100% windows, clearing it once all
+// exhausted windows have reset is safe; other providers may report an independent refusal.
 fn reached_for_windows<'a>(
     reached: Option<&'a str>,
     windows: &[crossagents_core::RateWindow],
-    provider: &str,
+    policy: QuotaPolicy,
 ) -> Option<&'a str> {
-    if provider == "claude" {
+    if policy.reached_from_windows {
         let mut exhausted = windows
             .iter()
             .filter(|w| w.used_percent >= 100.0)
@@ -3697,26 +3730,26 @@ fn matching_top_group(
 fn group_applies(
     group: &crossagents_core::LimitGroup,
     model: Option<&str>,
-    provider: &str,
+    policy: QuotaPolicy,
 ) -> bool {
-    if provider == "antigravity"
+    if !policy.group_name_families.is_empty()
         && let Some(model) = model.filter(|m| !matches!(*m, "" | "auto" | "default"))
     {
-        // The CLI groups multiple families under one shared quota. Unknown labels
-        // cannot safely be treated as a global limit on every model.
+        // Providers that group multiple families under one shared quota use human-readable
+        // group names; unknown labels cannot safely be treated as a global limit on every model.
         let name = group
             .name
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
         let model = model.to_ascii_lowercase();
-        return ["gemini", "claude", "gpt"]
+        return policy
+            .group_name_families
             .iter()
             .any(|family| name.contains(family) && model.starts_with(family));
     }
     let scoped = group.model.as_deref().or_else(|| {
-        ((provider == "claude" || provider == "codebuddy") && group.id != "all")
-            .then_some(group.id.as_str())
+        (policy.group_id_is_model_scope && group.id != "all").then_some(group.id.as_str())
     });
     let Some(scope) = scoped else {
         return true;
@@ -3737,7 +3770,7 @@ fn group_applies(
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part == scope);
     }
-    if (provider == "claude" || provider == "codebuddy") && group.model.is_none() {
+    if policy.group_id_is_model_scope && group.model.is_none() {
         let parts: Vec<_> = model.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         return parts.contains(&scope.as_str());
     }
@@ -3761,7 +3794,7 @@ fn judge_for_model(
         credits,
         top.as_deref(),
         None,
-        "",
+        QuotaPolicy::default(),
     )
 }
 
@@ -3775,7 +3808,7 @@ fn judge_for_model_with_top(
     credits: Option<&crossagents_core::Credits>,
     top_group: Option<&str>,
     refusal: Option<&str>,
-    provider: &str,
+    policy: QuotaPolicy,
 ) -> Health {
     let top = top_group.and_then(|id| groups.iter().find(|g| g.id == id));
     let label = |group: &crossagents_core::LimitGroup| match &group.name {
@@ -3794,9 +3827,9 @@ fn judge_for_model_with_top(
             None => health,
         };
     }
-    // Credits are account-wide, including when the last update belongs to another model.
-    // Antigravity's AI credits are optional overage, not the subscription's baseline.
-    let credits = if provider == "antigravity" {
+    // Credits are account-wide, unless the provider declares them as optional overage
+    // rather than the subscription's baseline.
+    let credits = if policy.overage_credits {
         None
     } else {
         credits
@@ -3805,10 +3838,10 @@ fn judge_for_model_with_top(
     if matches!(result, Health::Exhausted(_)) {
         return result;
     }
-    if top.is_none_or(|g| group_applies(g, model, provider)) {
+    if top.is_none_or(|g| group_applies(g, model, policy)) {
         let health = judge(
             windows,
-            reached_for_windows(reached, windows, provider),
+            reached_for_windows(reached, windows, policy),
             None,
         );
         result = match top {
@@ -3819,13 +3852,13 @@ fn judge_for_model_with_top(
             return result;
         }
     }
-    for group in groups.iter().filter(|g| group_applies(g, model, provider)) {
+    for group in groups.iter().filter(|g| group_applies(g, model, policy)) {
         let health = judge(
             &group.windows,
             reached_for_windows(
                 group.reached.then_some("limit reached"),
                 &group.windows,
-                provider,
+                policy,
             ),
             None,
         );
@@ -3842,6 +3875,9 @@ fn judge_for_model_with_top(
 mod health_tests {
     use super::*;
     use crossagents_core::{Credits, RateWindow};
+    use crossagents_plugins::antigravity_account::AntigravityAccounts;
+    use crossagents_plugins::claude_account::ClaudeAccounts;
+    use crossagents_plugins::codebuddy_account::CodebuddyAccounts;
 
     fn window(name: &str, used: f64) -> RateWindow {
         RateWindow {
@@ -3856,6 +3892,7 @@ mod health_tests {
 
     #[test]
     fn antigravity_groups_and_optional_overage_do_not_exhaust_other_models() {
+        let policy = AntigravityAccounts::default().quota_policy();
         let groups = vec![
             crossagents_core::LimitGroup {
                 id: "antigravity-0".into(),
@@ -3887,7 +3924,7 @@ mod health_tests {
                     Some(&credits),
                     Some("antigravity-0"),
                     None,
-                    "antigravity"
+                    policy
                 ),
                 Health::Ok
             );
@@ -3901,7 +3938,7 @@ mod health_tests {
                 Some(&credits),
                 Some("antigravity-0"),
                 None,
-                "antigravity"
+                policy
             ),
             Health::Exhausted(_)
         ));
@@ -3941,6 +3978,7 @@ mod health_tests {
 
     #[test]
     fn scoped_limits_do_not_block_unrelated_explicit_models() {
+        let codebuddy = CodebuddyAccounts::default().quota_policy();
         for scope in ["fable", "opus", "sonnet", "haiku"] {
             for scoped_model in [None, Some(scope)] {
                 let group = crossagents_core::LimitGroup {
@@ -3960,7 +3998,7 @@ mod health_tests {
                             None,
                             None,
                             None,
-                            "codebuddy"
+                            codebuddy
                         ),
                         Health::Ok,
                         "{scope} must not block {model}"
@@ -3976,7 +4014,7 @@ mod health_tests {
                             None,
                             None,
                             None,
-                            "codebuddy"
+                            codebuddy
                         ),
                         Health::Exhausted(_)
                     ),
@@ -3992,7 +4030,7 @@ mod health_tests {
                             None,
                             None,
                             None,
-                            "codebuddy"
+                            codebuddy
                         ),
                         Health::Exhausted(_)
                     ),
@@ -4066,12 +4104,12 @@ mod health_tests {
                 None,
                 Some("luna"),
                 None,
-                "codex"
+                QuotaPolicy::default()
             ),
             Health::Ok
         );
         assert!(
-            matches!(judge_for_model_with_top(top, &groups, Some("gpt-6-luna"), Some("rate_limited"), None, Some("luna"), None, "codex"), Health::Exhausted(reason) if reason.contains("luna") && reason.contains("luna plan"))
+            matches!(judge_for_model_with_top(top, &groups, Some("gpt-6-luna"), Some("rate_limited"), None, Some("luna"), None, QuotaPolicy::default()), Health::Exhausted(reason) if reason.contains("luna") && reason.contains("luna plan"))
         );
         assert!(matches!(
             judge_for_model_with_top(
@@ -4082,11 +4120,14 @@ mod health_tests {
                 None,
                 Some("luna"),
                 Some("refused"),
-                "codex"
+                QuotaPolicy::default()
             ),
             Health::Exhausted(_)
         ));
-        for provider in ["claude", "codebuddy"] {
+        for policy in [
+            ClaudeAccounts::default().quota_policy(),
+            CodebuddyAccounts::default().quota_policy(),
+        ] {
             let group = make("fable", None, 100.0, true);
             assert!(matches!(
                 judge_for_model_with_top(
@@ -4097,7 +4138,7 @@ mod health_tests {
                     None,
                     None,
                     None,
-                    provider
+                    policy
                 ),
                 Health::Exhausted(_)
             ));
@@ -4110,7 +4151,7 @@ mod health_tests {
                     None,
                     None,
                     None,
-                    provider
+                    policy
                 ),
                 Health::Ok
             );
@@ -4143,7 +4184,7 @@ mod health_tests {
                 None,
                 None,
                 None,
-                "claude"
+                ClaudeAccounts::default().quota_policy()
             ),
             Health::Ok
         );

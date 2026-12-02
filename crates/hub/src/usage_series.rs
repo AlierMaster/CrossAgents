@@ -678,7 +678,7 @@ mod tests {
         let run_id = "0193f0aa-0000-7000-8000-000000000001".parse().unwrap();
         let mut owners = HashMap::new();
         owners.insert(
-            "s1".to_owned(),
+            "claude:s1".to_owned(),
             Owner {
                 name: "Luna".into(),
                 role: crossagents_core::Role::Worker,

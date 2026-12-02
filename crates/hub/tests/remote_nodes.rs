@@ -420,7 +420,7 @@ impl Driver for EchoDriver {
         "mac-codex"
     }
     fn kind(&self) -> DriverKind {
-        DriverKind::CodexNative
+        DriverKind::CODEX_NATIVE
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities {

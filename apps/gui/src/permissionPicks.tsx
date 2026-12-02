@@ -3,7 +3,7 @@ import type { Agent } from "@bindings/Agent";
 import type { PermissionPolicy } from "@bindings/PermissionPolicy";
 import { api } from "./api";
 import { useOperation } from "./lib/features";
-import { CURSOR_GUARD_REFUSED, PERMISSION_OPTIONS, cursorCannotGuard, permissionHint, type PermissionChoice } from "./lib/permission";
+import { PERMISSION_OPTIONS, permissionHint, type PermissionChoice } from "./lib/permission";
 
 /** `config.setting_sources`, kept as it is when only the permission changes. */
 export function settingSourcesOf(agent: Pick<Agent, "config">): string | null {
@@ -22,13 +22,13 @@ export async function applyPermission(agent: Pick<Agent, "id" | "config">, choic
 /**
  * 「危险操作怎么处理」, shared by the Agents editor, the start page and a planned task
  * (docs/tasks/perm-hub). `stack` is the editor's radio list with each choice's line; `compact`
- * is a select for the places that only have room for a chip. Cursor on Windows cannot ask
- * before each action, so 「要我确认」 is disabled there with the hub's own reason.
+ * is a select for the places that only have room for a chip. When a plugin reports
+ * `bypass_only_reason`, 「要我确认」 is disabled with the hub's own reason.
  */
 export function PermissionPicks({
   value,
   onChange,
-  plugin,
+  bypassOnlyReason,
   variant = "stack",
   label = "权限",
   disabled = false,
@@ -37,15 +37,16 @@ export function PermissionPicks({
 }: {
   value: PermissionChoice;
   onChange: (choice: PermissionChoice) => void;
-  /** The agent (or the plugin a new agent would run on): Cursor on Windows cannot guard. */
-  plugin?: string;
+  /** From `PluginInfo.bypass_only_reason`: disables `guard` and displays this exact reason. */
+  bypassOnlyReason?: string;
   variant?: "stack" | "compact";
   label?: string;
   disabled?: boolean;
   groupRef?: RefObject<HTMLDivElement | null>;
   radioName?: string;
 }) {
-  const blocked = !!plugin && cursorCannotGuard({ plugin });
+  const reason = bypassOnlyReason?.trim() || undefined;
+  const blocked = !!reason;
   // Since #retier the setting is admin (access.rs): a write device's 403 greys the picker and
   // says which level is missing, instead of failing when the form is saved.
   const settings = useOperation("agent.settings");
@@ -56,21 +57,21 @@ export function PermissionPicks({
       <span className="permission-compact">
         <select
           aria-label={label}
-          title={denied ?? (blocked ? CURSOR_GUARD_REFUSED : permissionHint(value))}
+          title={denied ?? (blocked ? reason : permissionHint(value))}
           value={value ?? ""}
           disabled={off}
           onChange={(e) => onChange(e.target.value === "" ? null : (e.target.value as PermissionPolicy))}
         >
           {PERMISSION_OPTIONS.map((option) => {
-            const cursorOff = option.value === "guard" && blocked;
+            const guardOff = option.value === "guard" && blocked;
             return (
               <option
                 key={option.value ?? "default"}
                 value={option.value ?? ""}
-                disabled={cursorOff}
-                title={cursorOff ? CURSOR_GUARD_REFUSED : option.hint}
+                disabled={guardOff}
+                title={guardOff ? reason : option.hint}
               >
-                {cursorOff ? `${option.short}（Cursor 不能选）` : option.short}
+                {guardOff ? `${option.short}（不可用）` : option.short}
               </option>
             );
           })}
@@ -82,8 +83,8 @@ export function PermissionPicks({
           </span>
         ) : (
           blocked && (
-            <span className="setting-hint" title={CURSOR_GUARD_REFUSED}>
-              Windows 上的 Cursor 不能选「要我确认」
+            <span className="setting-hint" title={reason}>
+              {reason}
             </span>
           )
         )}
@@ -98,21 +99,21 @@ export function PermissionPicks({
         </div>
       )}
       {PERMISSION_OPTIONS.map((option) => {
-        const cursorOff = option.value === "guard" && blocked;
-        const why = cursorOff ? CURSOR_GUARD_REFUSED : option.hint;
+        const guardOff = option.value === "guard" && blocked;
+        const why = guardOff ? reason : option.hint;
         return (
           <label
             key={option.value ?? "default"}
             className="field-check"
             title={why}
-            aria-disabled={cursorOff || off || undefined}
-            style={{ alignItems: "flex-start", ...(cursorOff || off ? { opacity: 0.55, cursor: "not-allowed" } : null) }}
+            aria-disabled={guardOff || off || undefined}
+            style={{ alignItems: "flex-start", ...(guardOff || off ? { opacity: 0.55, cursor: "not-allowed" } : null) }}
           >
             <input
               type="radio"
               name={radioName}
               checked={value === option.value}
-              disabled={cursorOff || off}
+              disabled={guardOff || off}
               onChange={() => onChange(option.value)}
             />
             <span style={{ display: "flex", flexDirection: "column", gap: 1 }}>

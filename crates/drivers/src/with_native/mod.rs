@@ -31,7 +31,6 @@ pub mod wire;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,15 +38,18 @@ use async_trait::async_trait;
 use crossagents_core::{
     Attachment, AttachmentKind, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver,
     DriverKind, DriverSession, McpServerSpec, PermissionPolicy, Prompt, SessionEvent,
-    SessionEventKind, SessionSpec, StopReason, TokenUsage, TurnOutcome,
+    SessionEventKind, SessionSpec, StopReason, TokenUsage,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::launch::{LaunchSpec, Launched, ProcessHandle};
+use crate::launch::{ExitInfo, ProcessHandle};
 use crate::locate::Cli;
+use crate::oneshot_stream::{
+    OneshotAdapter, OneshotLine, OneshotSession, OneshotTurnLaunch, OneshotTurnResult,
+    OneshotTurnState,
+};
 use crate::process::{hide_console, resolve_program, without_internal_env};
 use wire::{ChatArgs, Line, ModelEntry, Turn};
 
@@ -156,7 +158,7 @@ impl Driver for WithNativeDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::WithNative
+        DriverKind::WITH_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -259,14 +261,9 @@ struct Settings {
     access_mode: Option<String>,
 }
 
-/// The turn running now.
-#[derive(Clone)]
-struct Running {
-    process: Arc<ProcessHandle>,
-    request_id: Arc<Mutex<Option<String>>>,
-}
+pub type WithSession = OneshotSession<WithAdapter>;
 
-pub struct WithSession {
+pub struct WithAdapter {
     id: String,
     command: Vec<String>,
     cwd: PathBuf,
@@ -274,11 +271,8 @@ pub struct WithSession {
     files: SessionFiles,
     settings: Mutex<Settings>,
     events: mpsc::UnboundedSender<SessionEvent>,
-    totals: Mutex<TokenUsage>,
-    turn: tokio::sync::Mutex<()>,
-    running: Mutex<Option<Running>>,
-    cancelled: AtomicBool,
-    closed: AtomicBool,
+    totals: Arc<Mutex<TokenUsage>>,
+    active_request_id: Arc<Mutex<Option<String>>>,
 }
 
 fn emit(events: &mpsc::UnboundedSender<SessionEvent>, kind: SessionEventKind) {
@@ -321,7 +315,7 @@ impl WithSession {
                 session_id: id.clone(),
             },
         );
-        Ok(Self {
+        Ok(OneshotSession::with_adapter(WithAdapter {
             settings: Mutex::new(Settings {
                 model: spec.agent.model.clone().filter(|m| !m.is_empty()),
                 effort: text("effort"),
@@ -342,25 +336,98 @@ impl WithSession {
             env: spec.env,
             files,
             events: spec.events,
-            totals: Mutex::default(),
-            turn: tokio::sync::Mutex::new(()),
-            running: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        })
+            totals: Arc::default(),
+            active_request_id: Arc::default(),
+        }))
     }
+}
 
-    fn emit(&self, kind: SessionEventKind) {
-        emit(&self.events, kind);
-    }
+struct WithTurnState {
+    turn: Turn,
+    totals: Arc<Mutex<TokenUsage>>,
+    active_request_id: Arc<Mutex<Option<String>>>,
+}
 
-    async fn run(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        let _turn = self.turn.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CoreError::Agent("the session has ended".into()));
+impl OneshotTurnState for WithTurnState {
+    fn on_line(&mut self, line: &str) -> OneshotLine {
+        let translated = {
+            let mut totals = self.totals.lock().expect("totals");
+            self.turn.line(line, &mut totals)
+        };
+        if let Some(id) = &self.turn.request_id {
+            let mut known = self.active_request_id.lock().expect("request id");
+            if known.is_none() {
+                *known = Some(id.clone());
+            }
         }
-        self.cancelled.store(false, Ordering::SeqCst);
+        match translated {
+            Line::Events(events) => OneshotLine::Events(events),
+            Line::Text(text) => OneshotLine::Text(text),
+            _ => OneshotLine::Ignored,
+        }
+    }
 
+    fn finish(
+        self: Box<Self>,
+        _exit: Option<&ExitInfo>,
+        cancelled: bool,
+        _events: &mpsc::UnboundedSender<SessionEvent>,
+    ) -> OneshotTurnResult {
+        *self.active_request_id.lock().expect("request id") = None;
+        if self.turn.unknown > 0 {
+            tracing::info!(
+                unknown = self.turn.unknown,
+                "with-cli sent event types this driver does not know; they were skipped"
+            );
+        }
+        let stop_reason = if cancelled && !self.turn.finished {
+            Some(StopReason::Cancelled)
+        } else if self.turn.error.is_some() {
+            Some(StopReason::Error)
+        } else if self.turn.finished {
+            Some(StopReason::EndTurn)
+        } else {
+            None
+        };
+        OneshotTurnResult {
+            stop_reason,
+            turn_id: self.turn.request_id,
+            cancelled_overrides_stop_reason: false,
+        }
+    }
+}
+
+#[async_trait]
+impl OneshotAdapter for WithAdapter {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+
+    fn cli_label(&self) -> &'static str {
+        "with-cli"
+    }
+
+    fn output_label(&self) -> &'static str {
+        "with-cli output"
+    }
+
+    fn exit_timeout(&self) -> Duration {
+        EXIT_TIMEOUT
+    }
+
+    fn text_lines_limit(&self) -> usize {
+        TEXT_LINES
+    }
+
+    fn events(&self) -> &mpsc::UnboundedSender<SessionEvent> {
+        &self.events
+    }
+
+    fn prepare_turn(
+        &self,
+        prompt: &Prompt,
+    ) -> Result<(OneshotTurnLaunch, Box<dyn OneshotTurnState>), CoreError> {
+        *self.active_request_id.lock().expect("request id") = None;
         let mut images = Vec::new();
         let mut files = Vec::new();
         for attachment in &prompt.attachments {
@@ -384,7 +451,7 @@ impl WithSession {
                 .join(format!("message-{}.md", uuid::Uuid::new_v4()));
             std::fs::write(&path, &text)
                 .map_err(|e| CoreError::Agent(format!("cannot write {}: {e}", path.display())))?;
-            self.emit(SessionEventKind::PromptViaFile);
+            emit(&self.events, SessionEventKind::PromptViaFile);
             text = format!(
                 "The message cannot go on the command line, so it is in the attached file {}. \
                  Read all of it and treat it as the message itself.",
@@ -408,127 +475,26 @@ impl WithSession {
         });
         let (program, all_args) = crate::argv::launch_command(&self.command, args)
             .ok_or_else(|| CoreError::Agent("empty with-cli launch command".into()))?;
-
-        self.emit(SessionEventKind::TurnStarted { turn_id: None });
-        let launched = crate::launch::launch(LaunchSpec {
-            program,
-            args: all_args,
-            cwd: self.cwd.clone(),
-            env: self.env.clone(),
-            label: "with-cli".into(),
-            ..LaunchSpec::default()
-        })
-        .await;
-        let Launched {
-            stdin,
-            stdout,
-            stderr,
-            process,
-        } = match launched {
-            Ok(launched) => launched,
-            Err(err) => {
-                self.emit(SessionEventKind::Error {
-                    message: err.to_string(),
-                });
-                self.emit(SessionEventKind::TurnCompleted {
-                    turn_id: None,
-                    stop_reason: StopReason::Error,
-                });
-                return Err(err);
-            }
-        };
-        // The prompt is on the command line; nothing comes on stdin.
-        drop(stdin);
-        let running = Running {
-            process: Arc::new(process),
-            request_id: Arc::default(),
-        };
-        *self.running.lock().expect("running") = Some(running.clone());
-
-        let mut turn = Turn::default();
-        let mut text_lines = Vec::new();
-        let mut lines = BufReader::new(stdout).lines();
-        loop {
-            let line = match lines.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::debug!(%err, "with-cli output");
-                    break;
-                }
-            };
-            let translated = {
-                let mut totals = self.totals.lock().expect("totals");
-                turn.line(&line, &mut totals)
-            };
-            if let Some(id) = &turn.request_id {
-                let mut known = running.request_id.lock().expect("request id");
-                if known.is_none() {
-                    *known = Some(id.clone());
-                }
-            }
-            match translated {
-                Line::Events(events) => {
-                    for event in events {
-                        let _ = self.events.send(event);
-                    }
-                }
-                Line::Text(text) if text_lines.len() < TEXT_LINES => text_lines.push(text),
-                _ => {}
-            }
-        }
-        let exit = running.process.exit_within(EXIT_TIMEOUT).await;
-        if exit.is_none() {
-            running.process.start_kill();
-        }
-        *self.running.lock().expect("running") = None;
-        if turn.unknown > 0 {
-            tracing::info!(
-                unknown = turn.unknown,
-                "with-cli sent event types this driver does not know; they were skipped"
-            );
-        }
-
-        let cancelled = self.cancelled.load(Ordering::SeqCst);
-        let stop_reason = if cancelled && !turn.finished {
-            StopReason::Cancelled
-        } else if turn.error.is_some() {
-            StopReason::Error
-        } else if turn.finished {
-            StopReason::EndTurn
-        } else {
-            let what = match exit {
-                Some(exit) => exit.describe("with-cli"),
-                None => "with-cli stopped answering".to_owned(),
-            };
-            let message = if text_lines.is_empty() {
-                stderr
-                    .describe(&format!("{what} before the turn ended"))
-                    .await
-            } else {
-                format!("{what}: {}", text_lines.join("\n"))
-            };
-            self.emit(SessionEventKind::Error { message });
-            StopReason::Error
-        };
-        let turn_id = turn.request_id.clone();
-        self.emit(SessionEventKind::TurnCompleted {
-            turn_id: turn_id.clone(),
-            stop_reason,
-        });
-        Ok(TurnOutcome {
-            stop_reason,
-            turn_id,
-        })
+        Ok((
+            OneshotTurnLaunch {
+                program,
+                args: all_args,
+                cwd: self.cwd.clone(),
+                env: self.env.clone(),
+                label: "with-cli".into(),
+                stdin: None,
+            },
+            Box::new(WithTurnState {
+                turn: Turn::default(),
+                totals: self.totals.clone(),
+                active_request_id: self.active_request_id.clone(),
+            }),
+        ))
     }
 
     /// Asks with-cli to stop the turn, then makes sure its process ends.
-    async fn stop(&self) {
-        let Some(running) = self.running.lock().expect("running").clone() else {
-            return;
-        };
-        self.cancelled.store(true, Ordering::SeqCst);
-        let request_id = running.request_id.lock().expect("request id").clone();
+    async fn stop_running(&self, process: &Arc<ProcessHandle>) {
+        let request_id = self.active_request_id.lock().expect("request id").clone();
         if let (Some(request_id), Some((program, extra))) = (request_id, self.command.split_first())
         {
             let mut cancel = Command::new(resolve_program(program));
@@ -549,40 +515,12 @@ impl WithSession {
                 Err(_) => tracing::debug!("with-cli cancel did not answer"),
             }
         }
-        if running.process.exit_within(CANCEL_TIMEOUT).await.is_none() {
-            running.process.start_kill();
+        if process.exit_within(CANCEL_TIMEOUT).await.is_none() {
+            process.start_kill();
         }
     }
-}
 
-#[async_trait]
-impl DriverSession for WithSession {
-    fn session_id(&self) -> &str {
-        &self.id
-    }
-
-    async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
-        self.run(&Prompt::text(text)).await
-    }
-
-    async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        self.run(prompt).await
-    }
-
-    async fn interrupt(&self) -> Result<(), CoreError> {
-        self.stop().await;
-        Ok(())
-    }
-
-    /// Nothing runs between turns, so there is nothing to release.
-    async fn suspend(&self) -> Result<(), CoreError> {
-        if self.running.lock().expect("running").is_some() {
-            return Err(CoreError::Agent("a turn is running".into()));
-        }
-        Ok(())
-    }
-
-    async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+    fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
         let mut settings = self.settings.lock().expect("settings");
         if let Some(model) = model {
             settings.model = Some(model.to_owned()).filter(|m| !m.is_empty());
@@ -593,10 +531,7 @@ impl DriverSession for WithSession {
         Ok(())
     }
 
-    async fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.stop().await;
-        let _guard = self.turn.lock().await;
+    fn cleanup(&self) {
         self.files.remove();
     }
 }
@@ -1024,7 +959,7 @@ mod tests {
     fn the_cli_list_replaces_the_fallback_unless_pinned() {
         let driver =
             WithNativeDriver::new("with", Cli::at(vec!["with-cli".into()]), vec!["a".into()]);
-        assert_eq!(driver.kind(), DriverKind::WithNative);
+        assert_eq!(driver.kind(), DriverKind::WITH_NATIVE);
         assert_eq!(driver.models(), ["a"]);
         // Before the CLI answers, the description's own list is what it offers and no model
         // knows its levels.

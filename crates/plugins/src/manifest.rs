@@ -39,11 +39,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crossagents_core::DriverKind;
+use crossagents_core::{
+    DeviceOs, DriverKind, EgressPolicy, NativeRulesConfig, ReasoningMode, SettingsControlMeta,
+    VendorRegion,
+};
 use crossagents_drivers::locate::{Install, Locator};
 use serde::Deserialize;
 
-use crate::PluginConfig;
+use crate::{AccountAdapterConfig, PluginConfig, deserialize_account_adapter};
 
 pub const MANIFEST: &str = "plugin.toml";
 
@@ -76,6 +79,38 @@ struct Manifest {
     locate: Locator,
     #[serde(default)]
     install: Install,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    region: Option<VendorRegion>,
+    #[serde(default)]
+    default_model_family: Option<String>,
+    #[serde(default)]
+    reasoning_mode: ReasoningMode,
+    #[serde(default)]
+    default_egress: Option<EgressPolicy>,
+    #[serde(default)]
+    unverified_when_empty: bool,
+    #[serde(default)]
+    allowed_drivers: Vec<DriverKind>,
+    #[serde(default)]
+    rules: NativeRulesConfig,
+    #[serde(default)]
+    mcp_tool_instructions: Option<String>,
+    #[serde(default)]
+    bypass_only_os: Vec<DeviceOs>,
+    #[serde(default)]
+    bypass_only_reason: Option<String>,
+    #[serde(default)]
+    settings_control: Option<SettingsControlMeta>,
+    #[serde(
+        default,
+        alias = "account",
+        deserialize_with = "deserialize_account_adapter"
+    )]
+    account_adapter: Option<AccountAdapterConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +138,15 @@ fn default_protocol() -> String {
     "acp".into()
 }
 
+/// Loads a single plugin directory's `plugin.toml`, resolving relative executable paths
+/// against `plugin_dir` and recording `plugin_dir` on the resulting [`PluginConfig`].
+pub fn load_manifest_in(plugin_dir: &Path) -> Result<(String, PluginConfig, PathBuf), String> {
+    let path = plugin_dir.join(MANIFEST);
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let (name, config) = parse_in(&text, &path.display().to_string(), Some(plugin_dir))?;
+    Ok((name, config, path))
+}
+
 /// Plugins found in `dir` (with the manifest each came from), plus a warning for every
 /// manifest that could not be used.
 pub fn load_dir(dir: &Path) -> (Vec<(String, PluginConfig, PathBuf)>, Vec<String>) {
@@ -118,17 +162,9 @@ pub fn load_dir(dir: &Path) -> (Vec<(String, PluginConfig, PathBuf)>, Vec<String
         .collect();
     dirs.sort();
     for plugin_dir in dirs {
-        let path = plugin_dir.join(MANIFEST);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                warnings.push(format!("{}: {err}", path.display()));
-                continue;
-            }
-        };
-        match parse_in(&text, &path.display().to_string(), Some(&plugin_dir)) {
-            Ok(entry) => plugins.push((entry.0, entry.1, path)),
-            Err(err) => warnings.push(format!("{}: {err}", path.display())),
+        match load_manifest_in(&plugin_dir) {
+            Ok(entry) => plugins.push(entry),
+            Err(err) => warnings.push(format!("{}: {err}", plugin_dir.join(MANIFEST).display())),
         }
     }
     (plugins, warnings)
@@ -139,23 +175,46 @@ pub(crate) fn parse(text: &str, origin: &str) -> Result<(String, PluginConfig), 
     parse_in(text, origin, None)
 }
 
+fn rewrite_relative_program(program: &mut String, plugin_dir: Option<&Path>) {
+    // A relative path with a directory part points inside the plugin.
+    if (program.contains('/') || program.contains('\\'))
+        && Path::new(program).is_relative()
+        && let Some(dir) = plugin_dir
+    {
+        *program = dir.join(&*program).display().to_string();
+    }
+}
+
 fn parse_in(
     text: &str,
     origin: &str,
     plugin_dir: Option<&Path>,
 ) -> Result<(String, PluginConfig), String> {
     let manifest: Manifest = toml::from_str(text).map_err(|e| e.to_string())?;
-    if !matches!(manifest.protocol.as_str(), "acp" | "native") {
+    if !matches!(manifest.protocol.as_str(), "acp" | "native" | "driver-rpc") {
         return Err(format!(
-            "unsupported protocol {:?} (only \"acp\" and \"native\")",
+            "unsupported protocol {:?} (only \"acp\", \"native\", and \"driver-rpc\")",
             manifest.protocol
         ));
     }
     if crossagents_core::validate_slug(&manifest.name).is_err() {
         return Err(format!("invalid plugin name {:?}", manifest.name));
     }
-    let driver = manifest.driver.unwrap_or_default();
-    if driver == DriverKind::AcpGeneric && manifest.command.is_empty() {
+    let driver = match manifest.protocol.as_str() {
+        "driver-rpc" => Some(manifest.driver.clone().unwrap_or(DriverKind::DRIVER_RPC)),
+        _ => manifest.driver.clone(),
+    };
+    let effective_driver = driver.clone().unwrap_or_default();
+    let is_builtin_overlay =
+        plugin_dir.is_some() && crate::builtin::config(&manifest.name).is_some();
+    if effective_driver.is_driver_rpc() && manifest.command.is_empty() {
+        return Err("command is empty".into());
+    }
+    if manifest.protocol == "acp"
+        && effective_driver.is_acp()
+        && manifest.command.is_empty()
+        && !is_builtin_overlay
+    {
         return Err("command is empty".into());
     }
     let (models, efforts) = match manifest.models {
@@ -171,17 +230,17 @@ fn parse_in(
     };
     let mut command = manifest.command;
     let mut native_command = manifest.native_command;
+    let mut account_adapter = manifest.account_adapter;
     for program in [command.first_mut(), native_command.first_mut()]
         .into_iter()
         .flatten()
     {
-        // A relative path with a directory part points inside the plugin.
-        if (program.contains('/') || program.contains('\\'))
-            && Path::new(program).is_relative()
-            && let Some(dir) = plugin_dir
-        {
-            *program = dir.join(&*program).display().to_string();
-        }
+        rewrite_relative_program(program, plugin_dir);
+    }
+    if let Some(adapter) = account_adapter.as_mut()
+        && let Some(program) = adapter.command.first_mut()
+    {
+        rewrite_relative_program(program, plugin_dir);
     }
     tracing::debug!(origin, name = manifest.name, "agent description");
     Ok((
@@ -190,7 +249,7 @@ fn parse_in(
             command,
             models,
             model_env: manifest.model_env,
-            driver: manifest.driver,
+            driver,
             native_command,
             efforts,
             min_version: manifest.min_version,
@@ -198,6 +257,21 @@ fn parse_in(
             locate: manifest.locate,
             install: manifest.install,
             move_cwd: None,
+            display_name: manifest.display_name,
+            icon: manifest.icon,
+            region: manifest.region,
+            default_model_family: manifest.default_model_family,
+            reasoning_mode: manifest.reasoning_mode,
+            default_egress: manifest.default_egress,
+            unverified_when_empty: manifest.unverified_when_empty,
+            allowed_drivers: manifest.allowed_drivers,
+            rules: manifest.rules,
+            mcp_tool_instructions: manifest.mcp_tool_instructions,
+            bypass_only_os: manifest.bypass_only_os,
+            bypass_only_reason: manifest.bypass_only_reason,
+            settings_control: manifest.settings_control,
+            account_adapter,
+            plugin_dir: plugin_dir.map(Path::to_path_buf),
             described_by: None,
         },
     ))
@@ -267,7 +341,7 @@ mod tests {
         assert_eq!(plugins.len(), 1, "{warnings:?}");
         let (name, config, manifest_path) = &plugins[0];
         assert_eq!(name, "cx");
-        assert_eq!(config.driver, Some(DriverKind::CodexNative));
+        assert_eq!(config.driver, Some(DriverKind::CODEX_NATIVE));
         assert!(manifest_path.ends_with("plugin.toml"), "{manifest_path:?}");
         assert!(Path::new(&config.native_command[0]).is_absolute());
         assert_eq!(config.efforts, ["low", "high"]);
@@ -343,5 +417,136 @@ mod tests {
         assert!(config.locate.paths.get_for("windows").is_some());
         assert!(config.locate.paths.get_for("linux").is_none());
         assert_eq!(config.install.hint.as_deref(), Some("npm install -g demo"));
+    }
+
+    #[test]
+    fn a_description_can_declare_metadata_rules_and_controls() {
+        let (name, config) = parse(
+            r#"
+            name = "demo-cn"
+            display_name = "Demo CN"
+            icon = "demo"
+            driver = "qoder-native"
+            region = "china"
+            default_model_family = "claude"
+            reasoning_mode = "hybrid"
+            default_egress = "proxy_only"
+            unverified_when_empty = true
+            allowed_drivers = ["qoder-native"]
+            mcp_tool_instructions = "Call tools via mcp__crossagents__<tool>."
+            bypass_only_os = ["windows"]
+            bypass_only_reason = "Bypass required on Windows"
+
+            [install]
+            hint = "demo install"
+
+            [install.deprecated_via]
+            npm = "use native installer"
+
+            [rules]
+            files = ["AGENTS.md"]
+            requires_project_setting_source = true
+            shadowed_by = ["DEMO.md"]
+
+            [settings_control]
+            label = "Demo settings"
+            allow_hooks = true
+
+            [[settings_control.presets]]
+            value = "default"
+            label = "Project and local"
+            "#,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(name, "demo-cn");
+        assert_eq!(config.display_name.as_deref(), Some("Demo CN"));
+        assert_eq!(config.icon.as_deref(), Some("demo"));
+        assert_eq!(config.region, Some(VendorRegion::China));
+        assert_eq!(config.default_model_family.as_deref(), Some("claude"));
+        assert_eq!(config.reasoning_mode, ReasoningMode::Hybrid);
+        assert_eq!(config.default_egress, Some(EgressPolicy::ProxyOnly));
+        assert!(config.unverified_when_empty);
+        assert_eq!(config.allowed_drivers, [DriverKind::QODER_NATIVE]);
+        assert_eq!(
+            config.mcp_tool_instructions.as_deref(),
+            Some("Call tools via mcp__crossagents__<tool>.")
+        );
+        assert_eq!(config.bypass_only_os, [DeviceOs::Windows]);
+        assert_eq!(
+            config.bypass_only_reason.as_deref(),
+            Some("Bypass required on Windows")
+        );
+        assert_eq!(
+            config
+                .install
+                .deprecated_via
+                .get("npm")
+                .map(String::as_str),
+            Some("use native installer")
+        );
+        assert_eq!(config.rules.files, ["AGENTS.md"]);
+        assert!(config.rules.requires_project_setting_source);
+        assert_eq!(config.rules.shadowed_by, ["DEMO.md"]);
+        let ctrl = config.settings_control.as_ref().unwrap();
+        assert_eq!(ctrl.label, "Demo settings");
+        assert!(ctrl.allow_hooks);
+        assert_eq!(ctrl.presets.len(), 1);
+        assert_eq!(ctrl.presets[0].value, "default");
+        assert_eq!(ctrl.presets[0].label, "Project and local");
+    }
+
+    #[test]
+    fn supports_driver_rpc_account_adapter_and_builtin_partial_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "rpc-vendor",
+            r#"
+            name = "rpc-vendor"
+            protocol = "driver-rpc"
+            command = ["node", "driver.mjs"]
+            models = ["v1"]
+
+            [account]
+            command = ["./bin/acct", "--serve"]
+            home_env = "RPC_HOME"
+            default_home = "~/.rpc-vendor"
+            timeout_secs = 15
+            "#,
+        );
+        write(
+            dir.path(),
+            "rpc-missing-cmd",
+            "name = \"rpc-missing-cmd\"\nprotocol = \"driver-rpc\"\n",
+        );
+        write(
+            dir.path(),
+            "claude",
+            "name = \"claude\"\nverified = [\"2.2\"]\naccount_adapter = [\"node\", \"acct.mjs\"]\n",
+        );
+        let (plugins, warnings) = load_dir(dir.path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("command is empty"), "{warnings:?}");
+
+        let by_name: std::collections::BTreeMap<_, _> =
+            plugins.into_iter().map(|(n, c, _)| (n, c)).collect();
+        let rpc = by_name.get("rpc-vendor").unwrap();
+        assert_eq!(rpc.default_driver(), DriverKind::DRIVER_RPC);
+        assert_eq!(rpc.command, ["node", "driver.mjs"]);
+        assert_eq!(rpc.plugin_dir.as_deref(), Some(dir.path().join("rpc-vendor").as_path()));
+        let acct = rpc.account_adapter.as_ref().unwrap();
+        assert!(Path::new(&acct.command[0]).is_absolute(), "{:?}", acct.command);
+        assert_eq!(acct.home_env.as_deref(), Some("RPC_HOME"));
+        assert_eq!(acct.timeout_secs, Some(15));
+        assert!(rpc.requires_trust(false));
+
+        let claude = by_name.get("claude").unwrap();
+        assert_eq!(claude.verified, ["2.2"]);
+        assert_eq!(
+            claude.account_adapter.as_ref().unwrap().command,
+            ["node", "acct.mjs"]
+        );
+        assert!(claude.requires_trust(true));
     }
 }

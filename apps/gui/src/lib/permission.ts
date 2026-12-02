@@ -3,6 +3,7 @@
 
 import type { JsonValue } from "@bindings/serde_json/JsonValue";
 import type { PermissionPolicy } from "@bindings/PermissionPolicy";
+import type { PluginInfo } from "@bindings/PluginInfo";
 
 /** The agent's own permission; `null` follows the run / the plugin's default. */
 export type PermissionChoice = PermissionPolicy | null;
@@ -40,21 +41,21 @@ export function permissionOf(agent: { config?: unknown }): PermissionChoice {
   return value === "guard" || value === "bypass" || value === "deny" ? value : null;
 }
 
-/** Whether this machine is Windows, which is where Cursor cannot ask before each action. */
-export function onWindows(): boolean {
-  const nav = typeof navigator === "undefined" ? undefined : navigator;
-  if (!nav) return false;
-  return /^Win/i.test(nav.platform ?? "") || /Windows/i.test(nav.userAgent ?? "");
+/** Why this plugin cannot use non-bypass permissions (`guard`) on its execution node, when reported by the hub. */
+export function bypassOnlyReasonOf(plugin?: Pick<PluginInfo, "bypass_only_reason"> | null): string | undefined {
+  const reason = plugin?.bypass_only_reason?.trim();
+  return reason || undefined;
 }
 
-/**
- * Cursor has no permission prompt on Windows (crates/orchestrator/src/approval.rs
- * `unusable_on_platform`), so the hub refuses to set it to guard there. The GUI greys that
- * choice out with the hub's own sentence instead of letting the save fail.
- */
-export const CURSOR_GUARD_REFUSED = "Cursor cannot ask before each action on Windows; set this agent's permission to 自动执行 (bypass)";
-
-/** True for a Cursor agent on this Windows machine: 「危险操作要我确认」 is not available. */
-export function cursorCannotGuard(agent: { plugin?: string }, windows = onWindows()): boolean {
-  return windows && agent.plugin === "cursor";
+/** True when an agent's `unusable` message indicates a permission restriction for a bypass-only plugin. */
+export function isPermissionUnusable(unusable: string | undefined, bypassOnlyReason: string | undefined): boolean {
+  if (!unusable || !bypassOnlyReason) return false;
+  const text = unusable.toLowerCase();
+  return (
+    text.includes(bypassOnlyReason.toLowerCase()) ||
+    text.includes("permission") ||
+    text.includes("bypass") ||
+    text.includes("权限") ||
+    text.includes("自动执行")
+  );
 }

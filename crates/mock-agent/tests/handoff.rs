@@ -214,7 +214,7 @@ async fn a_quota_reroute_is_a_reroute_card_with_the_same_reason() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },

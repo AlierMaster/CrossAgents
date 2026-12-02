@@ -1375,8 +1375,8 @@ function ModelSwitcherModal({
       <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
         <div className="sheet-head">
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-            <ModelMark plugin={agent.plugin} model={model || agent.model} size={16} />
-            <strong>切换模型 · {vendorName(agent.plugin)}</strong>
+            <ModelMark plugin={agent.plugin} model={model || agent.model} defaultFamily={plugin?.default_model_family} icon={plugin?.icon} size={16} />
+            <strong>切换模型 · {vendorName(agent.plugin, plugin)}</strong>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}>
             <X size={17} />

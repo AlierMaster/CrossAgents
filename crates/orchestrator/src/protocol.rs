@@ -219,14 +219,6 @@ survive turn boundaries or CLI restarts, launch them as hub-managed background j
 running status to the person, and automatically wakes you with the exit code and tail output when \
 they finish.";
 
-/// Codex names MCP tools `mcp__<server>__<tool>`, and its code-mode models (`tool_mode:
-/// code_mode_only`, e.g. gpt-6-luna) see no tool but `exec`: told only "call task_complete",
-/// they find nothing by that name and end the turn without reporting.
-const CODEX_TOOLS: &str = "In Codex the `crossagents` tools are named \
-`mcp__crossagents__<tool>`, e.g. `mcp__crossagents__task_complete`. If your only tool is \
-`exec`, call them from it: `text(await tools.mcp__crossagents__task_complete({task_id, \
-summary}))`.";
-
 /// The guide for `agent` in `groups` ([`crate::Orchestrator::groups`]): the role's it holds,
 /// and what a conversation outside any run may do. A plain chat holds no role and gets no
 /// run workflow (docs/SESSION-FIRST.md §7).
@@ -235,10 +227,21 @@ pub fn guide_for(agent: &Agent, groups: &[Group]) -> String {
 }
 
 /// Like [`guide_for`], with `has_mcp` saying whether the `crossagents` collaboration MCP server
-/// is actually mounted in the session. When `false` (for drivers without per-session MCP such as
-/// `antigravity-native`, or when `mcp_command` is empty), MCP tool documentation is omitted so
-/// the session does not spend tokens on tools it cannot call.
+/// is actually mounted in the session. When `false` (for drivers without per-session MCP or
+/// when `mcp_command` is empty), MCP tool documentation is omitted so the session does not
+/// spend tokens on tools it cannot call.
 pub fn guide_for_session(agent: &Agent, groups: &[Group], has_mcp: bool) -> String {
+    guide_for_session_with_note(agent, groups, has_mcp, None)
+}
+
+/// Like [`guide_for_session`], appending optional profile-specific MCP tool instructions
+/// (`mcp_note`) when `has_mcp` is true and `mcp_note` is non-empty.
+pub fn guide_for_session_with_note(
+    _agent: &Agent,
+    groups: &[Group],
+    has_mcp: bool,
+    mcp_note: Option<&str>,
+) -> String {
     if !has_mcp {
         return format!("{COMMON_NO_MCP}\n\n{LOCKS_NO_MCP}");
     }
@@ -261,9 +264,9 @@ pub fn guide_for_session(agent: &Agent, groups: &[Group], has_mcp: bool) -> Stri
         text.push_str("\n\n");
         text.push_str(CONVERSATION);
     }
-    if agent.plugin == "codex" {
+    if let Some(note) = mcp_note.map(str::trim).filter(|s| !s.is_empty()) {
         text.push_str("\n\n");
-        text.push_str(CODEX_TOOLS);
+        text.push_str(note);
     }
     text
 }
@@ -400,14 +403,23 @@ mod tests {
     }
 
     #[test]
-    fn codex_agents_learn_how_their_tools_are_named() {
-        let codex = guide_for(&worker("codex"), &groups_of(&worker("codex"), None));
-        assert!(
-            codex.contains("tools.mcp__crossagents__task_complete"),
-            "{codex}"
+    fn session_guide_appends_optional_mcp_note_only_when_mcp_is_mounted() {
+        let agent = worker("codex");
+        let groups = groups_of(&agent, None);
+        let note = "Tools are named `mcp__crossagents__<tool>`.";
+        let with_note = guide_for_session_with_note(&agent, &groups, true, Some(note));
+        assert!(with_note.ends_with(&format!("\n\n{note}")), "{with_note}");
+
+        let without_note = guide_for_session_with_note(&agent, &groups, true, None);
+        assert!(!without_note.contains("mcp__crossagents__"), "{without_note}");
+        assert_eq!(guide_for(&agent, &groups), without_note);
+        assert_eq!(
+            guide_for_session_with_note(&agent, &groups, true, Some("  \n")),
+            without_note
         );
-        let claude = guide_for(&worker("claude"), &groups_of(&worker("claude"), None));
-        assert!(!claude.contains("mcp__crossagents__"), "{claude}");
+
+        let no_mcp = guide_for_session_with_note(&agent, &groups, false, Some(note));
+        assert!(!no_mcp.contains("mcp__crossagents__"), "{no_mcp}");
     }
 
     #[test]

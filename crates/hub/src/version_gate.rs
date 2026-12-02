@@ -32,7 +32,7 @@ pub async fn check(agent: &Agent, plugins: &PluginRegistry) -> Result<(), CoreEr
         Some(status) => status.located.and_then(|located| located.version),
         None => None,
     };
-    match refusal(&agent.plugin, config, version.as_deref()) {
+    match refusal(&agent.plugin, &config, version.as_deref()) {
         Some(why) => Err(CoreError::Agent(why)),
         None => Ok(()),
     }

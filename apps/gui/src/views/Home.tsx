@@ -22,7 +22,7 @@ import { ReasoningPicks } from "../reasoningPicks";
 import { reasoningWorkerRequest, type ReasoningChoice } from "../lib/workerModels";
 import { effortLabel, effortLevels, effortOf, prettyModel, shortModelLabel, vendorLabel, workerModelFor, accountOf } from "../lib/models";
 import { chatBody, newChatRequest, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
-import { configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
+import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import * as draft from "../lib/draft";
 import { useQuota } from "./Quota";
@@ -363,7 +363,8 @@ export function HomeView({
   // Effort levels of the vendor and model picked: the chat's model, or the run's lead. A
   // model the CLI reports levels for takes exactly those; one it does not name takes the
   // plugin's list. A picked session keeps its own, so there is nothing to choose.
-  const effortPlugin = plugins.data?.find((p) => p.name === (mode === "chat" ? chatModel?.plugin : leadPlugin));
+  const pluginInfoOf = (name?: string) => (name ? plugins.data?.find((p) => p.name === name) : undefined);
+  const effortPlugin = pluginInfoOf(mode === "chat" ? chatModel?.plugin : leadPlugin);
   const effortModel = mode === "chat" ? chatModel?.model : leadModel;
   const levels = chosenSession || chosenImport
     ? []
@@ -372,8 +373,8 @@ export function HomeView({
   const effortOn = levels.some((l) => l.value === effortWanted) ? effortWanted : "";
   const effort = effortOn || undefined;
   const activeChoice: Choice | undefined = mode === "chat" ? chatModel : lead?.kind === "model" ? lead : leadAgent?.model ? { plugin: leadAgent.plugin, model: leadAgent.model, account: accountOf(leadAgent) } : undefined;
-  const activePlugin = plugins.data?.find((p) => p.name === activeChoice?.plugin);
-  const workerPlugin = plugins.data?.find((p) => p.name === (chosenWorker?.plugin ?? leadPlugin));
+  const activePlugin = pluginInfoOf(activeChoice?.plugin);
+  const workerPlugin = pluginInfoOf(chosenWorker?.plugin ?? leadPlugin);
   const workerModel = chosenWorker?.model ?? workerModelFor(workerPlugin?.models ?? [], leadModel ?? "");
   const workerKey = JSON.stringify([chosenWorker?.id, workerPlugin?.name, workerModel]);
   const workerOverride = workerReasoning?.key === workerKey ? workerReasoning.choice : undefined;
@@ -445,7 +446,7 @@ export function HomeView({
       if (model) return pick(p.name, model);
     }
     for (const p of offered) {
-      if (!usesVariantReasoning(p.name)) continue;
+      if (!usesVariantReasoning(p)) continue;
       const model = p.models.find((x) => cursorMode(x).base.toLowerCase() === wanted);
       if (model) return pick(p.name, model);
     }
@@ -567,7 +568,7 @@ export function HomeView({
       const workerChoice: Choice = { plugin: planner.plugin, model: workerModelFor(models, planner.model ?? leadModel ?? models[0] ?? ""), account: accountOf(planner) };
       const workerTemplate = chosenWorker ?? (await agentFor("worker", workerChoice, where, undefined, true, workerPermission));
       const reasoningWorker = workerOverride
-        ? reasoningWorkerRequest(workerTemplate, where, workerOverride)
+        ? reasoningWorkerRequest(workerTemplate, where, workerOverride, pluginInfoOf(workerTemplate.plugin))
         : undefined;
       const workerAgent = reasoningWorker
         ? await api.createAgent({ ...reasoningWorker, config: configWithPermission(reasoningWorker.config, workerPermission) })
@@ -777,10 +778,11 @@ export function HomeView({
     const favItems: MenuItem[] = [];
     const grouped = offered.flatMap((p: PluginInfo): MenuItem[] => {
       const logins = accountsOf(p.name);
-      const groups = logins.length > 1 ? logins.map((a) => ({ account: a.account.id, title: `${vendorLabel(p.name)} · ${a.account.label || a.account.id}` })) : [{ account: undefined, title: vendorLabel(p.name) }];
+      const label = vendorLabel(p.name, p);
+      const groups = logins.length > 1 ? logins.map((a) => ({ account: a.account.id, title: `${label} · ${a.account.label || a.account.id}` })) : [{ account: undefined, title: label }];
       return groups.flatMap(({ account, title }): MenuItem[] => [
         { kind: "header", key: `h-${p.name}-${account ?? ""}`, label: title },
-        ...reasoningModels(p.name, modelsFor(p, account), modelsFor(p, account).find((m) => isOn({ plugin: p.name, model: m, ...(account ? { account } : {}) }))).map((m): MenuItem => {
+        ...reasoningModels(p, modelsFor(p, account), modelsFor(p, account).find((m) => isOn({ plugin: p.name, model: m, ...(account ? { account } : {}) }))).map((m): MenuItem => {
           const choice: Choice = { plugin: p.name, model: m, ...(account ? { account } : {}) };
           const display = modelDisplay(p.name, m, quota.data?.accounts ?? [], account);
           const fkey = favoriteKey(p.name, m, account);
@@ -788,10 +790,10 @@ export function HomeView({
           const item: MenuItem = {
             kind: "item",
             key: `${p.name}/${account ?? ""}/${m}`,
-            label: usesVariantReasoning(p.name) ? prettyModel(cursorMode(m).base) : display.label,
+            label: usesVariantReasoning(p) ? prettyModel(cursorMode(m).base) : display.label,
             sub: m,
-            searchText: [vendorLabel(p.name), display.description].filter(Boolean).join(" "),
-            icon: <VendorMark plugin={p.name} size={14} />,
+            searchText: [label, display.description].filter(Boolean).join(" "),
+            icon: <VendorMark plugin={p} size={14} />,
             on: isOn(choice),
             starred,
             onToggleStar: () => toggleFavorite(fkey),
@@ -875,35 +877,39 @@ export function HomeView({
       };
     }),
     ...(importList.length > 0 || sessionRepo
-      ? [{ kind: "header", key: "h-import", label: importAllDirs ? `${t("session.localCodex")}（全部目录）` : t("session.localCodex") } satisfies MenuItem]
+      ? [{ kind: "header", key: "h-import", label: importAllDirs ? `${t("session.localCli")}（全部目录）` : t("session.localCli") } satisfies MenuItem]
       : []),
-    ...shownImports.map((c): MenuItem => ({
-      kind: "item",
-      key: `imp/${c.session_id}`,
-      label: c.title || c.session_id.slice(0, 8),
-      sub: [
-        c.model ? shortModelLabel(c.model) : "Codex",
-        t("session.importTurns", { n: c.turns }),
-        shortAgo(c.updated_at),
-        (!sessionRepo || importAllDirs) && c.cwd ? wsName(c.cwd) : undefined,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      searchText: [c.title, c.cwd, c.model, c.session_id, "codex"].filter(Boolean).join(" "),
-      subDir: "ltr",
-      icon: <VendorMark plugin={c.plugin} size={16} />,
-      on: chosenImport?.session_id === c.session_id,
-      onPick: () => {
-        setImportPick(c);
-        setSessionId(undefined);
-      },
-    })),
+    ...shownImports.map((c): MenuItem => {
+      const p = pluginInfoOf(c.plugin);
+      const vendor = p?.display_name ?? vendorLabel(c.plugin, p);
+      return {
+        kind: "item",
+        key: `imp/${c.session_id}`,
+        label: c.title || c.session_id.slice(0, 8),
+        sub: [
+          c.model ? shortModelLabel(c.model) : vendor,
+          t("session.importTurns", { n: c.turns }),
+          shortAgo(c.updated_at),
+          (!sessionRepo || importAllDirs) && c.cwd ? wsName(c.cwd) : undefined,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        searchText: [c.title, c.cwd, c.model, c.session_id, c.plugin, vendor].filter(Boolean).join(" "),
+        subDir: "ltr",
+        icon: <VendorMark plugin={p ?? c.plugin} size={16} />,
+        on: chosenImport?.session_id === c.session_id,
+        onPick: () => {
+          setImportPick(c);
+          setSessionId(undefined);
+        },
+      };
+    }),
     ...(importList.length > IMPORT_CAP
       ? [
           {
             kind: "item",
             key: "imp-more",
-            label: importShowAll ? "收起本地会话" : `显示全部 ${importList.length} 条本地 Codex 会话`,
+            label: importShowAll ? "收起本地会话" : `显示全部 ${importList.length} 条本地 CLI 会话`,
             keepOpen: true,
             onPick: () => setImportShowAll((v) => !v),
           } satisfies MenuItem,
@@ -914,7 +920,7 @@ export function HomeView({
           {
             kind: "item",
             key: "imp-scope",
-            label: importAllDirs ? "仅看当前项目的 Codex 会话" : "查看所有目录的 Codex 会话",
+            label: importAllDirs ? "仅看当前项目的本地 CLI 会话" : "查看所有目录的本地 CLI 会话",
             keepOpen: true,
             onPick: () => {
               setImportAllDirs((v) => !v);
@@ -947,9 +953,10 @@ export function HomeView({
     ) : undefined;
   /** "Claude Opus 5.5", plus the login when the vendor has more than one. */
   const choiceLabel = (c: Choice) => {
+    const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(c.plugin) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
-    return `${vendorLabel(c.plugin)} ${label}${login ? ` · ${login}` : ""}`;
+    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
+    return `${vendorLabel(c.plugin, p)} ${label}${login ? ` · ${login}` : ""}`;
   };
   /**
    * What a chip writes: only the model's own name, without the vendor and without a gateway's
@@ -958,8 +965,9 @@ export function HomeView({
    * The whole name stays in the chip's tooltip.
    */
   const chipLabel = (c: Choice) => {
+    const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(c.plugin) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
+    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
     return `${shortModelLabel(label)}${login ? ` · ${login}` : ""}`;
   };
 
@@ -1156,7 +1164,7 @@ export function HomeView({
                 />
               )}
               {/* After the model it applies to: the chat's, or the run lead's. */}
-              {!chosenSession && !chosenImport && activeChoice && usesVariantReasoning(activePlugin?.name) && (
+              {!chosenSession && !chosenImport && activeChoice && usesVariantReasoning(activePlugin) && (
                 <ReasoningPicks
                   plugin={activePlugin}
                   model={activeChoice.model}
@@ -1232,7 +1240,7 @@ export function HomeView({
                 label={t("home.permission")}
                 value={chatPermission}
                 onChange={setChatPerm}
-                plugin={chosenImport?.plugin ?? chosenSession?.agent.plugin ?? chatModel?.plugin}
+                bypassOnlyReason={bypassOnlyReasonOf(pluginInfoOf(chosenImport?.plugin ?? chosenSession?.agent.plugin ?? chatModel?.plugin))}
               />
             </Field>
             {!isRemoteNode && cwd && !chosenSession && !chosenImport && (
@@ -1272,7 +1280,7 @@ export function HomeView({
                     label={t("home.permission")}
                     value={workerPermission}
                     onChange={setWorkPerm}
-                    plugin={chosenWorker?.plugin ?? leadPlugin}
+                    bypassOnlyReason={bypassOnlyReasonOf(workerPlugin)}
                   />
                 </div>
                 <div className="reasoning-picks"><ReasoningPicks plugin={workerPlugin} model={workerSetting.model} effort={workerSetting.effort} onChange={(model, effort) => setWorkerReasoning({ key: workerKey, choice: { model, effort } })} /></div>

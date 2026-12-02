@@ -79,6 +79,10 @@ pub fn required(method: &Method, pattern: &str) -> Level {
             // They run a program on this machine (docs/DESIGN.md §9.3).
             | ("POST", "/v1/plugins/{name}/install")
             | ("POST", "/v1/plugins/{name}/upgrade")
+            // Approving, revoking or auto-trusting external plugin adapters runs external code.
+            | ("POST", "/v1/plugins/{name}/approve")
+            | ("POST", "/v1/plugins/{name}/revoke")
+            | ("POST", "/v1/plugins/{name}/auto-trust")
             // It runs the CLIs' version commands, as those do.
             | ("POST", "/v1/plugins/refresh")
             // It starts the CLI for a real (if tiny) session, spending the account's quota.
@@ -261,6 +265,18 @@ mod tests {
         );
         // Looking for the CLIs again runs their version commands.
         assert_eq!(required(&Method::POST, "/v1/plugins/refresh"), Level::Admin);
+        assert_eq!(
+            required(&Method::POST, "/v1/plugins/{name}/approve"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/plugins/{name}/revoke"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/plugins/{name}/auto-trust"),
+            Level::Admin
+        );
         assert_eq!(
             required(&Method::POST, "/v1/plugins/{name}/self-check"),
             Level::Admin

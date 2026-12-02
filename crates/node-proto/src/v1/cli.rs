@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 /// [`CliStatus`] as it crosses the wire: the core type is not serializable (it is local
 /// state, not a message), so the fields travel in their own shape.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WireCliStatus {
     pub located: Option<WireLocated>,
     pub probing: bool,
@@ -19,9 +20,11 @@ pub struct WireCliStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireLocated {
+    #[serde(default)]
     pub argv: Vec<String>,
     pub path: PathBuf,
     pub source: String,
+    #[serde(default)]
     pub version: Option<String>,
 }
 

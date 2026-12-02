@@ -14,13 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, DataSource, LoginCommand, ModelInfo,
-    RequestUsage, SessionUsage, TokenTotals, mask_email,
+    Account, AccountCreateInput, AccountProvider, AccountProviderMeta, AccountStatus, Agent,
+    CoreError, DataSource, LoginCommand, ModelInfo, RequestUsage, SessionUsage, TokenTotals,
+    VendorRegion, mask_email,
 };
-use crossagents_drivers::claude_native::wire::{self, Flavor};
 use crossagents_drivers::locate::Cli;
 use crossagents_drivers::process::system_proxy_env;
-use crossagents_drivers::qoder_native;
+use crossagents_drivers::qoder_native::{self, QoderRegion};
 use serde_json::Value;
 
 /// Live status and quota are asked at most once a minute per account.
@@ -37,7 +37,7 @@ enum CliLookup {
 }
 
 pub struct QoderAccounts {
-    flavor: Flavor,
+    region: QoderRegion,
     command: CliLookup,
     live: Mutex<HashMap<PathBuf, LiveEntry>>,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
@@ -46,7 +46,7 @@ pub struct QoderAccounts {
 impl Default for QoderAccounts {
     fn default() -> Self {
         Self {
-            flavor: Flavor::Qoder,
+            region: QoderRegion::International,
             command: CliLookup::Live(crate::builtin::cli("qoder")),
             live: Mutex::default(),
             scanned: Mutex::default(),
@@ -57,7 +57,7 @@ impl Default for QoderAccounts {
 impl QoderAccounts {
     pub fn cn(cli: Option<Cli>) -> Self {
         Self {
-            flavor: Flavor::QoderCn,
+            region: QoderRegion::China,
             command: CliLookup::Live(cli),
             live: Mutex::default(),
             scanned: Mutex::default(),
@@ -65,12 +65,12 @@ impl QoderAccounts {
     }
 
     pub fn new(command: Option<Vec<String>>) -> Self {
-        Self::with_command(Flavor::Qoder, command)
+        Self::with_command(QoderRegion::International, command)
     }
 
-    pub fn with_command(flavor: Flavor, command: Option<Vec<String>>) -> Self {
+    pub fn with_command(region: QoderRegion, command: Option<Vec<String>>) -> Self {
         Self {
-            flavor,
+            region,
             command: CliLookup::Fixed(command),
             live: Mutex::default(),
             scanned: Mutex::default(),
@@ -79,17 +79,17 @@ impl QoderAccounts {
 
     fn command(&self) -> Option<Vec<String>> {
         match &self.command {
-            CliLookup::Live(cli) => qoder_native::lookup_command(self.flavor, cli.as_ref()?),
+            CliLookup::Live(cli) => qoder_native::lookup_command(self.region, cli.as_ref()?),
             CliLookup::Fixed(command) => command
                 .as_ref()
-                .filter(|command| qoder_native::validate_command(self.flavor, command).is_ok())
+                .filter(|command| qoder_native::validate_command(self.region, command).is_ok())
                 .cloned(),
         }
     }
 
     /// `QODER_CONFIG_DIR` for non-default accounts; empty for `~/.qoder`.
     fn env_for(&self, account: &Account) -> Vec<(String, String)> {
-        if self.flavor == Flavor::Qoder
+        if self.region == QoderRegion::International
             && self
                 .default_home()
                 .is_some_and(|home| same_path(&home, &account.home))
@@ -97,14 +97,14 @@ impl QoderAccounts {
             return Vec::new();
         }
         vec![(
-            qoder_native::config_root(self.flavor).0.to_owned(),
+            qoder_native::config_root(self.region).0.to_owned(),
             account.home.display().to_string(),
         )]
     }
 
     fn probe_env(&self, account: &Account) -> Vec<(String, String)> {
         let mut env = self.env_for(account);
-        if self.flavor == Flavor::QoderCn {
+        if self.region == QoderRegion::China {
             env.extend(crossagents_drivers::process::explicit_proxy_env(
                 account.proxy.as_deref(),
             ));
@@ -130,7 +130,7 @@ impl QoderAccounts {
         };
         let Some(command) = self.command() else {
             status.note = Some(
-                if self.flavor == Flavor::QoderCn {
+                if self.region == QoderRegion::China {
                     "the Qoder CN CLI is not installed"
                 } else {
                     "the Qoder CLI is not installed (npm install -g @qoder-ai/qodercli)"
@@ -140,11 +140,11 @@ impl QoderAccounts {
             return (status, Vec::new());
         };
         let env = self.probe_env(account);
-        let Some(auth) = qoder_native::auth_status_for(self.flavor, &command, &env).await else {
+        let Some(auth) = qoder_native::auth_status_for(self.region, &command, &env).await else {
             status.note = Some(format!("cannot read {} CLI status", self.name()));
             return (status, Vec::new());
         };
-        if self.flavor == Flavor::QoderCn {
+        if self.region == QoderRegion::China {
             status.logged_in = auth.get("logged_in").and_then(Value::as_bool) == Some(true);
             if auth.get("logged_in").is_some_and(Value::is_boolean) {
                 status.source = Some(DataSource::Live);
@@ -167,9 +167,9 @@ impl QoderAccounts {
             return (status, Vec::new());
         }
         let (models_res, usage_res) = tokio::join!(
-            qoder_native::list_models_for(self.flavor, &command, &env),
+            qoder_native::list_models_for(self.region, &command, &env),
             async {
-                if self.flavor == Flavor::Qoder {
+                if self.region == QoderRegion::International {
                     Some(qoder_native::probe_usage(&command, &env).await)
                 } else {
                     None
@@ -193,7 +193,7 @@ impl QoderAccounts {
         };
         match usage_res {
             Some(Ok(usage)) => {
-                if let Some(limits) = wire::qoder_usage_limits(&usage) {
+                if let Some(limits) = qoder_native::qoder_usage_limits(&usage) {
                     status.rate_limits = limits.windows;
                     status.limit_reached = limits.reached.is_some();
                     status.credits = limits.credits;
@@ -203,7 +203,7 @@ impl QoderAccounts {
                     status.note = Some(err.to_owned());
                 }
                 if status.subscription_until.is_none() {
-                    status.subscription_until = wire::qoder_subscription_until(&usage);
+                    status.subscription_until = qoder_native::qoder_subscription_until(&usage);
                 }
                 status.source = Some(DataSource::Live);
                 status.as_of = Some(Utc::now());
@@ -214,6 +214,17 @@ impl QoderAccounts {
             None => {}
         }
         (status, models)
+    }
+
+    fn conflicts_with_other_region(&self, home: &Path, existing: &[Account]) -> bool {
+        let other_region = self.region.other();
+        let disjoint = self.disjoint_providers();
+        let identity = crossagents_core::exec::identity(home);
+        let matches = |dir: &Path| crossagents_core::exec::identity(dir) == identity;
+        qoder_native::default_home_for(other_region).is_some_and(|dir| matches(&dir))
+            || existing
+                .iter()
+                .any(|a| disjoint.contains(&a.provider.as_str()) && matches(&a.home))
     }
 
     async fn refresh_live(&self, account: &Account) -> AccountStatus {
@@ -259,7 +270,7 @@ fn apply_auth_status(status: &mut AccountStatus, auth: &Value) {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(a) == canon(b)
 }
 
@@ -342,7 +353,7 @@ fn scan_transcript(path: &Path) -> Option<SessionUsage> {
     };
     let mut requests = Vec::with_capacity(replies.len());
     for (at, asked, usage) in replies.into_values() {
-        let (input, cached, _cache_write) = wire::qoder_input_tokens(&usage);
+        let (input, cached, _cache_write) = qoder_native::qoder_input_tokens(&usage);
         let output = usage
             .get("output_tokens")
             .and_then(Value::as_u64)
@@ -392,15 +403,136 @@ fn scan_transcript(path: &Path) -> Option<SessionUsage> {
 #[async_trait]
 impl AccountProvider for QoderAccounts {
     fn name(&self) -> &str {
-        if self.flavor == Flavor::QoderCn {
+        if self.region == QoderRegion::China {
             "qoder-cn"
         } else {
             "qoder"
         }
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        if self.region == QoderRegion::China {
+            AccountProviderMeta {
+                display_name: "Qoder CN".into(),
+                region: Some(VendorRegion::China),
+                supports_new_home: true,
+                supports_local_home: self.default_home().is_some(),
+                supports_copy_import: false,
+                local_browser_only: true,
+                login_notice: Some(
+                    "Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。"
+                        .into(),
+                ),
+                shared_login_notice: None,
+                reset_credit_hint: None,
+                copy_import_hint: None,
+                sites: Vec::new(),
+            }
+        } else {
+            AccountProviderMeta {
+                display_name: "Qoder".into(),
+                region: Some(VendorRegion::International),
+                supports_new_home: true,
+                supports_local_home: self.default_home().is_some(),
+                supports_copy_import: false,
+                local_browser_only: false,
+                login_notice: None,
+                shared_login_notice: None,
+                reset_credit_hint: None,
+                copy_import_hint: None,
+                sites: Vec::new(),
+            }
+        }
+    }
+
+    fn disjoint_providers(&self) -> &'static [&'static str] {
+        if self.region == QoderRegion::China {
+            &["qoder"]
+        } else {
+            &["qoder-cn"]
+        }
+    }
+
+    fn requires_strict_binding(&self) -> bool {
+        true
+    }
+
+    fn prepare_account_create(
+        &self,
+        req: &AccountCreateInput<'_>,
+        home: &mut PathBuf,
+        existing: &[Account],
+    ) -> Result<(), CoreError> {
+        if self.region == QoderRegion::China && !home.is_absolute() {
+            if req.home.is_some() {
+                return Err(CoreError::Conflict(
+                    "Qoder CN account home must be an absolute path".into(),
+                ));
+            }
+            *home = std::path::absolute(home.as_path()).map_err(|e| {
+                CoreError::Storage(format!("cannot resolve Qoder CN account home: {e}"))
+            })?;
+        }
+        if self.conflicts_with_other_region(home, existing)
+            || (self.region == QoderRegion::China
+                && existing.iter().any(|a| {
+                    same_path(&a.home, home)
+                        || crossagents_core::exec::identity(&a.home)
+                            == crossagents_core::exec::identity(home)
+                }))
+        {
+            return Err(CoreError::Conflict(
+                "Qoder CN and other accounts require separate config directories".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_agent_env(
+        &self,
+        agent: &Agent,
+        env: &mut Vec<(String, String)>,
+        existing: &[Account],
+    ) -> Result<(), CoreError> {
+        let home = qoder_native::home_for(self.region, env).ok_or_else(|| {
+            CoreError::Conflict("cannot determine the Qoder config directory".into())
+        })?;
+        // Resolve relative paths against the CLI's working directory. The hub also reads
+        // this path directly to find transcripts and MCP settings.
+        let home = if home.is_absolute() {
+            home
+        } else {
+            agent.cwd.join(home)
+        };
+        if !home.is_absolute() {
+            return Err(CoreError::Conflict(
+                "cannot resolve Qoder config directory from the agent working directory".into(),
+            ));
+        }
+        if self.conflicts_with_other_region(&home, existing) {
+            return Err(CoreError::Conflict(
+                "Qoder session config directory belongs to the other Qoder region".into(),
+            ));
+        }
+        // Pin the checked directory for every launcher, including ACP and terminal
+        // resume, which can otherwise inherit a different config directory.
+        let (name, _) = qoder_native::config_root(self.region);
+        env.retain(|(key, _)| key != name && !(cfg!(windows) && key.eq_ignore_ascii_case(name)));
+        env.push((name.into(), home.display().to_string()));
+        Ok(())
+    }
+
+    fn unbound_agent_env(&self) -> Vec<(String, String)> {
+        if self.region == QoderRegion::China
+            && let Some(home) = self.default_home()
+        {
+            return vec![("QODERCN_CONFIG_DIR".into(), home.display().to_string())];
+        }
+        Vec::new()
+    }
+
     fn default_home(&self) -> Option<PathBuf> {
-        qoder_native::default_home_for(self.flavor)
+        qoder_native::default_home_for(self.region)
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
@@ -464,9 +596,9 @@ impl AccountProvider for QoderAccounts {
 
     /// Runs `qodercli login` with `NO_BROWSER=1`: the CLI prints the OAuth URL to stdout
     /// (which the hub extracts for the GUI) and exits 0 once browser login finishes.
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         let mut command = self.command().unwrap_or_else(|| {
-            if self.flavor == Flavor::QoderCn {
+            if self.region == QoderRegion::China {
                 Vec::new()
             } else {
                 vec!["qodercli".into()]
@@ -480,7 +612,7 @@ impl AccountProvider for QoderAccounts {
             .chain(self.env_for(account))
             .chain([("NO_BROWSER".to_owned(), "1".to_owned())])
             .collect();
-        let env_remove = qoder_native::prepare_env_for(self.flavor, &mut env);
+        let env_remove = qoder_native::prepare_env_for(self.region, &mut env);
         LoginCommand {
             command,
             env: env.into_iter().collect::<BTreeMap<_, _>>(),
@@ -490,8 +622,8 @@ impl AccountProvider for QoderAccounts {
         }
     }
 
-    fn local_login_host(&self) -> Option<&'static str> {
-        (self.flavor == Flavor::QoderCn).then_some("qoder.cn")
+    fn local_login_host(&self) -> Option<String> {
+        (self.region == QoderRegion::China).then(|| "qoder.cn".to_owned())
     }
 
     async fn confirm_login(&self, account: &Account) -> AccountStatus {
@@ -502,7 +634,7 @@ impl AccountProvider for QoderAccounts {
         self.live.lock().unwrap().remove(&account.home);
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
 }
@@ -525,21 +657,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_home_keeps_qoder_config_dir_unset_and_login_sets_no_browser() {
+    #[tokio::test]
+    async fn default_home_keeps_qoder_config_dir_unset_and_login_sets_no_browser() {
         let provider = QoderAccounts::new(Some(vec!["qodercli".into()]));
         if let Some(default) = provider.default_home() {
-            assert!(provider.agent_env(&account(default)).is_empty());
+            assert!(provider.agent_env(&account(default)).await.is_empty());
         }
         let other = account(PathBuf::from("/accounts/qoder-work"));
         assert_eq!(
-            provider.agent_env(&other),
+            provider.agent_env(&other).await,
             [(
                 "QODER_CONFIG_DIR".to_owned(),
                 other.home.display().to_string()
             )]
         );
-        let login = provider.login_command(&other);
+        let login = provider.login_command(&other).await;
         assert_eq!(login.command, ["qodercli", "login"]);
         assert_eq!(login.env.get("NO_BROWSER").map(String::as_str), Some("1"));
         assert_eq!(

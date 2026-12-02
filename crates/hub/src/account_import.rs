@@ -16,47 +16,17 @@ use axum::http::StatusCode;
 use crossagents_api_types::{
     CreateAccountRequest, ImportAccountRequest, ImportAccountsResponse, ImportableAccount,
 };
-use crossagents_core::{Account, CoreError};
+use crossagents_core::{Account, AccountImportSource, AccountProvider, CoreError};
 
 use crate::accounts::Accounts;
 use crate::api::{ApiResult, AppState};
-
-/// One vendor login the hub knows how to copy.
-struct Source {
-    provider: &'static str,
-    /// Directory under the user's home.
-    directory: &'static str,
-    /// The file inside it that holds the login.
-    file: &'static str,
-    /// What copying it means for the tool it came from.
-    warning: &'static str,
-}
-
-const WARNING_CODEX: &str = "导入的是同一份 ChatGPT 登录令牌。之后这个账号刷新令牌时，原来的 Codex 会被登出，需要重新登录。";
-const WARNING_CLAUDE: &str =
-    "导入的是同一份 Claude 登录凭据。之后两个目录都可能刷新令牌，刷新后另一边可能需要重新登录。";
-
-const SOURCES: [Source; 2] = [
-    Source {
-        provider: "codex",
-        directory: ".codex",
-        file: "auth.json",
-        warning: WARNING_CODEX,
-    },
-    Source {
-        provider: "claude",
-        directory: ".claude",
-        file: ".credentials.json",
-        warning: WARNING_CLAUDE,
-    },
-];
 
 /// `GET /v1/accounts/import`: the logins this machine has, with what importing each means.
 pub async fn import_candidates(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<ImportAccountsResponse>> {
     Ok(Json(ImportAccountsResponse {
-        candidates: candidates(&user_home(&state)?),
+        candidates: candidates(&state.accounts, &user_home(&state)?),
     }))
 }
 
@@ -79,14 +49,16 @@ fn user_home(state: &AppState) -> Result<PathBuf, CoreError> {
     })
 }
 
-/// The logins found under `user_home`; nothing here reads a file.
-pub fn candidates(user_home: &Path) -> Vec<ImportableAccount> {
-    SOURCES
-        .iter()
-        .filter_map(|source| {
-            let file = source_path(user_home, source);
+/// The logins found under `user_home` across registered providers that declare an import source;
+/// nothing here reads a file.
+pub fn candidates(accounts: &Accounts, user_home: &Path) -> Vec<ImportableAccount> {
+    accounts
+        .import_sources()
+        .into_iter()
+        .filter_map(|(provider, _, source)| {
+            let file = source_path(user_home, &source);
             file.is_file().then(|| ImportableAccount {
-                provider: source.provider.to_owned(),
+                provider,
                 source: file.display().to_string(),
                 warning: source.warning.to_owned(),
             })
@@ -102,22 +74,29 @@ pub async fn import(
     user_home: &Path,
     req: ImportAccountRequest,
 ) -> Result<Account, CoreError> {
-    let source = SOURCES
-        .iter()
-        .find(|source| source.provider == req.provider)
-        .ok_or_else(|| {
-            CoreError::Conflict(format!(
-                "there is no machine login to import for {:?} (only codex and claude)",
-                req.provider
-            ))
-        })?;
+    let Some((provider, source)) = accounts.import_source_for(&req.provider) else {
+        let supported: Vec<String> = accounts
+            .import_sources()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let hint = if supported.is_empty() {
+            String::new()
+        } else {
+            format!(" (supported: {})", supported.join(", "))
+        };
+        return Err(CoreError::Conflict(format!(
+            "there is no machine login to import for {:?}{hint}",
+            req.provider
+        )));
+    };
     if !req.confirm {
         return Err(CoreError::Conflict(
             "importing copies a login token: refreshing it can sign the original tool out, so the import must be confirmed"
                 .into(),
         ));
     }
-    let from = source_path(user_home, source);
+    let from = source_path(user_home, &source);
     let bytes = std::fs::read(&from).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             CoreError::NotFound {
@@ -128,7 +107,7 @@ pub async fn import(
             CoreError::Storage(format!("cannot read {}: {err}", from.display()))
         }
     })?;
-    check_login(&bytes, source)?;
+    check_login(&bytes, &source, provider.as_ref())?;
 
     let account = accounts
         .create(CreateAccountRequest {
@@ -149,13 +128,17 @@ pub async fn import(
     Ok(account)
 }
 
-fn source_path(user_home: &Path, source: &Source) -> PathBuf {
+fn source_path(user_home: &Path, source: &AccountImportSource) -> PathBuf {
     user_home.join(source.directory).join(source.file)
 }
 
 /// Refuses a file that is not a login: an empty or unrelated JSON file would only create an
 /// account that reports itself logged out.
-fn check_login(bytes: &[u8], source: &Source) -> Result<(), CoreError> {
+fn check_login(
+    bytes: &[u8],
+    source: &AccountImportSource,
+    provider: &dyn AccountProvider,
+) -> Result<(), CoreError> {
     let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|err| {
         CoreError::Conflict(format!("{} is not a JSON login file: {err}", source.file))
     })?;
@@ -165,21 +148,7 @@ fn check_login(bytes: &[u8], source: &Source) -> Result<(), CoreError> {
             source.file
         )));
     }
-    if source.provider == "codex" {
-        let token = json["tokens"]["access_token"]
-            .as_str()
-            .is_some_and(|token| !token.is_empty());
-        let api_key = json["OPENAI_API_KEY"]
-            .as_str()
-            .is_some_and(|key| !key.is_empty());
-        if !token && !api_key {
-            return Err(CoreError::Conflict(format!(
-                "{} holds no ChatGPT or API-key login",
-                source.file
-            )));
-        }
-    }
-    Ok(())
+    provider.validate_import_file(bytes)
 }
 
 /// Writes a copy that only the user can read.
@@ -214,6 +183,29 @@ mod tests {
         fn name(&self) -> &str {
             "codex"
         }
+        fn import_source(&self) -> Option<AccountImportSource> {
+            Some(AccountImportSource {
+                directory: ".codex",
+                file: "auth.json",
+                warning: "导入的是同一份 ChatGPT 登录令牌。之后这个账号刷新令牌时，原来的 Codex 会被登出，需要重新登录。",
+            })
+        }
+        fn validate_import_file(&self, bytes: &[u8]) -> Result<(), CoreError> {
+            let json: serde_json::Value = serde_json::from_slice(bytes)
+                .map_err(|err| CoreError::Conflict(format!("auth.json is not JSON: {err}")))?;
+            let token = json["tokens"]["access_token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty());
+            let api_key = json["OPENAI_API_KEY"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty());
+            if !token && !api_key {
+                return Err(CoreError::Conflict(
+                    "auth.json holds no ChatGPT or API-key login".into(),
+                ));
+            }
+            Ok(())
+        }
         fn default_home(&self) -> Option<PathBuf> {
             None
         }
@@ -240,7 +232,7 @@ mod tests {
         async fn models(&self, _account: &Account) -> Vec<ModelInfo> {
             Vec::new()
         }
-        fn login_command(&self, _account: &Account) -> LoginCommand {
+        async fn login_command(&self, _account: &Account) -> LoginCommand {
             LoginCommand {
                 command: vec!["true".into()],
                 env: BTreeMap::new(),
@@ -249,7 +241,7 @@ mod tests {
                 opens_browser: false,
             }
         }
-        fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }
@@ -261,6 +253,13 @@ mod tests {
     impl AccountProvider for Other {
         fn name(&self) -> &str {
             self.0
+        }
+        fn import_source(&self) -> Option<AccountImportSource> {
+            (self.0 == "claude").then_some(AccountImportSource {
+                directory: ".claude",
+                file: ".credentials.json",
+                warning: "导入的是同一份 Claude 登录凭据。之后两个目录都可能刷新令牌，刷新后另一边可能需要重新登录。",
+            })
         }
         fn default_home(&self) -> Option<PathBuf> {
             None
@@ -274,10 +273,10 @@ mod tests {
         async fn models(&self, _account: &Account) -> Vec<ModelInfo> {
             Vec::new()
         }
-        fn login_command(&self, _account: &Account) -> LoginCommand {
-            Stub.login_command(_account)
+        async fn login_command(&self, _account: &Account) -> LoginCommand {
+            Stub.login_command(_account).await
         }
-        fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }
@@ -309,15 +308,14 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn offers_only_the_logins_this_machine_has() {
-        let dir = tempfile::tempdir().unwrap();
-        let user_home = dir.path();
+    #[tokio::test]
+    async fn offers_only_the_logins_this_machine_has() {
+        let (_dir, user_home, accounts, _store) = setup(|_| {}).await;
 
-        assert!(candidates(user_home).is_empty());
+        assert!(candidates(&accounts, &user_home).is_empty());
 
-        codex_auth(user_home);
-        let found = candidates(user_home);
+        codex_auth(&user_home);
+        let found = candidates(&accounts, &user_home);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].provider, "codex");
         assert!(found[0].source.ends_with("auth.json"));
@@ -329,11 +327,11 @@ mod tests {
             r#"{"claudeAiOauth":{"accessToken":"secret"}}"#,
         )
         .unwrap();
-        let providers: Vec<_> = candidates(user_home)
+        let providers: Vec<_> = candidates(&accounts, &user_home)
             .into_iter()
             .map(|candidate| candidate.provider)
             .collect();
-        assert_eq!(providers, ["codex", "claude"]);
+        assert_eq!(providers, ["claude", "codex"]);
     }
 
     #[tokio::test]

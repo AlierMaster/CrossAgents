@@ -21,7 +21,7 @@ fn config(paths: &Paths, builtin_node: bool) -> HubConfig {
     config.plugins.insert(
         "codex".into(),
         PluginConfig {
-            driver: Some(DriverKind::CodexNative),
+            driver: Some(DriverKind::CODEX_NATIVE),
             native_command: vec![MOCK_AGENT.into(), "app-server".into()],
             ..PluginConfig::default()
         },
@@ -29,8 +29,8 @@ fn config(paths: &Paths, builtin_node: bool) -> HubConfig {
     // Claude Code and CodeBuddy speak the same stream-json protocol; the drivers differ in
     // flags, environment and how they hand the process over.
     for (plugin, driver) in [
-        ("claude", DriverKind::ClaudeNative),
-        ("codebuddy", DriverKind::CodebuddyNative),
+        ("claude", DriverKind::CLAUDE_NATIVE),
+        ("codebuddy", DriverKind::CODEBUDDY_NATIVE),
     ] {
         config.plugins.insert(
             plugin.into(),

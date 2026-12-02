@@ -787,6 +787,7 @@ impl From<WireSessionEventKind> for Option<core::SessionEventKind> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireSessionEvent {
     pub kind: WireSessionEventKind,
+    #[serde(default)]
     pub raw: Option<serde_json::Value>,
 }
 impl From<&core::SessionEvent> for WireSessionEvent {

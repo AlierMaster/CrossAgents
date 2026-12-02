@@ -164,7 +164,7 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
         .iter()
         .find(|p| p.name == "qoder-cn")
         .unwrap();
-    assert_eq!(cn.driver, crossagents_core::DriverKind::QoderNative);
+    assert_eq!(cn.driver, crossagents_core::DriverKind::QODER_NATIVE);
     assert!(!cn.capabilities.rate_limits);
     assert!(cn.cli.as_ref().unwrap().installed);
     let nodes: crossagents_api_types::ListNodesResponse = t
@@ -249,7 +249,7 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
 
 #[tokio::test]
 async fn qoder_worktree_config_cannot_open_or_resume_against_cn_accounts() {
-    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
+    use crossagents_drivers::qoder_native::{self, QoderRegion};
 
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("qodercli.mjs");
@@ -303,7 +303,7 @@ if (args[0] === "--version") {
             id: "intl-default".into(),
             provider: "qoder".into(),
             label: "Qoder".into(),
-            home: qoder_native::default_home_for(Flavor::Qoder).unwrap(),
+            home: qoder_native::default_home_for(QoderRegion::International).unwrap(),
             created_at: chrono::Utc::now(),
             codebuddy_site: None,
             egress: None,
@@ -311,7 +311,7 @@ if (args[0] === "--version") {
         })
         .await
         .unwrap();
-    let cn_default = qoder_native::default_home_for(Flavor::QoderCn).unwrap();
+    let cn_default = qoder_native::default_home_for(QoderRegion::China).unwrap();
     let mut expected_launches = Vec::new();
     for (name, account) in [
         ("intl-unbound", None),
@@ -427,11 +427,11 @@ if (args.includes("--version")) {
 
 #[tokio::test]
 async fn qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal() {
-    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
+    use crossagents_drivers::qoder_native::{self, QoderRegion};
 
     const CHILD: &str = "CROSSAGENTS_TEST_QODER_INHERITED_CONFIG";
     const TEST: &str = "qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal";
-    let cn_default = qoder_native::default_home_for(Flavor::QoderCn).unwrap();
+    let cn_default = qoder_native::default_home_for(QoderRegion::China).unwrap();
     let Some(cn_account) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
         // Each child starts its own Hub with a conflicting inherited variable. Other
         // tests in this binary keep their original environment.
@@ -455,7 +455,7 @@ async fn qoder_default_config_overrides_inherited_cn_config_for_acp_and_terminal
         return;
     };
 
-    let intl_home = qoder_native::default_home_for(Flavor::Qoder).unwrap();
+    let intl_home = qoder_native::default_home_for(QoderRegion::International).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("qodercli.mjs");
     let acp_log = dir.path().join("acp.jsonl");
@@ -688,7 +688,7 @@ async fn qoder_acp_validates_the_effective_cli_region_before_launch() {
     ];
     let intl_home = crossagents_drivers::qoder_native::default_home().unwrap();
     let cn_home = crossagents_drivers::qoder_native::default_home_for(
-        crossagents_drivers::claude_native::wire::Flavor::QoderCn,
+        crossagents_drivers::qoder_native::QoderRegion::China,
     )
     .unwrap();
 
@@ -959,10 +959,10 @@ async fn create_agent_cursor_permission() {
         if cfg!(windows) && plugin == "cursor" && permission == "guard" {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let body: Value = response.json().await.unwrap();
-            assert_eq!(
-                body["error"]["message"],
-                "Cursor cannot ask before each action on Windows; set this agent's permission to 自动执行 (bypass)"
-            );
+            let expected = crossagents_plugins::builtin::config("cursor")
+                .and_then(|c| c.bypass_only_reason_for(crossagents_core::DeviceOs::Windows))
+                .expect("cursor defines a Windows bypass-only reason");
+            assert_eq!(body["error"]["message"], expected);
         } else {
             assert_eq!(response.status(), StatusCode::CREATED);
             let agent: Agent = response.json().await.unwrap();

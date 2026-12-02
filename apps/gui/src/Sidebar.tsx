@@ -1826,10 +1826,11 @@ function QuotaPill() {
     list.push(c);
     byVendor.set(c.a.account.provider, list);
   }
+  const providerMeta = quota.data?.provider_meta ?? {};
   const vendorGroups = [...byVendor.entries()].map(([provider, list]) => {
     const sorted = [...list].sort((x, y) => x.rank - y.rank || x.used - y.used);
     const ok = sorted.filter((c) => !c.unavailable).length;
-    return { provider, label: vendorLabel(provider), items: sorted, ok, total: sorted.length };
+    return { provider, label: vendorLabel(provider, providerMeta[provider]), items: sorted, ok, total: sorted.length };
   });
 
   return (

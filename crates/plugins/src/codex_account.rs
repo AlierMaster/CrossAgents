@@ -15,8 +15,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeZone, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, Credits, DataSource, LoginCommand,
-    ModelInfo, RateWindow, RequestUsage, SessionUsage, TokenTotals, mask_email,
+    Account, AccountImportSource, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
+    Credits, DataSource, EgressPolicy, LoginCommand, ModelInfo, RateWindow, RequestUsage,
+    SessionUsage, TokenTotals, mask_email,
 };
 use serde_json::Value;
 
@@ -497,6 +498,55 @@ impl AccountProvider for CodexAccounts {
         "codex"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "Codex".into(),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: true,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: Some("用一张可以把限额清零，在 Codex 里使用".into()),
+            copy_import_hint: Some("Codex（~/.codex/auth.json）".into()),
+            sites: Vec::new(),
+        }
+    }
+
+    fn default_egress_policy(&self) -> EgressPolicy {
+        EgressPolicy::ProxyOnly
+    }
+
+    fn import_source(&self) -> Option<AccountImportSource> {
+        Some(AccountImportSource {
+            directory: ".codex",
+            file: "auth.json",
+            warning: "导入的是同一份 ChatGPT 登录令牌。之后这个账号刷新令牌时，原来的 Codex 会被登出，需要重新登录。",
+        })
+    }
+
+    fn validate_import_file(&self, bytes: &[u8]) -> Result<(), CoreError> {
+        let json: Value = serde_json::from_slice(bytes).map_err(|err| {
+            CoreError::Conflict(format!("auth.json is not a JSON login file: {err}"))
+        })?;
+        if !json.is_object() {
+            return Err(CoreError::Conflict("auth.json does not hold a login".into()));
+        }
+        let token = json["tokens"]["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty());
+        let api_key = json["OPENAI_API_KEY"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty());
+        if !token && !api_key {
+            return Err(CoreError::Conflict(
+                "auth.json holds no ChatGPT or API-key login".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn default_home(&self) -> Option<PathBuf> {
         if let Some(home) = std::env::var_os("CODEX_HOME") {
             return Some(PathBuf::from(home));
@@ -709,7 +759,7 @@ impl AccountProvider for CodexAccounts {
         models.into_iter().map(|(_, m)| m).collect()
     }
 
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         LoginCommand {
             command: vec![
                 "npx".into(),
@@ -724,7 +774,7 @@ impl AccountProvider for CodexAccounts {
         }
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         vec![("CODEX_HOME".to_owned(), account.home.display().to_string())]
     }
 }

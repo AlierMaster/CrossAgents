@@ -4,8 +4,12 @@
 # through the codex-acp adapter (`command` below, needs Node.js).
 
 name = "codex"
+display_name = "Codex"
 driver = "codex-native"
+default_model_family = "openai"
+default_egress = "proxy_only"
 command = ["npx", "-y", "@agentclientprotocol/codex-acp"]
+mcp_tool_instructions = "In Codex the `crossagents` tools are named `mcp__crossagents__<tool>`, e.g. `mcp__crossagents__task_complete`. If your only tool is `exec`, call them from it: `text(await tools.mcp__crossagents__task_complete({task_id, summary}))`."
 # Older than this, `codex app-server` does not have the methods the driver calls: the agent
 # is not registered and the GUI says the version is too low (docs/research/multica.md §2.9).
 min_version = "0.100.0"
@@ -46,3 +50,6 @@ id = "npm"
 requires = ["npm"]
 run = ["npm", "install", "-g", "@openai/codex"]
 upgrade = ["npm", "install", "-g", "@openai/codex@latest"]
+
+[rules]
+files = ["AGENTS.md"]

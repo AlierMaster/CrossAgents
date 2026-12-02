@@ -309,7 +309,7 @@ impl Orchestrator {
                     "plugin": a.plugin,
                     "model": a.model,
                     "unguarded": crate::approval::unguarded(&a, run.as_ref().map(|r| &r.config.policy)),
-                    "unusable": crate::approval::unusable_for(self.store().as_ref(), &a, run.as_ref().map(|r| &r.config.policy)).await?,
+                    "unusable": self.unusable_agent(&a, run.as_ref().map(|r| &r.config.policy)).await?,
                     "current_tasks": tasks.get(&a.id).cloned().unwrap_or_default(),
                     "home": a.home(),
                     "state": if held.is_some() { "busy" } else { "idle" },
@@ -330,12 +330,8 @@ impl Orchestrator {
             entry["id"] = json!(s.agent.id);
             entry["role"] = json!(s.agent.role);
             entry["unusable"] = json!(
-                crate::approval::unusable_for(
-                    self.store().as_ref(),
-                    &s.agent,
-                    run.as_ref().map(|r| &r.config.policy)
-                )
-                .await?
+                self.unusable_agent(&s.agent, run.as_ref().map(|r| &r.config.policy))
+                    .await?
             );
             entry["unguarded"] = json!(crate::approval::unguarded(
                 &s.agent,

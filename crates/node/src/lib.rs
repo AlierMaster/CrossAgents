@@ -17,6 +17,7 @@
 pub use crossagents_node_proto as protocol;
 pub mod remote;
 pub mod service;
+pub mod stdio;
 pub mod transport;
 
 pub use protocol::{
@@ -24,12 +25,13 @@ pub use protocol::{
     WireLocated, WirePrompt, WireReply, WireResult, WireSpec,
 };
 pub use remote::{
-    DriverInfo, HubLink, LocalDriverInfo, RemoteDriver, RemoteNode, RemoteSession,
-    SnapshotDriverInfo,
+    DriverInfo, HubLink, LocalDriverInfo, RemoteDriver, RemoteNode, RemoteNodeOptions,
+    RemoteSession, SnapshotDriverInfo,
 };
 pub use service::{
     ANSWER_TIMEOUT, DriverSource, NodeService, SingleDriverSource, SpecRewriter, UNACKED_LIMIT,
 };
+pub use stdio::{StdioDriverInfo, StdioHubLink, StdioTransport, stdio_driver};
 pub use transport::{
     MemoryHub, MemoryNode, Transport, TransportError, TransportServer, memory_pair,
 };

@@ -89,7 +89,7 @@ impl Driver for ScriptedDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::AcpGeneric
+        DriverKind::ACP_GENERIC
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -638,7 +638,7 @@ async fn driver_info_matches_the_local_driver() {
     let driver: Arc<dyn Driver> = ScriptedDriver::new("scripted", Duration::ZERO);
     let local: Arc<dyn DriverInfo> = Arc::new(LocalDriverInfo::new(driver.clone()));
     assert_eq!(local.name(), "scripted");
-    assert_eq!(local.kind(), DriverKind::AcpGeneric);
+    assert_eq!(local.kind(), DriverKind::ACP_GENERIC);
     assert_eq!(local.capabilities(), driver.capabilities());
     assert_eq!(local.models(), vec!["scripted-model".to_owned()]);
     assert!(local.installed());

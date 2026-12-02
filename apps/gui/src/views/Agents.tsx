@@ -25,16 +25,18 @@ import { ConnectExternal, ConnectInstructions } from "./External";
 import { prettyModel, vendorLabel } from "../lib/models";
 import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { installBusy, installingLabel, installingOf, installRefusedText } from "../lib/installState";
-import { permissionOf, type PermissionChoice } from "../lib/permission";
+import { bypassOnlyReasonOf, isPermissionUnusable, permissionOf, type PermissionChoice } from "../lib/permission";
 import { useOperation } from "../lib/features";
 import { EgressPicker, proxyOf } from "../egressPicks";
 import { PermissionPicks } from "../permissionPicks";
 import { unusableOf } from "../lib/unusable";
 import type { ConnectInfo } from "@bindings/ConnectInfo";
 import type { CliInfo } from "@bindings/CliInfo";
+import type { PluginInfo } from "@bindings/PluginInfo";
 
 export function AgentsPage() {
   const agents = useAgents();
+  const plugins = usePlugins();
   const runs = useHubData(
     () => api.listRuns().then((r) => new Set(r.runs.map((x) => x.id))),
     [],
@@ -49,10 +51,11 @@ export function AgentsPage() {
   const external = list.filter((a) => a.plugin === "external");
   const managed = list.filter((a) => a.plugin !== "external");
   const needle = query.trim().replace(/^@/, "").toLowerCase();
+  const pluginOf = (name: string) => plugins.data?.find((p) => p.name === name);
   const visible = managed
     .filter((agent) =>
       !needle || (typeof editing === "object" && editing.id === agent.id) ||
-      [agent.topic, sessionLabel(agent), agent.name, agent.home || agent.cwd, agent.model, vendorLabel(agent.plugin)]
+      [agent.topic, sessionLabel(agent), agent.name, agent.home || agent.cwd, agent.model, vendorLabel(agent.plugin, pluginOf(agent.plugin))]
         .some((value) => value?.toLowerCase().includes(needle)),
     )
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
@@ -73,6 +76,7 @@ export function AgentsPage() {
       <SessionRow
         key={agent.id}
         agent={agent}
+        plugin={pluginOf(agent.plugin)}
         runIds={runIds}
         onEdit={() => edit(agent)}
         onPermission={() => edit(agent, true)}
@@ -306,8 +310,8 @@ function VendorClis() {
             <div className="setting-line cli-line" key={p.name}>
               <div className="model-name">
                 <div className="setting-label">
-                  <VendorMark plugin={p.name} size={16} />
-                  {vendorLabel(p.name)}
+                  <VendorMark plugin={p} size={16} />
+                  {vendorLabel(p.name, p)}
                 </div>
                 <div className="setting-hint" title={cli.path ?? undefined}>
                   {cli.installed
@@ -358,6 +362,7 @@ function VendorClis() {
                             onClick={() =>
                               setConfirm({
                                 plugin: p.name,
+                                label: vendorLabel(p.name, p),
                                 action: "upgrade",
                                 argv: cli.upgrade_command ?? [],
                                 described_by: cli.described_by,
@@ -369,9 +374,15 @@ function VendorClis() {
                         ) : (
                           upgradeNote(cli) && <span className="setting-hint">{upgradeNote(cli)}</span>
                         )}
-                        {p.name === "claude" && cli.installed_via === "npm" && (
+                        {cli.deprecation_notice && (
                           <span className="setting-hint">
-                            npm 版已弃用，可以运行 <code>claude install</code> 迁到原生安装
+                            {cli.deprecation_notice.split(/(`[^`]+`)/).map((part, i) =>
+                              part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+                                <code key={i}>{part.slice(1, -1)}</code>
+                              ) : (
+                                part
+                              ),
+                            )}
                           </span>
                         )}
                         {cli.docs && (
@@ -388,6 +399,7 @@ function VendorClis() {
                           onClick={() =>
                             setConfirm({
                               plugin: p.name,
+                              label: vendorLabel(p.name, p),
                               action: "install",
                               argv: cli.install_command ?? [],
                               described_by: cli.described_by,
@@ -430,7 +442,7 @@ function VendorClis() {
   );
 }
 
-type Job = { plugin: string; action: "install" | "upgrade"; argv: string[]; described_by?: string };
+type Job = { plugin: string; label?: string; action: "install" | "upgrade"; argv: string[]; described_by?: string };
 type Progress = {
   plugin: string;
   action: string;
@@ -514,7 +526,7 @@ function upgradeNote(cli: CliInfo): string | undefined {
 
 /** The confirmation: the exact command, where its description came from, and a reminder. */
 function InstallConfirm({ job, onCancel, onRun }: { job: Job; onCancel: () => void; onRun: () => void }) {
-  const label = vendorLabel(job.plugin);
+  const label = job.label || vendorLabel(job.plugin);
   return (
     <div className="dialog-backdrop" onMouseDown={onCancel}>
       <div className="dialog" role="dialog" aria-modal="true" onMouseDown={(e) => e.stopPropagation()}>
@@ -579,16 +591,18 @@ function TeamNotes() {
 
 function SessionRow({
   agent,
+  plugin,
   runIds,
   onEdit,
   onPermission,
   onConnect,
 }: {
   agent: Agent;
+  plugin?: PluginInfo;
   /** The runs that still exist; a chip links to one of those only. */
   runIds: Set<string>;
   onEdit: () => void;
-  /** Opens the editor at its 权限 choice: the fix for a Cursor agent that cannot guard here. */
+  /** Opens the editor at its 权限 choice: the fix for a bypass-only plugin that cannot guard here. */
   onPermission: () => void;
   onConnect: () => void;
 }) {
@@ -629,8 +643,8 @@ function SessionRow({
         <p className="member-unusable" title={unusable}>
           <span className="chip small danger">不可用</span>
           <span className="member-unusable-text">{unusable}</span>
-          {/* The Cursor-on-Windows reason names the fix: a link straight to this agent's 权限. */}
-          {agent.plugin === "cursor" && unusable.includes("Cursor cannot use this permission on Windows") && (
+          {/* When a bypass-only plugin reports a permission issue, link straight to this agent's 权限. */}
+          {isPermissionUnusable(unusable, bypassOnlyReasonOf(plugin)) && (
             <button
               type="button"
               className="ghost small"
@@ -656,9 +670,15 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const remove = useArmed();
-  const models = plugins.data?.find((p) => p.name === agent.plugin)?.models ?? [];
+  const pluginInfo = plugins.data?.find((p) => p.name === agent.plugin);
+  const models = pluginInfo?.models ?? [];
   const modelValue = model ?? agent.model ?? "";
-  const claudeLike = agent.plugin === "claude" || agent.plugin === "codebuddy";
+  const settingsControl = pluginInfo?.settings_control;
+  const hasPresets = !!settingsControl && settingsControl.presets.length > 0;
+  const allowsHooks = !!settingsControl?.allow_hooks;
+  const defaultPreset = settingsControl?.presets.some((s) => s.value === "default")
+    ? "default"
+    : (settingsControl?.presets[0]?.value ?? "default");
   const savedSources = settingSourcesOf(agent);
   const [sources, setSources] = useState<string | null>(savedSources);
   const savedHooks = allowHooksOf(agent);
@@ -695,14 +715,15 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
       if ((modelValue.trim() || null) !== agent.model) await api.setModel(agent.id, modelValue.trim() || null);
       const settingsChanged =
         !settingsDenied &&
-        ((claudeLike && (sources !== savedSources || hooks !== savedHooks)) ||
+        ((hasPresets && sources !== savedSources) ||
+          (allowsHooks && hooks !== savedHooks) ||
           permission !== savedPermission ||
           proxy !== savedProxy);
       if (settingsChanged) {
         await api.agentSettings(agent.id, {
           // A plugin that reads no settings files keeps whatever it had; the field is required.
-          setting_sources: claudeLike ? sources : savedSources,
-          ...(claudeLike ? { allow_hooks: hooks } : {}),
+          setting_sources: hasPresets ? sources : savedSources,
+          ...(allowsHooks ? { allow_hooks: hooks } : {}),
           permission,
           proxy,
         });
@@ -779,7 +800,7 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
         <textarea rows={4} value={profile.persona ?? ""} onChange={(e) => set({ persona: e.target.value })} placeholder="不填也行；主导它的 agent 招人时会自己写。" />
       </Field>
 
-      <ModelField value={modelValue} models={reasoningModels(agent.plugin, models, modelValue)} plugin={agent.plugin} onChange={setModel} />
+      <ModelField value={modelValue} models={reasoningModels(pluginInfo, models, modelValue)} plugin={pluginInfo} onChange={setModel} />
       <Field label="网络出口（IP / 代理；保存后空闲会话会重启以生效）">
         <EgressPicker
           value={proxy}
@@ -789,10 +810,10 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
           title={settingsDenied}
         />
       </Field>
-      {claudeLike && (
-        <Field label={`${agent.plugin === "codebuddy" ? SOURCES_LABEL.codebuddy : SOURCES_LABEL.claude}；保存后空闲的会话会重启并续上原对话，忙时等这轮结束后下次启动`}>
-          <select value={sources ?? "default"} disabled={!!settingsDenied} title={settingsDenied} onChange={(e) => setSources(e.target.value === "default" ? null : e.target.value)}>
-            {(agent.plugin === "codebuddy" ? CODEBUDDY_SOURCES : SETTING_SOURCES).map((s) => (
+      {hasPresets && (
+        <Field label={`${settingsControl.label}；保存后空闲的会话会重启并续上原对话，忙时等这轮结束后下次启动`}>
+          <select value={sources ?? defaultPreset} disabled={!!settingsDenied} title={settingsDenied} onChange={(e) => setSources(e.target.value === "default" ? null : e.target.value)}>
+            {settingsControl.presets.map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
               </option>
@@ -800,7 +821,7 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
           </select>
         </Field>
       )}
-      {claudeLike && (
+      {allowsHooks && (
         <label className="field-check" title={settingsDenied ?? "hooks 是设置文件里让 CLI 自己跑的命令，不经过 hub 的审批"} style={settingsDenied ? { opacity: 0.55 } : undefined}>
           <input type="checkbox" checked={hooks} disabled={!!settingsDenied} onChange={(e) => setHooks(e.target.checked)} />
           允许 hooks（默认关闭）：打开后设置文件里的 hooks 会在它的会话里运行；关闭时随 --settings 一起关掉，其余设置照读
@@ -812,13 +833,13 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
         <PermissionPicks
           value={permission}
           onChange={setPermission}
-          plugin={agent.plugin}
+          bypassOnlyReason={bypassOnlyReasonOf(pluginInfo)}
           groupRef={permissionRef}
           radioName={`permission-${agent.id}`}
         />
       </div>
       <p className="muted small" style={{ margin: 0 }}>
-        @{agent.name} · {vendorLabel(agent.plugin)}
+        @{agent.name} · {vendorLabel(agent.plugin, pluginInfo)}
         {agent.driver ? ` · ${agent.driver}` : ""} · 新的开场说明在它下次开会话时生效；模型从下一轮起生效。
       </p>
 
@@ -851,28 +872,6 @@ export function ProfileEditor({ agent, onDone, focusPermission }: { agent: Agent
   );
 }
 
-/**
- * Which of Claude Code's settings an agent loads (docs/tasks/DOGFOOD.md §6): presets of
- * `config.setting_sources`. With none, the hub still gives it the project's rules.
- */
-const SETTING_SOURCES = [
-  { value: "default", label: "项目与本地（缺省）：仓库的 CLAUDE.md 与 .claude/" },
-  { value: "user,project,local", label: "全部：再加本机 ~/.claude 的个人设置与 hooks" },
-  { value: "", label: "都不读：只用 CrossAgents 注入的项目规则（最可控）" },
-];
-
-/** CodeBuddy never reads CLAUDE.md, whichever it loads: the project's rules reach it from the hub. */
-const CODEBUDDY_SOURCES = [
-  { value: "default", label: "项目与本地（缺省）：仓库里 CodeBuddy 自己的设置" },
-  { value: "user,project,local", label: "全部：再加本机 ~/.codebuddy 的个人设置与 hooks" },
-  { value: "", label: "都不读：只用 CrossAgents 注入的项目规则（最可控）" },
-];
-
-const SOURCES_LABEL = {
-  claude: "读取 Claude 设置（CLAUDE.md、.claude/ 规则、hooks、权限）",
-  codebuddy: "读取 CodeBuddy 设置（hooks、权限等；它不读 CLAUDE.md，项目规则总由 CrossAgents 注入）",
-};
-
 function settingSourcesOf(agent: Agent): string | null {
   const value = (agent.config as Record<string, unknown> | null)?.setting_sources;
   return typeof value === "string" ? value : null;
@@ -885,10 +884,10 @@ function allowHooksOf(agent: Agent): boolean {
 
 /**
  * The plugin's models as a list; free text when it lists none or the value is not one of them.
- * Cursor hides its mode in the ID, so its rows show the base model while the value stays the
- * exact variant (`models` already holds one variant per base, the selected one when it is set).
+ * Variant-reasoning plugins hide mode in the ID, so rows show the base model while the value stays
+ * the exact variant (`models` already holds one variant per base, the selected one when it is set).
  */
-function ModelField({ value, models, plugin, onChange }: { value: string; models: string[]; plugin: string; onChange: (m: string) => void }) {
+function ModelField({ value, models, plugin, onChange }: { value: string; models: string[]; plugin?: PluginInfo; onChange: (m: string) => void }) {
   const listed = !value || models.includes(value);
   return (
     <Field label="模型（背后的大脑）">

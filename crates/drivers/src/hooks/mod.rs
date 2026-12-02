@@ -9,7 +9,7 @@
 //! Where hooks come from, and what CrossAgents does with each file:
 //!
 //! - **user** — `~/.claude/settings.json`. Not read by default: sessions launch with
-//!   `--setting-sources project,local` ([`crate::claude_native::wire::DEFAULT_SETTING_SOURCES`]),
+//!   `--setting-sources project,local` ([`crate::stream_json::wire::DEFAULT_SETTING_SOURCES`]),
 //!   so the person's own setup (plugins, connectors, hooks) stays out of the agent. An agent
 //!   whose settings were widened to `user,project,local` ("全部") does read it.
 //! - **project** — `<cwd>/.claude/settings.json`, and **local** — the same directory's

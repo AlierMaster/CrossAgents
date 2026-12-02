@@ -29,16 +29,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crossagents_core::{
     Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession, McpServerSpec,
-    PermissionPolicy, Prompt, SessionEvent, SessionEventKind, SessionSpec, StopReason, TokenUsage,
-    TurnOutcome,
+    PermissionPolicy, Prompt, SessionEvent, SessionEventKind, SessionSpec, StopReason,
+    TerminalResumeSpec, TokenUsage,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::launch::{LaunchSpec, Launched, ProcessHandle};
+use crate::launch::ExitInfo;
 use crate::locate::Cli;
+use crate::oneshot_stream::{
+    OneshotAdapter, OneshotLine, OneshotSession, OneshotTurnLaunch, OneshotTurnResult,
+    OneshotTurnState,
+};
 use crate::process::{hide_console, resolve_program, system_proxy_env};
 use wire::{Line, Turn, TurnArgs};
 
@@ -131,7 +134,7 @@ impl Driver for GeminiNativeDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::GeminiNative
+        DriverKind::GEMINI_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -165,6 +168,13 @@ impl Driver for GeminiNativeDriver {
         Some(self.cli.status().await)
     }
 
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        Some(TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            ..TerminalResumeSpec::default()
+        })
+    }
+
     /// Asked at hub startup, in the background: the version, then the model list.
     async fn probe_cli(&self) {
         let _ = self.cli.version().await;
@@ -194,7 +204,9 @@ impl Driver for GeminiNativeDriver {
     }
 }
 
-pub struct GeminiSession {
+pub type GeminiSession = OneshotSession<GeminiAdapter>;
+
+pub struct GeminiAdapter {
     id: String,
     command: Vec<String>,
     cwd: PathBuf,
@@ -202,15 +214,13 @@ pub struct GeminiSession {
     files: SessionFiles,
     model: Mutex<Option<String>>,
     instructions: Mutex<Option<String>>,
-    tokens: Mutex<TokenUsage>,
+    tokens: Arc<Mutex<TokenUsage>>,
     approval: &'static str,
     /// The next turn opens the session; every turn after resumes it.
     first: AtomicBool,
+    /// Value of `first` consumed by the turn currently launching, restored if launch fails.
+    last_first: AtomicBool,
     events: mpsc::UnboundedSender<SessionEvent>,
-    turn: tokio::sync::Mutex<()>,
-    running: Mutex<Option<Arc<ProcessHandle>>>,
-    cancelled: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl GeminiSession {
@@ -243,7 +253,7 @@ impl GeminiSession {
             }
             .into(),
         );
-        Ok(Self {
+        Ok(OneshotSession::with_adapter(GeminiAdapter {
             id,
             command,
             cwd: spec.agent.cwd,
@@ -253,24 +263,19 @@ impl GeminiSession {
             // Opening instructions are prepended to the first user message; a resumed
             // session already carries them in its conversation history.
             instructions: Mutex::new(if fresh { spec.instructions } else { None }),
-            tokens: Mutex::new(TokenUsage::default()),
+            tokens: Arc::new(Mutex::new(TokenUsage::default())),
             approval: match spec.permission {
                 PermissionPolicy::Deny => "default",
                 PermissionPolicy::Bypass | PermissionPolicy::Guard => "yolo",
             },
             first: AtomicBool::new(fresh),
+            last_first: AtomicBool::new(fresh),
             events: spec.events,
-            turn: tokio::sync::Mutex::new(()),
-            running: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        })
+        }))
     }
+}
 
-    fn emit(&self, kind: SessionEventKind) {
-        let _ = self.events.send(kind.into());
-    }
-
+impl GeminiAdapter {
     /// The message as the CLI gets it: the opening instructions once, then the text and
     /// its attachments as `@path` references (which Gemini CLI reads as files).
     fn prompt_text(&self, prompt: &Prompt) -> String {
@@ -284,47 +289,126 @@ impl GeminiSession {
         }
         text
     }
+}
 
-    /// One cumulative `Usage` event from the terminal `result`'s `stats`. Nothing is
-    /// emitted when the CLI reported no stats.
-    fn emit_usage(&self, stats: Option<&Value>) {
-        let Some(stats) = stats else {
-            return;
-        };
-        let num = |key: &str| stats[key].as_u64().unwrap_or(0);
-        let input = num("input_tokens");
-        let cached = num("cached");
-        let output = num("output_tokens");
-        let used = input + output;
-        let tokens = {
-            let mut totals = self.tokens.lock().expect("tokens");
-            totals.input += input;
-            totals.cached_input += cached.min(input);
-            totals.output += output;
-            totals.total += used;
-            totals.clone()
-        };
-        self.emit(SessionEventKind::Usage {
+/// One cumulative `Usage` event from the terminal `result`'s `stats`. Nothing is
+/// emitted when the CLI reported no stats.
+fn emit_gemini_usage(
+    tokens: &Mutex<TokenUsage>,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+    stats: Option<&Value>,
+) {
+    let Some(stats) = stats else {
+        return;
+    };
+    let num = |key: &str| stats[key].as_u64().unwrap_or(0);
+    let input = num("input_tokens");
+    let cached = num("cached");
+    let output = num("output_tokens");
+    let used = input + output;
+    let cumulative = {
+        let mut totals = tokens.lock().expect("tokens");
+        totals.input += input;
+        totals.cached_input += cached.min(input);
+        totals.output += output;
+        totals.total += used;
+        totals.clone()
+    };
+    let _ = events.send(
+        SessionEventKind::Usage {
             used,
             size: 0,
             cost_usd: None,
-            tokens: Some(tokens),
-        });
+            tokens: Some(cumulative),
+        }
+        .into(),
+    );
+}
+
+struct GeminiTurnState {
+    turn: Turn,
+    expected_id: String,
+    tokens: Arc<Mutex<TokenUsage>>,
+}
+
+impl OneshotTurnState for GeminiTurnState {
+    fn on_line(&mut self, line: &str) -> OneshotLine {
+        match self.turn.line(line) {
+            Line::Events(events) => OneshotLine::Events(events),
+            Line::Text(text) => OneshotLine::Text(text),
+            _ => OneshotLine::Ignored,
+        }
     }
 
-    async fn run(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        let _guard = self.turn.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CoreError::Agent("the session has ended".into()));
+    fn finish(
+        self: Box<Self>,
+        exit: Option<&ExitInfo>,
+        _cancelled: bool,
+        events: &mpsc::UnboundedSender<SessionEvent>,
+    ) -> OneshotTurnResult {
+        // The session id is the one we chose: if the CLI echoed another, resuming by ours
+        // would fail, so say so rather than switch silently.
+        if let Some(reported) = self.turn.session_id.as_deref()
+            && reported != self.expected_id
+        {
+            let _ = events.send(
+                SessionEventKind::Warning {
+                    message: format!(
+                        "Gemini CLI reported session {reported}, not {}; resuming this session may fail",
+                        self.expected_id
+                    ),
+                }
+                .into(),
+            );
         }
-        self.cancelled.store(false, Ordering::SeqCst);
+        emit_gemini_usage(&self.tokens, events, self.turn.stats.as_ref());
+        let stop_reason = self.turn.stop_reason.or_else(|| {
+            // The CLI's own "turn limit exceeded".
+            exit.is_some_and(|e| e.code == Some(53))
+                .then_some(StopReason::MaxTurnRequests)
+        });
+        OneshotTurnResult {
+            stop_reason,
+            turn_id: None,
+            cancelled_overrides_stop_reason: true,
+        }
+    }
+}
+
+#[async_trait]
+impl OneshotAdapter for GeminiAdapter {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+
+    fn cli_label(&self) -> &'static str {
+        "Gemini CLI"
+    }
+
+    fn output_label(&self) -> &'static str {
+        "Gemini output"
+    }
+
+    fn exit_timeout(&self) -> Duration {
+        EXIT_TIMEOUT
+    }
+
+    fn events(&self) -> &mpsc::UnboundedSender<SessionEvent> {
+        &self.events
+    }
+
+    fn prepare_turn(
+        &self,
+        prompt: &Prompt,
+    ) -> Result<(OneshotTurnLaunch, Box<dyn OneshotTurnState>), CoreError> {
         let text = self.prompt_text(prompt);
         let model = self.model.lock().expect("model").clone();
         let first = self.first.swap(false, Ordering::SeqCst);
+        self.last_first.store(first, Ordering::SeqCst);
         // A message past the command-line limit is handed over on stdin; the CLI appends
         // stdin to `--prompt`.
         let (prompt_arg, on_stdin) = if text.len() > PROMPT_STDIN_LIMIT {
-            ("", Some(text.as_str()))
+            ("", Some(text.clone()))
         } else {
             (text.as_str(), None)
         };
@@ -340,156 +424,38 @@ impl GeminiSession {
         let mut env = system_proxy_env();
         env.extend(self.env.iter().cloned());
         env.extend(self.files.env());
-        self.emit(SessionEventKind::TurnStarted { turn_id: None });
-        let launched = crate::launch::launch(LaunchSpec {
-            program,
-            args: all_args,
-            cwd: self.cwd.clone(),
-            env,
-            label: "Gemini CLI".into(),
-            ..LaunchSpec::default()
-        })
-        .await;
-        let Launched {
-            mut stdin,
-            stdout,
-            stderr,
-            process,
-        } = match launched {
-            Ok(launched) => launched,
-            Err(err) => {
-                // The session never opened, so the next turn tries to open it again.
-                self.first.store(first, Ordering::SeqCst);
-                self.emit(SessionEventKind::Error {
-                    message: err.to_string(),
-                });
-                self.emit(SessionEventKind::TurnCompleted {
-                    turn_id: None,
-                    stop_reason: StopReason::Error,
-                });
-                return Err(err);
-            }
-        };
-        if let Some(text) = on_stdin {
-            let _ = stdin.write_all(text.as_bytes()).await;
-        }
-        drop(stdin);
-        let process = Arc::new(process);
-        *self.running.lock().expect("running") = Some(process.clone());
-        // An interrupt may have arrived while launch was awaiting process creation.
-        if self.cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-            process.start_kill();
-        }
-        let mut turn = Turn::default();
-        let mut text_lines = Vec::new();
-        let mut lines = BufReader::new(stdout).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => match turn.line(&line) {
-                    Line::Events(events) => {
-                        for event in events {
-                            let _ = self.events.send(event);
-                        }
-                    }
-                    Line::Text(text) if text_lines.len() < 20 => text_lines.push(text),
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(err) => {
-                    text_lines.push(format!("Gemini output: {err}"));
-                    break;
-                }
-            }
-        }
-        let exit = process.exit_within(EXIT_TIMEOUT).await;
-        if exit.is_none() {
-            process.start_kill();
-        }
-        *self.running.lock().expect("running") = None;
-        let stop_reason = if self.cancelled.load(Ordering::SeqCst) {
-            StopReason::Cancelled
-        } else if let Some(reason) = turn.stop_reason {
-            reason
-        } else if exit.is_some_and(|e| e.code == Some(53)) {
-            // The CLI's own "turn limit exceeded".
-            StopReason::MaxTurnRequests
-        } else {
-            let what = exit
-                .map(|e| e.describe("Gemini CLI"))
-                .unwrap_or_else(|| "Gemini CLI stopped answering".into());
-            let message = if text_lines.is_empty() {
-                stderr
-                    .describe(&format!("{what} before the turn ended"))
-                    .await
-            } else {
-                format!("{what}: {}", text_lines.join("\n"))
-            };
-            self.emit(SessionEventKind::Error { message });
-            StopReason::Error
-        };
-        // The session id is the one we chose: if the CLI echoed another, resuming by ours
-        // would fail, so say so rather than switch silently.
-        if let Some(reported) = turn.session_id.as_deref()
-            && reported != self.id
-        {
-            self.emit(SessionEventKind::Warning {
-                message: format!(
-                    "Gemini CLI reported session {reported}, not {}; resuming this session may fail",
-                    self.id
-                ),
-            });
-        }
-        self.emit_usage(turn.stats.as_ref());
-        self.emit(SessionEventKind::TurnCompleted {
-            turn_id: None,
-            stop_reason,
-        });
-        Ok(TurnOutcome {
-            stop_reason,
-            turn_id: None,
-        })
+        Ok((
+            OneshotTurnLaunch {
+                program,
+                args: all_args,
+                cwd: self.cwd.clone(),
+                env,
+                label: "Gemini CLI".into(),
+                stdin: on_stdin,
+            },
+            Box::new(GeminiTurnState {
+                turn: Turn::default(),
+                expected_id: self.id.clone(),
+                tokens: self.tokens.clone(),
+            }),
+        ))
     }
 
-    fn stop(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(process) = self.running.lock().expect("running").as_ref() {
-            process.start_kill();
-        }
+    fn on_launch_error(&self) {
+        // The session never opened, so the next turn tries to open it again.
+        self.first
+            .store(self.last_first.load(Ordering::SeqCst), Ordering::SeqCst);
     }
-}
 
-#[async_trait]
-impl DriverSession for GeminiSession {
-    fn session_id(&self) -> &str {
-        &self.id
-    }
-    async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
-        self.run(&Prompt::text(text)).await
-    }
-    async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        self.run(prompt).await
-    }
-    async fn interrupt(&self) -> Result<(), CoreError> {
-        self.stop();
-        Ok(())
-    }
-    async fn suspend(&self) -> Result<(), CoreError> {
-        if self.turn.try_lock().is_err() {
-            return Err(CoreError::Agent("a turn is running".into()));
-        }
-        Ok(())
-    }
-    async fn set_model(&self, model: Option<&str>, _effort: Option<&str>) -> Result<(), CoreError> {
+    fn set_model(&self, model: Option<&str>, _effort: Option<&str>) -> Result<(), CoreError> {
         if let Some(model) = model {
             *self.model.lock().expect("model") =
                 Some(model.into()).filter(|m: &String| !m.is_empty());
         }
         Ok(())
     }
-    async fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.stop();
-        let _guard = self.turn.lock().await;
+
+    fn cleanup(&self) {
         self.files.remove();
     }
 }
@@ -828,7 +794,7 @@ printf '%s\n' '{"type":"result","timestamp":"t","status":"success","stats":{"tot
             async move { session.prompt("hi").await }
         });
         for _ in 0..100 {
-            if session.running.lock().expect("running").is_some() {
+            if session.has_running_process() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

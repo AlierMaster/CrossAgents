@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PERMISSION_OPTIONS, configWithPermission, cursorCannotGuard, permissionOf } from "./permission.ts";
+import { PERMISSION_OPTIONS, bypassOnlyReasonOf, configWithPermission, isPermissionUnusable, permissionOf } from "./permission.ts";
 
 test("permissionOf reads the three stored states and treats anything else as follow-the-run", () => {
   assert.equal(permissionOf({ config: { permission: "guard" } }), "guard");
@@ -29,8 +29,14 @@ test("configWithPermission writes the choice into a createAgent body and 跟随 
   assert.deepEqual(configWithPermission({}, null), {});
 });
 
-test("Cursor cannot guard on Windows, and only there", () => {
-  assert.equal(cursorCannotGuard({ plugin: "cursor" }, true), true);
-  assert.equal(cursorCannotGuard({ plugin: "cursor" }, false), false);
-  assert.equal(cursorCannotGuard({ plugin: "claude" }, true), false);
+test("bypassOnlyReasonOf and isPermissionUnusable read plugin metadata without hardcoding vendor names", () => {
+  const reason = "This CLI cannot ask before each action on Windows; set permission to bypass";
+  assert.equal(bypassOnlyReasonOf({ bypass_only_reason: reason }), reason);
+  assert.equal(bypassOnlyReasonOf({ bypass_only_reason: "   " }), undefined);
+  assert.equal(bypassOnlyReasonOf({}), undefined);
+  assert.equal(bypassOnlyReasonOf(undefined), undefined);
+  assert.equal(isPermissionUnusable("Cannot use this permission on Windows", reason), true);
+  assert.equal(isPermissionUnusable("请改成自动执行模式", reason), true);
+  assert.equal(isPermissionUnusable("CLI binary not found", reason), false);
+  assert.equal(isPermissionUnusable("Cannot use this permission on Windows", undefined), false);
 });

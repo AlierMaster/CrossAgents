@@ -122,7 +122,7 @@ pub fn native_plugin_with(args: &[&str]) -> impl FnOnce(&mut HubConfig) + use<> 
         config.plugins.insert(
             "native".to_owned(),
             PluginConfig {
-                driver: Some(crossagents_core::DriverKind::ClaudeNative),
+                driver: Some(crossagents_core::DriverKind::CLAUDE_NATIVE),
                 native_command: command,
                 models: vec!["mock-native".into()],
                 ..PluginConfig::default()
@@ -141,7 +141,7 @@ pub fn pinned_plugin(sessions: &std::path::Path) -> impl FnOnce(&mut HubConfig) 
         config.plugins.insert(
             "pinned".to_owned(),
             PluginConfig {
-                driver: Some(crossagents_core::DriverKind::ClaudeNative),
+                driver: Some(crossagents_core::DriverKind::CLAUDE_NATIVE),
                 native_command: vec![
                     MOCK_AGENT.to_owned(),
                     "stream-json".to_owned(),

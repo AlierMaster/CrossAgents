@@ -1,6 +1,10 @@
 # Cursor CLI: one process per turn, with conversations persisted by chat id.
 name = "cursor"
+display_name = "Cursor"
 driver = "cursor-native"
+reasoning_mode = "model_variants"
+bypass_only_os = ["windows"]
+bypass_only_reason = "Cursor cannot ask before each action on Windows; set this agent's permission to 自动执行 (bypass)"
 command = ["agent", "acp"]
 
 [models]
@@ -27,3 +31,6 @@ docs = "https://cursor.com/docs/cli/installation"
 id = "native"
 os = ["windows"]
 run = ["powershell", "-NoProfile", "-Command", "irm 'https://cursor.com/install?win32=true' | iex"]
+
+[rules]
+files = ["AGENTS.md"]

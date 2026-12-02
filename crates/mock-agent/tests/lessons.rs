@@ -92,7 +92,7 @@ async fn a_problem_from_a_cancelled_run_is_sorted_elsewhere_and_found_later() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },

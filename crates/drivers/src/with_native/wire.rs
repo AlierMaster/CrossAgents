@@ -28,9 +28,7 @@ use serde_json::{Map, Value};
 
 use crate::acp::unified_diff;
 
-/// Prompts longer than this (UTF-16 units) go in a file: a Windows command line holds
-/// 32767, and the other arguments need room too.
-pub const PROMPT_ARG_LIMIT: usize = 24_000;
+pub use crate::argv::PROMPT_ARG_LIMIT;
 
 /// A command's output kept in a tool call's detail, from its end.
 const OUTPUT_TAIL: usize = 8_000;

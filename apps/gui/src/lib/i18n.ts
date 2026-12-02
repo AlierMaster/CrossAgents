@@ -206,6 +206,7 @@ const zhCN = {
   "draft.filesTooBig": "图片太大，没能暂存；文本留着了",
   "draft.notKept": "这台机器不让暂存，离开本页会丢",
   "session.existing": "已有会话",
+  "session.localCli": "本地 CLI 会话",
   "session.localCodex": "本地 Codex 会话",
   "session.importTag": "导入",
   "session.importTurns": "{n} 轮",

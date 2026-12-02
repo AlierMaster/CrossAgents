@@ -225,6 +225,9 @@ export interface NodeDirsResponse {
   truncated: boolean;
 }
 
+export type VendorRegion = "china" | "international";
+export type ReasoningMode = "effort_flag" | "model_variants" | "hybrid";
+
 export interface PluginInfo {
   name: string;
   models: string[];
@@ -232,7 +235,22 @@ export interface PluginInfo {
   driver: string;
   efforts: string[];
   efforts_by_model: Record<string, string[]>;
-  cli?: { installed: boolean; version?: string };
+  cli?: { installed: boolean; version?: string; deprecation_notice?: string };
+  display_name?: string;
+  icon?: string;
+  region?: VendorRegion;
+  default_model_family?: string;
+  reasoning_mode?: ReasoningMode;
+  bypass_only_reason?: string;
+}
+
+export interface AccountProviderMeta {
+  display_name: string;
+  region?: VendorRegion;
+  supports_new_home?: boolean;
+  supports_local_home?: boolean;
+  supports_copy_import?: boolean;
+  local_browser_only?: boolean;
 }
 
 export interface RateWindow {
@@ -272,6 +290,7 @@ export interface AccountQuota {
 export interface QuotaResponse {
   accounts: AccountQuota[];
   providers: string[];
+  provider_meta?: Record<string, AccountProviderMeta>;
 }
 
 export interface PairingRecord {

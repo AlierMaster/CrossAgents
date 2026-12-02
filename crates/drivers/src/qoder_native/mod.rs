@@ -6,31 +6,228 @@
 //! `get_context_usage`, `get_usage_info`, `--strict-mcp-config`,
 //! `--permission-prompt-tool stdio`, `--replay-user-messages`, `--resume`,
 //! `--fork-session`, `--resume-session-at`). Sessions therefore run on
-//! [`crate::claude_native`] with [`Flavor::Qoder`]; this module adds Qoder's CLI lookup,
+//! [`crate::stream_json`] via [`QoderRegion`]; this module adds Qoder's CLI lookup,
 //! `qodercli --list-models` discovery, `qodercli status -o json` / `get_usage_info`
 //! account probes, environment isolation, and cross-directory transcript adoption.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession, EgressPolicy,
-    SessionSpec,
+    Capabilities, CliStatus, CoreError, Credits, Driver, DriverKind, DriverSession, EgressPolicy,
+    LimitGroup, RateLimits, RateWindow, SessionSpec, TerminalResumeSpec,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::claude_native::ClaudeNativeDriver;
-use crate::claude_native::wire::{self, Flavor};
 use crate::locate::Cli;
 use crate::process::{check_proxy, hide_console, system_proxy_env, without_internal_env};
+use crate::stream_json::wire::{
+    self, EffortControl, StreamJsonDialect, UsageAccounting,
+};
+use crate::stream_json::{StreamJsonDriver, StreamJsonHooks};
 
 mod command;
 pub use command::validate_command;
+
+/// Qoder service region: international (`qodercli`) vs mainland China (`qodercn`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QoderRegion {
+    #[default]
+    International,
+    China,
+}
+
+/// A historical authentication variable also recognized by the international CLI.
+pub(crate) const QODER_LEGACY_SERVICE_ACCOUNT_KEY: &str = "QODERCN_SERVICE_ACCOUNT_KEY";
+
+pub const QODER_CN_ENV_PREFIXES: &[&str] = &["QODERCN_", "QODER_", "QODERCLI_"];
+
+/// Variables an international Qoder session keeps from another Qoder session:
+/// credentials and region selection, never the enclosing session's id or runtime role.
+const QODER_KEPT_ENV: [&str; 5] = [
+    "QODER_PERSONAL_ACCESS_TOKEN",
+    "QODER_SERVICE_ACCOUNT_KEY",
+    QODER_LEGACY_SERVICE_ACCOUNT_KEY,
+    "QODER_SDK_ACCESS_TOKEN",
+    "QODER_REGION",
+];
+
+fn international_qoder_env(upper: &str) -> bool {
+    upper.starts_with("QODER_") || upper.starts_with("QODERCLI_")
+}
+
+impl QoderRegion {
+    pub fn other(self) -> Self {
+        match self {
+            Self::International => Self::China,
+            Self::China => Self::International,
+        }
+    }
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::International => "qodercli",
+            Self::China => "qodercn",
+        }
+    }
+
+    pub fn withholds(self, key: &str) -> bool {
+        let upper = key.to_ascii_uppercase();
+        match self {
+            Self::China => QODER_CN_ENV_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix)),
+            Self::International => {
+                (international_qoder_env(&upper) || upper.starts_with("QODERCN_"))
+                    && !QODER_KEPT_ENV
+                        .iter()
+                        .any(|kept| kept.eq_ignore_ascii_case(key))
+            }
+        }
+    }
+
+    pub fn api_host(self, env: &[(String, String)]) -> String {
+        if self == Self::China {
+            return "gateway.qoder.cn".to_owned();
+        }
+        if let Some(host) = wire::base_url_host(env) {
+            return host;
+        }
+        let region = env
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("QODER_REGION"))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("QODER_REGION").ok());
+        if region
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("cn"))
+        {
+            "gateway.qoder.com.cn".to_owned()
+        } else {
+            "api.qoder.sh".to_owned()
+        }
+    }
+}
+
+struct QoderHooks(QoderRegion);
+
+impl StreamJsonHooks for QoderHooks {
+    fn driver_kind(&self) -> DriverKind {
+        DriverKind::QODER_NATIVE
+    }
+
+    fn program(&self) -> &'static str {
+        self.0.program()
+    }
+
+    fn dialect(&self) -> StreamJsonDialect {
+        StreamJsonDialect {
+            pass_verbose: false,
+            strict_mcp_config: true,
+            permission_prompt_tool_stdio: true,
+            replay_user_messages: true,
+            effort_flag: "--reasoning-effort",
+            snake_case_permission_mode: true,
+            effort_control: EffortControl::ApplyFlagSettingsModelReasoningEffort,
+            include_allowed_bool_in_permission_response: false,
+            usage_accounting: UsageAccounting::AdaptiveRatio,
+            emit_rate_limit_events: self.0 != QoderRegion::China,
+        }
+    }
+
+    fn supports_rate_limits(&self) -> bool {
+        self.0 != QoderRegion::China
+    }
+
+    fn supports_context_usage(&self) -> bool {
+        true
+    }
+
+    fn requires_strict_env(&self) -> bool {
+        true
+    }
+
+    fn set_model_includes_effort(&self) -> bool {
+        true
+    }
+
+    fn validate_command(&self, command: &[String]) -> Result<(), CoreError> {
+        validate_command(self.0, command)
+    }
+
+    fn terminal_resume_spec(&self, env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        match self.0 {
+            QoderRegion::International => Some(TerminalResumeSpec {
+                args: vec!["--resume".into()],
+                config_dir_env: Some("QODER_CONFIG_DIR".into()),
+                default_config_subdir: Some(".qoder".into()),
+                inherit_system_proxy: true,
+                session_file_cwd_scoped: true,
+                config_dir: home_for(QoderRegion::International, env),
+                ..TerminalResumeSpec::default()
+            }),
+            QoderRegion::China => Some(TerminalResumeSpec {
+                args: vec!["--resume".into()],
+                config_dir_env: Some("QODERCN_CONFIG_DIR".into()),
+                default_config_subdir: None,
+                scrub_env_prefixes: QODER_CN_ENV_PREFIXES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                inherit_system_proxy: true,
+                session_file_cwd_scoped: true,
+                config_dir: home_for(QoderRegion::China, env),
+                ..TerminalResumeSpec::default()
+            }),
+        }
+    }
+
+    fn user_mcp_config(&self, env: &[(String, String)]) -> Option<PathBuf> {
+        Some(home_for(self.0, env)?.join("settings.json"))
+    }
+
+    fn default_session_env(&self) -> Vec<(String, String)> {
+        match self.0 {
+            QoderRegion::China => Vec::new(),
+            QoderRegion::International => vec![
+                // Without this, Qoder CLI zeroes out every token count in stream-json.
+                ("QODER_EXPOSE_TOKEN_USAGE".to_owned(), "1".to_owned()),
+            ],
+        }
+    }
+
+    fn api_host(&self, env: &[(String, String)]) -> String {
+        self.0.api_host(env)
+    }
+
+    fn prepare_env(&self, env: &mut Vec<(String, String)>) -> Vec<String> {
+        prepare_env_for(self.0, env)
+    }
+
+    fn adopt_transcript(&self, from: &str, cwd: &Path, env: &[(String, String)]) {
+        adopt_transcript_for(self.0, from, cwd, env);
+    }
+
+    fn usage_request(&self) -> Option<Value> {
+        match self.0 {
+            QoderRegion::China => None,
+            QoderRegion::International => Some(json!({ "subtype": "get_usage_info" })),
+        }
+    }
+
+    fn parse_usage_limits(&self, value: &Value) -> Option<RateLimits> {
+        match self.0 {
+            QoderRegion::China => None,
+            QoderRegion::International => qoder_usage_limits(value),
+        }
+    }
+}
 
 /// How long `qodercli status -o json` and `qodercli --list-models` may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,15 +247,15 @@ const PRESETS: [(&str, &str); 5] = [
 const AUTH_ENV_VARS: [&str; 4] = [
     "QODER_PERSONAL_ACCESS_TOKEN",
     "QODER_SERVICE_ACCOUNT_KEY",
-    wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY,
+    QODER_LEGACY_SERVICE_ACCOUNT_KEY,
     "QODER_SDK_ACCESS_TOKEN",
 ];
 
 /// The `qoder-native` driver for one Profile.
 pub struct QoderNativeDriver {
-    inner: ClaudeNativeDriver,
+    inner: StreamJsonDriver,
     cli: Cli,
-    flavor: Flavor,
+    region: QoderRegion,
     /// Models explicitly pinned by configuration: skip replacing with `--list-models`.
     pinned: bool,
     /// Model ids discovered from `qodercli --list-models` during [`Driver::probe_cli`].
@@ -72,21 +269,21 @@ impl QoderNativeDriver {
     /// its native install location (`~/.qoder/bin/qodercli/qodercli.exe` on Windows,
     /// `~/.local/bin/qodercli` on macOS/Linux).
     pub fn new(name: impl Into<String>, cli: Cli, models: Vec<String>) -> Self {
-        Self::with_flavor(name, cli, models, Flavor::Qoder)
+        Self::with_region(name, cli, models, QoderRegion::International)
     }
 
-    pub fn with_flavor(
+    pub fn with_region(
         name: impl Into<String>,
         cli: Cli,
         models: Vec<String>,
-        flavor: Flavor,
+        region: QoderRegion,
     ) -> Self {
         let name = name.into();
         let missing = cli.missing_message(&name);
         Self {
-            inner: ClaudeNativeDriver::with_flavor(name, cli.clone(), models, flavor),
+            inner: StreamJsonDriver::new(name, cli.clone(), models, Arc::new(QoderHooks(region))),
             cli,
-            flavor,
+            region,
             pinned: false,
             discovered_models: Mutex::new(None),
             missing,
@@ -100,13 +297,13 @@ impl QoderNativeDriver {
     }
 
     fn command(&self) -> Option<Vec<String>> {
-        lookup_command(self.flavor, &self.cli)
+        lookup_command(self.region, &self.cli)
     }
 
     fn check(&self, spec: &SessionSpec) -> Result<(), CoreError> {
         if let Some(argv) = &spec.command {
-            validate_command(self.flavor, argv)?;
-        } else if checked_lookup(self.flavor, &self.cli)?.is_none() {
+            validate_command(self.region, argv)?;
+        } else if checked_lookup(self.region, &self.cli)?.is_none() {
             let message = self
                 .missing
                 .clone()
@@ -124,7 +321,7 @@ impl Driver for QoderNativeDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::QoderNative
+        DriverKind::QODER_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -160,10 +357,18 @@ impl Driver for QoderNativeDriver {
         let Some(command) = command else {
             return self.command();
         };
-        validate_command(self.flavor, command).ok()?;
+        validate_command(self.region, command).ok()?;
         let argv = self.inner.command_for(Some(command));
-        validate_command(self.flavor, &argv).ok()?;
+        validate_command(self.region, &argv).ok()?;
         Some(argv)
+    }
+
+    fn terminal_resume_spec(&self, env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        self.inner.terminal_resume_spec(env)
+    }
+
+    fn requires_strict_env(&self) -> bool {
+        true
     }
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.
@@ -175,7 +380,7 @@ impl Driver for QoderNativeDriver {
         if self.pinned {
             return;
         }
-        if let Ok(models) = list_models_for(self.flavor, &command, &[]).await
+        if let Ok(models) = list_models_for(self.region, &command, &[]).await
             && !models.is_empty()
         {
             let ids = models.into_iter().map(|(id, _)| id).collect();
@@ -220,7 +425,7 @@ impl Driver for QoderNativeDriver {
         spec: SessionSpec,
     ) -> Result<Option<Box<dyn DriverSession>>, CoreError> {
         if let Some(command) = &spec.command {
-            validate_command(self.flavor, command)?;
+            validate_command(self.region, command)?;
         }
         self.inner.adopt(session_id, turn_running, spec).await
     }
@@ -232,16 +437,16 @@ impl Driver for QoderNativeDriver {
 /// written in the original directory. Copy it into the new directory's folder when absent.
 #[cfg(test)]
 fn adopt_transcript(session_id: &str, cwd: &Path, env: &[(String, String)]) {
-    adopt_transcript_for(Flavor::Qoder, session_id, cwd, env);
+    adopt_transcript_for(QoderRegion::International, session_id, cwd, env);
 }
 
 pub(crate) fn adopt_transcript_for(
-    flavor: Flavor,
+    region: QoderRegion,
     session_id: &str,
     cwd: &Path,
     env: &[(String, String)],
 ) {
-    let Some(projects) = home_for(flavor, env).map(|home| home.join("projects")) else {
+    let Some(projects) = home_for(region, env).map(|home| home.join("projects")) else {
         return;
     };
     let target = projects
@@ -277,16 +482,16 @@ fn find_transcript(projects: &Path, session_id: &str) -> Option<PathBuf> {
 
 /// Qoder's config directory for a session with environment `env`: its `QODER_CONFIG_DIR`,
 /// else `~/.qoder` (under `env`'s `USERPROFILE`/`HOME` when overridden, else [`default_home`]).
-pub fn config_root(flavor: Flavor) -> (&'static str, &'static str) {
-    if flavor == Flavor::QoderCn {
+pub fn config_root(region: QoderRegion) -> (&'static str, &'static str) {
+    if region == QoderRegion::China {
         ("QODERCN_CONFIG_DIR", ".qoder-cn")
     } else {
         ("QODER_CONFIG_DIR", ".qoder")
     }
 }
 
-pub fn home_for(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> {
-    let (variable, directory) = config_root(flavor);
+pub fn home_for(region: QoderRegion, env: &[(String, String)]) -> Option<PathBuf> {
+    let (variable, directory) = config_root(region);
     let set = |key: &str| {
         env.iter()
             .rev()
@@ -299,7 +504,7 @@ pub fn home_for(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> {
     }
     match set(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         Some(user) => Some(user.join(directory)),
-        None => default_home_for(flavor),
+        None => default_home_for(region),
     }
 }
 
@@ -307,40 +512,40 @@ pub fn home_for(flavor: Flavor, env: &[(String, String)]) -> Option<PathBuf> {
 /// Does not read an inherited `QODER_CONFIG_DIR` because a hub started inside another Qoder
 /// session withholds enclosing `QODER_*` runtime variables.
 pub fn default_home() -> Option<PathBuf> {
-    default_home_for(Flavor::Qoder)
+    default_home_for(QoderRegion::International)
 }
 
-pub fn default_home_for(flavor: Flavor) -> Option<PathBuf> {
-    let user = if flavor == Flavor::QoderCn && !cfg!(windows) {
+pub fn default_home_for(region: QoderRegion) -> Option<PathBuf> {
+    let user = if region == QoderRegion::China && !cfg!(windows) {
         std::env::var_os("HOME")
     } else {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
     }?;
-    Some(PathBuf::from(user).join(config_root(flavor).1))
+    Some(PathBuf::from(user).join(config_root(region).1))
 }
 
-/// The inherited variables a Qoder process is started without (see [`Flavor::withholds`]).
-fn withheld_env(flavor: Flavor) -> Vec<String> {
+/// The inherited variables a Qoder process is started without (see [`QoderRegion::withholds`]).
+fn withheld_env(region: QoderRegion) -> Vec<String> {
     std::env::vars_os()
         .map(|(key, _)| key.to_string_lossy().into_owned())
-        .filter(|key| flavor.withholds(key))
+        .filter(|key| region.withholds(key))
         .collect()
 }
 
 /// Prepare a Qoder child's environment: withhold enclosing `QODER_*` session variables and
 /// convert empty credential overrides into `env_remove` so saved logins win cleanly.
 pub fn prepare_env(env: &mut Vec<(String, String)>) -> Vec<String> {
-    prepare_env_for(Flavor::Qoder, env)
+    prepare_env_for(QoderRegion::International, env)
 }
 
-pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<String> {
-    let mut remove = withheld_env(flavor);
+pub fn prepare_env_for(region: QoderRegion, env: &mut Vec<(String, String)>) -> Vec<String> {
+    let mut remove = withheld_env(region);
     env.retain(|(key, value)| {
         let upper = key.to_ascii_uppercase();
-        let withheld = match flavor {
-            Flavor::QoderCn => flavor.withholds(key) && upper != config_root(flavor).0,
-            _ => {
-                upper.starts_with("QODERCN_") && upper != wire::QODER_LEGACY_SERVICE_ACCOUNT_KEY
+        let withheld = match region {
+            QoderRegion::China => region.withholds(key) && upper != config_root(region).0,
+            QoderRegion::International => {
+                upper.starts_with("QODERCN_") && upper != QODER_LEGACY_SERVICE_ACCOUNT_KEY
             }
         };
         let empty_auth = value.is_empty()
@@ -355,19 +560,19 @@ pub fn prepare_env_for(flavor: Flavor, env: &mut Vec<(String, String)>) -> Vec<S
     remove
 }
 
-pub fn lookup_command(flavor: Flavor, cli: &Cli) -> Option<Vec<String>> {
-    checked_lookup(flavor, cli).ok().flatten()
+pub fn lookup_command(region: QoderRegion, cli: &Cli) -> Option<Vec<String>> {
+    checked_lookup(region, cli).ok().flatten()
 }
 
-fn checked_lookup(flavor: Flavor, cli: &Cli) -> Result<Option<Vec<String>>, CoreError> {
+fn checked_lookup(region: QoderRegion, cli: &Cli) -> Result<Option<Vec<String>>, CoreError> {
     let Some(path) = cli.path() else {
         return Ok(None);
     };
     // Validate the entry point too, since an npm shim may unwrap to a generic cli.js.
-    validate_command(flavor, &[path.display().to_string()])?;
+    validate_command(region, &[path.display().to_string()])?;
     let command = cli.command();
     if let Some(command) = &command {
-        validate_command(flavor, command)?;
+        validate_command(region, command)?;
     }
     Ok(command)
 }
@@ -410,15 +615,15 @@ fn base36(mut n: u64) -> String {
 /// Runs `qodercli status -o json` for an account's environment. `None` when `qodercli`
 /// cannot run or prints non-JSON output.
 pub async fn auth_status_for(
-    flavor: Flavor,
+    region: QoderRegion,
     command: &[String],
     env: &[(String, String)],
 ) -> Option<Value> {
-    validate_command(flavor, command).ok()?;
+    validate_command(region, command).ok()?;
     let (program, extra) = command.split_first()?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
-    let remove = prepare_env_for(flavor, &mut process_env);
+    let remove = prepare_env_for(region, &mut process_env);
     let mut cmd = Command::new(program);
     for key in remove {
         cmd.env_remove(key);
@@ -436,7 +641,7 @@ pub async fn auth_status_for(
         .await
         .ok()?
         .ok()?;
-    if flavor == Flavor::QoderCn && !output.status.success() {
+    if region == QoderRegion::China && !output.status.success() {
         return None;
     }
     serde_json::from_slice(&output.stdout).ok()
@@ -444,17 +649,17 @@ pub async fn auth_status_for(
 
 /// Runs `qodercli --list-models` and parses `(model_id, display_name)` pairs.
 pub async fn list_models_for(
-    flavor: Flavor,
+    region: QoderRegion,
     command: &[String],
     env: &[(String, String)],
 ) -> Result<Vec<(String, String)>, CoreError> {
-    validate_command(flavor, command)?;
+    validate_command(region, command)?;
     let (program, extra) = command
         .split_first()
         .ok_or_else(|| CoreError::Agent("empty Qoder launch command".into()))?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
-    let remove = prepare_env_for(flavor, &mut process_env);
+    let remove = prepare_env_for(region, &mut process_env);
     let mut cmd = Command::new(program);
     for key in remove {
         cmd.env_remove(key);
@@ -473,7 +678,7 @@ pub async fn list_models_for(
         .map_err(|_| CoreError::Agent("qodercli --list-models timed out".into()))?
         .map_err(|e| CoreError::Agent(format!("cannot run {program}: {e}")))?;
     if !output.status.success() {
-        if flavor == Flavor::QoderCn {
+        if region == QoderRegion::China {
             return Err(CoreError::Agent("Qoder CN model list unavailable".into()));
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -555,28 +760,175 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Adaptive token usage helper for Qoder transcripts (delegating to [`wire::adaptive_input_tokens`]).
+pub fn qoder_input_tokens(usage: &Value) -> (u64, u64, u64) {
+    wire::adaptive_input_tokens(usage)
+}
+
+fn qoder_expiry(account: &Value) -> Option<DateTime<Utc>> {
+    let raw = account
+        .get("expiresAt")
+        .or_else(|| account.get("expires_at"))?;
+    match raw {
+        Value::String(s) => s.parse().ok(),
+        v => {
+            let n = v.as_i64()?;
+            if n <= 0 {
+                None
+            } else if n > 1_000_000_000_000 {
+                DateTime::from_timestamp_millis(n)
+            } else {
+                DateTime::from_timestamp(n, 0)
+            }
+        }
+    }
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn qoder_quota_window(
+    name: &str,
+    q: &Value,
+    resets_at: Option<DateTime<Utc>>,
+) -> Option<RateWindow> {
+    if !q.is_object() {
+        return None;
+    }
+    if q.get("available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let total = q
+        .get("total")
+        .or_else(|| q.get("cap"))
+        .and_then(Value::as_f64);
+    let used = q.get("used").and_then(Value::as_f64);
+    let remaining = q
+        .get("remaining")
+        .and_then(Value::as_f64)
+        .or_else(|| Some((total? - used?).max(0.0)));
+    if total.is_some_and(|t| t <= 0.0) && remaining.is_none_or(|r| r <= 0.0) {
+        return None;
+    }
+    let used_percent = q
+        .get("percentage")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            let t = total.filter(|&t| t > 0.0)?;
+            let u = used.or_else(|| remaining.map(|r| (t - r).max(0.0)))?;
+            Some(u / t * 100.0)
+        })?
+        .clamp(0.0, 100.0);
+    Some(RateWindow {
+        name: name.into(),
+        used_percent,
+        window_seconds: None,
+        resets_at,
+        remaining: remaining.map(round2),
+        total: total.map(round2),
+    })
+}
+
+/// Subscription expiration timestamp from a Qoder `get_usage_info` answer, if present.
+pub fn qoder_subscription_until(answer: &Value) -> Option<DateTime<Utc>> {
+    let account = answer
+        .get("usage")
+        .or_else(|| answer.get("accountUsage"))
+        .filter(|v| v.is_object())?;
+    qoder_expiry(account)
+}
+
+/// Quota limits from Qoder CLI's `get_usage_info` control response (`{ usage: { ... } }`).
+pub fn qoder_usage_limits(answer: &Value) -> Option<RateLimits> {
+    let account = answer
+        .get("usage")
+        .or_else(|| answer.get("accountUsage"))
+        .filter(|v| v.is_object())?;
+    let resets_at = qoder_expiry(account);
+    let mut windows = Vec::new();
+    for (key, label) in [
+        ("userQuota", "套餐额度"),
+        ("addOnQuota", "加油包额度"),
+        ("orgResourcePackage", "组织额度"),
+    ] {
+        if let Some(q) = account.get(key)
+            && let Some(w) = qoder_quota_window(label, q, resets_at)
+        {
+            windows.push(w);
+        }
+    }
+    if windows.is_empty()
+        && let Some(pct) = account
+            .get("totalUsagePercentage")
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite())
+    {
+        windows.push(RateWindow {
+            name: "总额度".into(),
+            used_percent: pct.clamp(0.0, 100.0),
+            window_seconds: None,
+            resets_at,
+            remaining: None,
+            total: None,
+        });
+    }
+    let exceeded = account.get("isQuotaExceeded").and_then(Value::as_bool) == Some(true)
+        || (!windows.is_empty() && windows.iter().all(|w| w.used_percent >= 100.0));
+    let total_remaining: f64 = windows.iter().filter_map(|w| w.remaining).sum();
+    let has_credit_pools = windows.iter().any(|w| w.remaining.is_some());
+    let credits = has_credit_pools.then(|| Credits {
+        has_credits: true,
+        unlimited: false,
+        balance: Some(format!("{:.2}", round2(total_remaining))),
+    });
+    let plan = account
+        .get("userType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if windows.is_empty() && plan.is_none() {
+        return None;
+    }
+    let by_limit = if windows.is_empty() {
+        Vec::new()
+    } else {
+        vec![LimitGroup {
+            id: "all".into(),
+            name: None,
+            model: None,
+            windows: windows.clone(),
+            reached: exceeded,
+        }]
+    };
+    Some(RateLimits {
+        windows,
+        credits,
+        plan,
+        reached: exceeded.then(|| "quota_exceeded".to_owned()),
+        by_limit,
+        reset_credits: None,
+    })
+}
+
 /// Queries Qoder's live account quota without starting a conversation: spawns headless
 /// stream-json, sends `initialize` + `get_usage_info`, and returns the `get_usage_info` answer.
 pub async fn probe_usage(command: &[String], env: &[(String, String)]) -> Result<Value, CoreError> {
-    validate_command(Flavor::Qoder, command)?;
+    validate_command(QoderRegion::International, command)?;
     let (program, extra) = command
         .split_first()
         .ok_or_else(|| CoreError::Agent("empty qodercli launch command".into()))?;
-    let api_host = Flavor::Qoder.api_host(env);
+    let host = QoderRegion::International.api_host(env);
     let egress = EgressPolicy::from_env(env)
-        .unwrap_or_else(|| EgressPolicy::default_for_provider(Flavor::Qoder.program()));
-    let direct = check_proxy(env, Some(&api_host), egress).await?;
+        .unwrap_or_else(|| EgressPolicy::default_for_provider("qodercli"));
+    let direct = check_proxy(env, Some(&host), egress).await?;
     let mut process_env = system_proxy_env();
     process_env.extend(without_internal_env(env));
     process_env.extend(direct);
-    let remove = prepare_env(&mut process_env);
-    let mut child = Command::new(program);
-    for key in remove {
-        child.env_remove(key);
-    }
-    child
-        .args(extra)
-        .args([
+    let env_remove = prepare_env(&mut process_env);
+    let mut args = extra.to_vec();
+    args.extend(
+        [
             "-p",
             "--input-format",
             "stream-json",
@@ -585,57 +937,23 @@ pub async fn probe_usage(command: &[String], env: &[(String, String)]) -> Result
             "--strict-mcp-config",
             "--setting-sources",
             wire::DEFAULT_SETTING_SOURCES,
-        ])
-        .envs(process_env)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    hide_console(&mut child);
-    let mut child = child
-        .spawn()
-        .map_err(|e| CoreError::Agent(format!("cannot start {program}: {e}")))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let ask = async {
-        for (id, request) in [
+        ]
+        .map(String::from),
+    );
+    let mut answers = crate::stream_json::probe_control(
+        Path::new(program),
+        &args,
+        process_env,
+        env_remove,
+        &[
             ("init", json!({ "subtype": "initialize" })),
             ("usage", json!({ "subtype": "get_usage_info" })),
-        ] {
-            let mut line = wire::control_request(id, request).to_string();
-            line.push('\n');
-            stdin.write_all(line.as_bytes()).await?;
-        }
-        stdin.flush().await?;
-        let mut lines = BufReader::new(stdout).lines();
-        let (mut init_ok, mut usage) = (false, None);
-        while let Some(line) = lines.next_line().await? {
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            match wire::control_answer(&message) {
-                Some((id, Ok(_))) if id == "init" => init_ok = true,
-                Some((id, Err(err))) if id == "init" => {
-                    return Ok::<_, std::io::Error>(Err(err));
-                }
-                Some((id, answer)) if id == "usage" => usage = Some(answer),
-                _ => {}
-            }
-            if init_ok && let Some(usage) = &usage {
-                return Ok(usage.clone());
-            }
-        }
-        Err(std::io::Error::other("qodercli exited before answering"))
-    };
-    let answer = tokio::time::timeout(PROBE_TIMEOUT, ask).await;
-    let _ = child.start_kill();
-    match answer {
-        Ok(Ok(Ok(usage))) => Ok(usage),
-        Ok(Ok(Err(err))) => Err(CoreError::Agent(err)),
-        Ok(Err(err)) => Err(CoreError::Agent(err.to_string())),
-        Err(_) => Err(CoreError::Agent("qodercli did not answer".into())),
-    }
+        ],
+        PROBE_TIMEOUT,
+        "qodercli",
+    )
+    .await?;
+    Ok(answers.pop().unwrap_or(Value::Null))
 }
 
 #[cfg(test)]
@@ -703,12 +1021,60 @@ mod tests {
 
     #[test]
     fn known_qoder_commands_cannot_be_used_by_the_other_region() {
-        assert!(validate_command(Flavor::QoderCn, &["qodercli.exe".into()]).is_err());
-        assert!(validate_command(Flavor::Qoder, &["qoderclicn.cmd".into()]).is_err());
+        assert!(validate_command(QoderRegion::China, &["qodercli.exe".into()]).is_err());
+        assert!(validate_command(QoderRegion::International, &["qoderclicn.cmd".into()]).is_err());
         assert!(
-            validate_command(Flavor::Qoder, &["node".into(), "qodercn.mjs".into()]).is_err()
+            validate_command(
+                QoderRegion::International,
+                &["node".into(), "qodercn.mjs".into()]
+            )
+            .is_err()
         );
-        assert!(validate_command(Flavor::QoderCn, &["qoderclicn.exe".into()]).is_ok());
+        assert!(validate_command(QoderRegion::China, &["qoderclicn.exe".into()]).is_ok());
+
+        assert!(QoderRegion::International.withholds("QODER_CONFIG_DIR"));
+        assert!(QoderRegion::International.withholds("QODERCLI_SESSION_ID"));
+        assert!(QoderRegion::International.withholds("QODERCN_RUNTIME"));
+        assert!(!QoderRegion::International.withholds("qodercn_service_account_key"));
+        assert!(QoderRegion::China.withholds("QODERCN_SERVICE_ACCOUNT_KEY"));
+        assert!(!QoderRegion::International.withholds("QODER_PERSONAL_ACCESS_TOKEN"));
+        assert!(!QoderRegion::International.withholds("QODER_REGION"));
+        assert!(!QoderRegion::International.withholds("HTTPS_PROXY"));
+
+        let unset = vec![
+            ("ANTHROPIC_BASE_URL".into(), String::new()),
+            ("QODER_REGION".into(), String::new()),
+        ];
+        assert_eq!(QoderRegion::International.api_host(&unset), "api.qoder.sh");
+        assert_eq!(
+            QoderRegion::International.api_host(&[
+                ("ANTHROPIC_BASE_URL".into(), String::new()),
+                ("QODER_REGION".into(), "cn".into()),
+            ]),
+            "gateway.qoder.com.cn"
+        );
+        assert_eq!(QoderRegion::China.api_host(&unset), "gateway.qoder.cn");
+
+        let quota = qoder_usage_limits(&json!({
+            "usage": {
+                "userId": "u1",
+                "userType": "pro",
+                "totalUsagePercentage": 42.5,
+                "expiresAt": 1793084400,
+                "isQuotaExceeded": false,
+                "usageType": "credits",
+                "userQuota": { "total": 2000, "used": 850, "remaining": 1150, "percentage": 42.5, "unit": "credits" },
+                "addOnQuota": { "total": 500, "used": 100, "remaining": 400, "percentage": 20.0, "unit": "credits" }
+            },
+            "session": { "total_credits": 1.5, "model_usage": {} }
+        }))
+        .unwrap();
+        assert_eq!(quota.plan.as_deref(), Some("pro"));
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(
+            quota.credits.as_ref().and_then(|c| c.balance.as_deref()),
+            Some("1550.00")
+        );
     }
 
     #[test]
@@ -718,7 +1084,7 @@ mod tests {
             Cli::at(vec!["my-qodercli".into()]),
             vec!["auto".into(), "ultimate".into()],
         );
-        assert_eq!(driver.kind(), DriverKind::QoderNative);
+        assert_eq!(driver.kind(), DriverKind::QODER_NATIVE);
         assert_eq!(driver.name(), "qoder");
         assert_eq!(driver.models(), ["auto", "ultimate"]);
         let caps = driver.capabilities();

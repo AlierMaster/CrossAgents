@@ -2,7 +2,16 @@
 // the composer is enough to start a run: the page reuses an agent with that plugin, model and
 // role in the workspace, or creates one named after the model.
 
+import type { VendorRegion } from "@bindings/VendorRegion";
 import { bareModel, familyKeys, modelFamily as familyOf } from "./modelFamily.ts";
+
+export type { VendorRegion };
+
+/** Minimal vendor metadata from `PluginInfo` or `AccountProviderMeta`. */
+export type VendorMeta = {
+  display_name?: string | null;
+  region?: VendorRegion | null;
+};
 
 /** "claude-opus-4-1" → "Opus 4.1", "gpt-5-codex" → "GPT-5 Codex", "mock-haiku" → "Haiku". */
 export function prettyModel(model: string): string {
@@ -20,22 +29,16 @@ export function prettyModel(model: string): string {
   return out.join(" ") || model;
 }
 
-/** Vendors whose name is not just their plugin capitalised. */
-const VENDOR_LABELS: Record<string, string> = { codebuddy: "CodeBuddy", "qoder-cn": "Qoder CN" };
-
-/** "claude" → "Claude", "codebuddy" → "CodeBuddy"; unknown plugins are capitalised. */
-export function vendorLabel(plugin: string): string {
-  return VENDOR_LABELS[plugin] ?? (plugin ? plugin[0].toUpperCase() + plugin.slice(1) : plugin);
+/** Prefer `meta.display_name` (from `PluginInfo` / `AccountProviderMeta`); fall back to capitalising `plugin`. */
+export function vendorLabel(plugin: string, meta?: VendorMeta | null): string {
+  const display = meta?.display_name?.trim();
+  if (display) return display;
+  return plugin ? plugin[0].toUpperCase() + plugin.slice(1) : plugin;
 }
 
-/** A vendor that has separate regional services. The plugin name is what routes to each. */
-export type VendorRegion = "china" | "international";
-
-/** "qoder-cn" → "china", "qoder" → "international"; one service per region for other vendors. */
-export function vendorRegion(plugin: string): VendorRegion | undefined {
-  if (plugin === "qoder-cn") return "china";
-  if (plugin === "qoder") return "international";
-  return undefined;
+/** Geographic service region from `PluginInfo` or `AccountProviderMeta`, if the vendor splits by region. */
+export function vendorRegion(meta?: VendorMeta | null): VendorRegion | undefined {
+  return meta?.region ?? undefined;
 }
 
 /** "中国站" / "国际站". */
@@ -43,10 +46,11 @@ export function regionLabel(region: VendorRegion): string {
   return region === "china" ? "中国站" : "国际站";
 }
 
-/** "Qoder CN（中国站）", "Qoder（国际站）"; plain vendor names for the rest. */
-export function providerLabel(plugin: string): string {
-  const region = vendorRegion(plugin);
-  return region ? `${vendorLabel(plugin)}（${regionLabel(region)}）` : vendorLabel(plugin);
+/** "Qoder CN（中国站）", "Qoder（国际站）"; plain vendor names when `meta.region` is absent. */
+export function providerLabel(plugin: string, meta?: VendorMeta | null): string {
+  const region = vendorRegion(meta);
+  const label = vendorLabel(plugin, meta);
+  return region ? `${label}（${regionLabel(region)}）` : label;
 }
 
 /** Gateway words as account metadata writes them: "Tokenhub Deepseek V4.1 Flash", "Ext Glm 5.3". */

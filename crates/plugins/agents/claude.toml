@@ -6,7 +6,10 @@
 # and effort levels.
 
 name = "claude"
+display_name = "Claude"
 driver = "claude-native"
+default_model_family = "claude"
+default_egress = "proxy_only"
 model_env = "ANTHROPIC_MODEL"
 command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
 # Older than this, the stream-json control protocol does not exist in the shape the driver
@@ -45,6 +48,9 @@ label = "Claude Code"
 # https://docs.claude.com/en/docs/claude-code/setup
 docs = "https://docs.claude.com/en/docs/claude-code/setup"
 
+[install.deprecated_via]
+npm = "npm 版已弃用，可以运行 `claude install` 迁到原生安装"
+
 [[install.methods]]
 id = "native"
 os = ["windows"]
@@ -58,3 +64,23 @@ os = ["macos", "linux"]
 # https://docs.claude.com/en/docs/claude-code/setup (macOS and Linux: `curl -fsSL https://claude.ai/install.sh | bash`)
 run = ["bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"]
 upgrade = ["claude", "update"]
+
+[rules]
+files = ["CLAUDE.md"]
+requires_project_setting_source = true
+
+[settings_control]
+label = "读取 Claude 设置（CLAUDE.md、.claude/ 规则、hooks、权限）"
+allow_hooks = true
+
+[[settings_control.presets]]
+value = "default"
+label = "项目与本地（缺省）：仓库的 CLAUDE.md 与 .claude/"
+
+[[settings_control.presets]]
+value = "user,project,local"
+label = "全部：再加本机 ~/.claude 的个人设置与 hooks"
+
+[[settings_control.presets]]
+value = ""
+label = "都不读：只用 CrossAgents 注入的项目规则（最可控）"

@@ -14,7 +14,7 @@ async fn codex_native_through_the_hub() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },
@@ -103,7 +103,7 @@ async fn extra_mcp_servers_ride_along_with_the_collaboration_one() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },

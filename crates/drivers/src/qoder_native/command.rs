@@ -2,16 +2,12 @@ use std::path::Path;
 
 use crossagents_core::CoreError;
 
-use crate::claude_native::wire::Flavor;
+use super::QoderRegion;
 
 /// Reject a known launch entry for the other region. Unknown executable and script
 /// names are left to the user's wrapper. No process or package manager is run here.
-pub fn validate_command(flavor: Flavor, argv: &[String]) -> Result<(), CoreError> {
-    let other = if flavor == Flavor::QoderCn {
-        Flavor::Qoder
-    } else {
-        Flavor::QoderCn
-    };
+pub fn validate_command(region: QoderRegion, argv: &[String]) -> Result<(), CoreError> {
+    let other = region.other();
     if argv.is_empty() {
         return Err(CoreError::Agent("empty Qoder CLI command".into()));
     }
@@ -24,12 +20,12 @@ pub fn validate_command(flavor: Flavor, argv: &[String]) -> Result<(), CoreError
     Ok(())
 }
 
-fn launches_region(args: &[&str], region: Flavor) -> bool {
+fn launches_region(args: &[&str], region: QoderRegion) -> bool {
     effective_entry(args)
         .is_some_and(|args| entry_region(args[0]) == Some(region) || npm_runner(args, region))
 }
 
-fn command_entry_region(args: &[&str]) -> Option<Flavor> {
+fn command_entry_region(args: &[&str]) -> Option<QoderRegion> {
     entry_region(effective_entry(args)?[0])
 }
 
@@ -41,7 +37,7 @@ fn effective_entry<'a>(args: &'a [&'a str]) -> Option<&'a [&'a str]> {
     Some(args)
 }
 
-fn npm_runner(args: &[&str], region: Flavor) -> bool {
+fn npm_runner(args: &[&str], region: QoderRegion) -> bool {
     let Some((&program, rest)) = args.split_first() else {
         return false;
     };
@@ -63,15 +59,15 @@ fn stem(path: &str) -> String {
 
 // Both official npm manifests at 1.1.103 list a dispatcher and a legacy JS bin.
 // Their bin aliases also name native programs and npm shims.
-fn entry_region(entry: &str) -> Option<Flavor> {
+fn entry_region(entry: &str) -> Option<QoderRegion> {
     match stem(entry).as_str() {
-        "qoder" | "qodercli" | "qoder-npm-dispatcher" => Some(Flavor::Qoder),
-        "qodercn" | "qoderclicn" | "qodercn-npm-dispatcher" => Some(Flavor::QoderCn),
+        "qoder" | "qodercli" | "qoder-npm-dispatcher" => Some(QoderRegion::International),
+        "qodercn" | "qoderclicn" | "qodercn-npm-dispatcher" => Some(QoderRegion::China),
         _ => None,
     }
 }
 
-fn package_region(spec: &str) -> Option<Flavor> {
+fn package_region(spec: &str) -> Option<QoderRegion> {
     let spec = spec
         .split_once("@npm:")
         .map(|(_, target)| target)
@@ -83,8 +79,8 @@ fn package_region(spec: &str) -> Option<Flavor> {
         .map(|index| index + start)
         .unwrap_or(spec.len());
     match &spec[..name_end] {
-        "@qoder-ai/qodercli" | "qoder" | "qodercli" => Some(Flavor::Qoder),
-        "@qodercn-ai/qoderclicn" | "qodercn" | "qoderclicn" => Some(Flavor::QoderCn),
+        "@qoder-ai/qodercli" | "qoder" | "qodercli" => Some(QoderRegion::International),
+        "@qodercn-ai/qoderclicn" | "qodercn" | "qoderclicn" => Some(QoderRegion::China),
         _ => None,
     }
 }
@@ -121,7 +117,7 @@ fn node_entry<'a>(mut args: &'a [&str]) -> Option<&'a [&'a str]> {
     None
 }
 
-fn npm_exec<'a>(mut args: &'a [&'a str], npx: bool, region: Flavor) -> bool {
+fn npm_exec<'a>(mut args: &'a [&'a str], npx: bool, region: QoderRegion) -> bool {
     let mut exec = npx;
     let mut other_package = false;
     let mut call = None;
@@ -244,9 +240,9 @@ fn simple_call_args(mut text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    fn validate(flavor: Flavor, args: &[&str]) -> Result<(), CoreError> {
+    fn validate(region: QoderRegion, args: &[&str]) -> Result<(), CoreError> {
         validate_command(
-            flavor,
+            region,
             &args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
         )
     }
@@ -255,7 +251,7 @@ mod tests {
     fn each_official_entry_is_accepted_only_in_its_region() {
         for (region, cases) in [
             (
-                Flavor::QoderCn,
+                QoderRegion::China,
                 &[
                     &["qodercn.cmd", "--acp"][..],
                     &["C:\\cli\\qoderclicn.exe"],
@@ -337,7 +333,7 @@ mod tests {
                 ][..],
             ),
             (
-                Flavor::Qoder,
+                QoderRegion::International,
                 &[
                     &["qoder.exe"][..],
                     &["qodercli.cmd"],
@@ -354,11 +350,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let other = if region == Flavor::Qoder {
-                Flavor::QoderCn
-            } else {
-                Flavor::Qoder
-            };
+            let other = region.other();
             for &args in cases {
                 assert!(validate(region, args).is_ok(), "{args:?}");
                 assert!(
@@ -388,7 +380,7 @@ mod tests {
             ],
             &["npx", "@qodercn-ai/qoderclicn-extension"],
         ] {
-            assert!(validate(Flavor::Qoder, args).is_ok(), "{args:?}");
+            assert!(validate(QoderRegion::International, args).is_ok(), "{args:?}");
         }
     }
 }

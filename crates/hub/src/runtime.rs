@@ -574,6 +574,41 @@ impl Runtime {
         self
     }
 
+    /// Best-effort target OS for `agent`: the connected remote node's OS when `agent.node`
+    /// names a remote node (`DeviceOs::Other` when that node is offline or its OS is unknown),
+    /// or `DeviceOs::current()` for local agents.
+    pub fn target_os(&self, agent: &Agent) -> crossagents_core::DeviceOs {
+        if let Some(node) = agent
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
+        {
+            return self
+                .remote_nodes
+                .as_ref()
+                .and_then(|nodes| nodes.online_os(node))
+                .unwrap_or(crossagents_core::DeviceOs::Other);
+        }
+        crossagents_core::DeviceOs::current()
+    }
+
+    /// Returns the plugin's bypass-only permission constraint reason for `plugin` on `os` when
+    /// `permission` is not `Bypass`.
+    pub fn permission_constraint_for_os(
+        &self,
+        plugin: &str,
+        os: crossagents_core::DeviceOs,
+        permission: crossagents_core::PermissionPolicy,
+    ) -> Option<String> {
+        if permission == crossagents_core::PermissionPolicy::Bypass {
+            return None;
+        }
+        self.plugins
+            .config(plugin)
+            .and_then(|config| config.bypass_only_reason_for(os).map(str::to_owned))
+    }
+
     /// Resolves the [`crossagents_core::Driver`] for `agent` (local built-in node or remote node).
     async fn resolve_driver(
         &self,
@@ -3085,27 +3120,33 @@ impl Runtime {
             Some(driver) => driver.terminal_command(command.as_deref()).await,
             None => None,
         };
+        let requires_strict_env = resolved.as_ref().is_some_and(|d| d.requires_strict_env());
         // The account's environment, as the session gets it; `resume::build` keeps only the
-        // config directories and proxies of it.
+        // config directory and proxies of it.
         let mut env = match &self.setup {
-            Some(setup) if matches!(agent.plugin.as_str(), "qoder" | "qoder-cn") => {
-                setup.environment(&agent).await?
-            }
+            Some(setup) if !external && requires_strict_env => setup.environment(&agent).await?,
             Some(setup) if !external => setup.environment(&agent).await.unwrap_or_default(),
             _ => Vec::new(),
         };
-        env.extend(resume::proxy_env(kind));
-        let qoder_cn = agent.plugin == "qoder-cn";
-        let session_file = match (kind, &session_id) {
-            (Some(kind), Some(id)) => resume::claude_config_dir(kind, qoder_cn, &env)
-                .and_then(|dir| resume::find_session_file(&dir, id)),
+        let resume_spec = resolved
+            .as_ref()
+            .and_then(|driver| driver.terminal_resume_spec(&env));
+        let inherit_system_proxy = resume_spec
+            .as_ref()
+            .is_some_and(|spec| spec.inherit_system_proxy);
+        env.extend(resume::proxy_env(inherit_system_proxy));
+        let session_file = match (&resume_spec, &session_id) {
+            (Some(spec), Some(id)) if spec.session_file_cwd_scoped => {
+                resume::resolve_config_dir(spec, &env)
+                    .and_then(|dir| resume::find_session_file(&dir, id))
+            }
             _ => None,
         };
         let facts = resume::Facts {
             name: agent.name.clone(),
             external,
             kind,
-            qoder_cn,
+            resume_spec,
             resumes,
             session_id,
             context_lost: agent.context_lost().map(str::to_owned),

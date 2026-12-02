@@ -12,7 +12,6 @@ pub mod wire;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,15 +19,19 @@ use async_trait::async_trait;
 use crossagents_core::{
     AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession,
     McpServerSpec, PermissionPolicy, Prompt, SessionEvent, SessionEventKind, SessionSpec,
-    StopReason, TokenUsage, TurnOutcome,
+    TerminalResumeSpec, TokenUsage,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::launch::{LaunchSpec, Launched, ProcessHandle};
+use crate::launch::ExitInfo;
 use crate::locate::Cli;
+use crate::oneshot_stream::{
+    OneshotAdapter, OneshotLine, OneshotSession, OneshotTurnLaunch, OneshotTurnResult,
+    OneshotTurnState,
+};
 use crate::process::without_internal_env;
 use wire::{ChatArgs, Line, Turn};
 
@@ -79,7 +82,7 @@ impl Driver for CursorNativeDriver {
         &self.name
     }
     fn kind(&self) -> DriverKind {
-        DriverKind::CursorNative
+        DriverKind::CURSOR_NATIVE
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -105,6 +108,12 @@ impl Driver for CursorNativeDriver {
     }
     async fn cli_status(&self) -> Option<CliStatus> {
         Some(self.cli.status().await)
+    }
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        Some(TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            ..TerminalResumeSpec::default()
+        })
     }
     async fn probe_cli(&self) {
         let _ = self.cli.version().await;
@@ -219,7 +228,9 @@ impl Driver for CursorNativeDriver {
     }
 }
 
-pub struct CursorSession {
+pub type CursorSession = OneshotSession<CursorAdapter>;
+
+pub struct CursorAdapter {
     id: String,
     command: Vec<String>,
     cwd: PathBuf,
@@ -227,13 +238,9 @@ pub struct CursorSession {
     files: SessionFiles,
     model: Mutex<Option<String>>,
     instructions: Mutex<Option<String>>,
-    tokens: Mutex<TokenUsage>,
+    tokens: Arc<Mutex<TokenUsage>>,
     bypass: bool,
     events: mpsc::UnboundedSender<SessionEvent>,
-    turn: tokio::sync::Mutex<()>,
-    running: Mutex<Option<Arc<ProcessHandle>>>,
-    cancelled: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl CursorSession {
@@ -255,7 +262,7 @@ impl CursorSession {
             }
             .into(),
         );
-        Ok(Self {
+        Ok(OneshotSession::with_adapter(CursorAdapter {
             id,
             command,
             cwd: spec.agent.cwd,
@@ -265,16 +272,14 @@ impl CursorSession {
             // Opening instructions are prepended to the first user message; a resumed
             // chat already carries them in its conversation history.
             instructions: Mutex::new(if fresh { spec.instructions } else { None }),
-            tokens: Mutex::new(TokenUsage::default()),
+            tokens: Arc::new(Mutex::new(TokenUsage::default())),
             bypass: spec.permission == PermissionPolicy::Bypass,
             events: spec.events,
-            turn: tokio::sync::Mutex::new(()),
-            running: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        })
+        }))
     }
+}
 
+impl CursorAdapter {
     fn emit(&self, kind: SessionEventKind) {
         let _ = self.events.send(kind.into());
     }
@@ -295,45 +300,107 @@ impl CursorSession {
         Ok(text)
     }
 
-    /// Emit one cumulative `Usage` event from the terminal `result` event's
-    /// `usage` object (present in both installed CLI versions). When the CLI
-    /// omitted `usage`, emit nothing — no fabrication, no waiting, no polling.
+    #[cfg(test)]
     fn emit_usage(&self, result_usage: Option<&Value>) {
-        let Some(usage) = result_usage else {
-            return;
-        };
-        let parsed = ResultUsage::from_value(usage);
-        let input = parsed.input_tokens + parsed.cache_read_tokens + parsed.cache_write_tokens;
-        let output = parsed.output_tokens;
-        let used = input + output;
-        // `used` is this turn's input+output; `tokens` is the session cumulative
-        // (the hub computes deltas from `tokens.total`). `cached_input` is a
-        // subset of `input`, `reasoning_output` a subset of `output`, and `total`
-        // is `input + output` — reasoning is not added to `total` again.
-        let tokens = {
-            let mut totals = self.tokens.lock().expect("tokens");
-            totals.input += input;
-            totals.cached_input += parsed.cache_read_tokens;
-            totals.cache_write_input += parsed.cache_write_tokens;
-            totals.output += output;
-            totals.reasoning_output += parsed.reasoning_tokens;
-            totals.total += used;
-            totals.clone()
-        };
-        self.emit(SessionEventKind::Usage {
+        emit_cursor_usage(&self.tokens, &self.events, result_usage);
+    }
+}
+
+/// Emit one cumulative `Usage` event from the terminal `result` event's
+/// `usage` object (present in both installed CLI versions). When the CLI
+/// omitted `usage`, emit nothing — no fabrication, no waiting, no polling.
+fn emit_cursor_usage(
+    tokens: &Mutex<TokenUsage>,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+    result_usage: Option<&Value>,
+) {
+    let Some(usage) = result_usage else {
+        return;
+    };
+    let parsed = ResultUsage::from_value(usage);
+    let input = parsed.input_tokens + parsed.cache_read_tokens + parsed.cache_write_tokens;
+    let output = parsed.output_tokens;
+    let used = input + output;
+    // `used` is this turn's input+output; `tokens` is the session cumulative
+    // (the hub computes deltas from `tokens.total`). `cached_input` is a
+    // subset of `input`, `reasoning_output` a subset of `output`, and `total`
+    // is `input + output` — reasoning is not added to `total` again.
+    let cumulative = {
+        let mut totals = tokens.lock().expect("tokens");
+        totals.input += input;
+        totals.cached_input += parsed.cache_read_tokens;
+        totals.cache_write_input += parsed.cache_write_tokens;
+        totals.output += output;
+        totals.reasoning_output += parsed.reasoning_tokens;
+        totals.total += used;
+        totals.clone()
+    };
+    let _ = events.send(
+        SessionEventKind::Usage {
             used,
             size: 0,
             cost_usd: None,
-            tokens: Some(tokens),
-        });
+            tokens: Some(cumulative),
+        }
+        .into(),
+    );
+}
+
+struct CursorTurnState {
+    turn: Turn,
+    tokens: Arc<Mutex<TokenUsage>>,
+}
+
+impl OneshotTurnState for CursorTurnState {
+    fn on_line(&mut self, line: &str) -> OneshotLine {
+        match self.turn.line(line) {
+            Line::Events(events) => OneshotLine::Events(events),
+            Line::Text(text) => OneshotLine::Text(text),
+            _ => OneshotLine::Ignored,
+        }
     }
 
-    async fn run(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        let _guard = self.turn.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CoreError::Agent("the session has ended".into()));
+    fn finish(
+        self: Box<Self>,
+        _exit: Option<&ExitInfo>,
+        _cancelled: bool,
+        events: &mpsc::UnboundedSender<SessionEvent>,
+    ) -> OneshotTurnResult {
+        emit_cursor_usage(&self.tokens, events, self.turn.usage.as_ref());
+        OneshotTurnResult {
+            stop_reason: self.turn.stop_reason,
+            turn_id: self.turn.request_id,
+            cancelled_overrides_stop_reason: true,
         }
-        self.cancelled.store(false, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl OneshotAdapter for CursorAdapter {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+
+    fn cli_label(&self) -> &'static str {
+        "Cursor agent"
+    }
+
+    fn output_label(&self) -> &'static str {
+        "Cursor output"
+    }
+
+    fn exit_timeout(&self) -> Duration {
+        PROCESS_TIMEOUT
+    }
+
+    fn events(&self) -> &mpsc::UnboundedSender<SessionEvent> {
+        &self.events
+    }
+
+    fn prepare_turn(
+        &self,
+        prompt: &Prompt,
+    ) -> Result<(OneshotTurnLaunch, Box<dyn OneshotTurnState>), CoreError> {
         let text = self.prompt_text(prompt)?;
         let model = self.model.lock().expect("model").clone();
         let args = wire::chat_args(&ChatArgs {
@@ -346,139 +413,31 @@ impl CursorSession {
         });
         let (program, all_args) = crate::argv::launch_command(&self.command, args)
             .ok_or_else(|| CoreError::Agent("empty Cursor launch command".into()))?;
-        self.emit(SessionEventKind::TurnStarted { turn_id: None });
-        let launched = crate::launch::launch(LaunchSpec {
-            program,
-            args: all_args,
-            cwd: self.cwd.clone(),
-            env: self.env.clone(),
-            label: "Cursor agent".into(),
-            ..LaunchSpec::default()
-        })
-        .await;
-        let Launched {
-            stdin,
-            stdout,
-            stderr,
-            process,
-        } = match launched {
-            Ok(launched) => launched,
-            Err(err) => {
-                self.emit(SessionEventKind::Error {
-                    message: err.to_string(),
-                });
-                self.emit(SessionEventKind::TurnCompleted {
-                    turn_id: None,
-                    stop_reason: StopReason::Error,
-                });
-                return Err(err);
-            }
-        };
-        drop(stdin);
-        let process = Arc::new(process);
-        *self.running.lock().expect("running") = Some(process.clone());
-        // An interrupt may have arrived while launch was awaiting process creation.
-        if self.cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-            process.start_kill();
-        }
-        let mut turn = Turn::default();
-        let mut text_lines = Vec::new();
-        let mut lines = BufReader::new(stdout).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => match turn.line(&line) {
-                    Line::Events(events) => {
-                        for event in events {
-                            let _ = self.events.send(event);
-                        }
-                    }
-                    Line::Text(text) if text_lines.len() < 20 => text_lines.push(text),
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(err) => {
-                    text_lines.push(format!("Cursor output: {err}"));
-                    break;
-                }
-            }
-        }
-        let exit = process.exit_within(PROCESS_TIMEOUT).await;
-        if exit.is_none() {
-            process.start_kill();
-        }
-        *self.running.lock().expect("running") = None;
-        let stop_reason = if self.cancelled.load(Ordering::SeqCst) {
-            StopReason::Cancelled
-        } else if let Some(reason) = turn.stop_reason {
-            reason
-        } else {
-            let what = exit
-                .map(|e| e.describe("Cursor agent"))
-                .unwrap_or_else(|| "Cursor agent stopped answering".into());
-            let message = if text_lines.is_empty() {
-                stderr
-                    .describe(&format!("{what} before the turn ended"))
-                    .await
-            } else {
-                format!("{what}: {}", text_lines.join("\n"))
-            };
-            self.emit(SessionEventKind::Error { message });
-            StopReason::Error
-        };
-        // Emit one cumulative Usage event from `result.usage` before signalling
-        // the turn is complete.
-        self.emit_usage(turn.usage.as_ref());
-        let turn_id = turn.request_id;
-        self.emit(SessionEventKind::TurnCompleted {
-            turn_id: turn_id.clone(),
-            stop_reason,
-        });
-        Ok(TurnOutcome {
-            stop_reason,
-            turn_id,
-        })
+        Ok((
+            OneshotTurnLaunch {
+                program,
+                args: all_args,
+                cwd: self.cwd.clone(),
+                env: self.env.clone(),
+                label: "Cursor agent".into(),
+                stdin: None,
+            },
+            Box::new(CursorTurnState {
+                turn: Turn::default(),
+                tokens: self.tokens.clone(),
+            }),
+        ))
     }
 
-    fn stop(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(process) = self.running.lock().expect("running").as_ref() {
-            process.start_kill();
-        }
-    }
-}
-
-#[async_trait]
-impl DriverSession for CursorSession {
-    fn session_id(&self) -> &str {
-        &self.id
-    }
-    async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
-        self.run(&Prompt::text(text)).await
-    }
-    async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        self.run(prompt).await
-    }
-    async fn interrupt(&self) -> Result<(), CoreError> {
-        self.stop();
-        Ok(())
-    }
-    async fn suspend(&self) -> Result<(), CoreError> {
-        if self.turn.try_lock().is_err() {
-            return Err(CoreError::Agent("a turn is running".into()));
-        }
-        Ok(())
-    }
-    async fn set_model(&self, model: Option<&str>, _effort: Option<&str>) -> Result<(), CoreError> {
+    fn set_model(&self, model: Option<&str>, _effort: Option<&str>) -> Result<(), CoreError> {
         if let Some(model) = model {
             *self.model.lock().expect("model") =
                 Some(model.into()).filter(|m: &String| !m.is_empty());
         }
         Ok(())
     }
-    async fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.stop();
-        let _guard = self.turn.lock().await;
+
+    fn cleanup(&self) {
         self.files.remove();
     }
 }
@@ -598,7 +557,7 @@ fn parse_token(value: &Value) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::locate::{Install, Locator};
-    use crossagents_core::{Agent, AgentId, AgentStatus, Role};
+    use crossagents_core::{Agent, AgentId, AgentStatus, Role, StopReason};
     use serde_json::Value;
     use std::collections::BTreeMap;
 
@@ -829,7 +788,7 @@ sleep 60
         let interrupt = async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if session.running.lock().unwrap().is_some() {
+                    if session.has_running_process() {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -956,7 +915,7 @@ sleep 60
             "second"
         );
         let long = "😀".repeat(12_001);
-        assert!(long.chars().count() < crate::with_native::wire::PROMPT_ARG_LIMIT);
+        assert!(long.chars().count() < crate::argv::PROMPT_ARG_LIMIT);
         let text = session.prompt_text(&Prompt::text(&long)).unwrap();
         assert!(text.contains("treat it as the message itself"));
         let paths: Vec<_> = std::fs::read_dir(&session.files.dir)
@@ -1063,7 +1022,7 @@ sleep 60
             Cli::at(vec!["unused-cli".into()]),
             vec!["a".into()],
         );
-        assert_eq!(driver.kind(), DriverKind::CursorNative);
+        assert_eq!(driver.kind(), DriverKind::CURSOR_NATIVE);
         assert_eq!(driver.models(), ["a"]);
         assert_eq!(
             driver.capabilities(),

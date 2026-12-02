@@ -105,4 +105,8 @@ last_good_version?: string,
 /**
  * A self-check (`POST /v1/plugins/{name}/self-check`) is running now.
  */
-self_checking: boolean, };
+self_checking: boolean, 
+/**
+ * Deprecation notice for the current install method (e.g. deprecated npm install).
+ */
+deprecation_notice?: string, };

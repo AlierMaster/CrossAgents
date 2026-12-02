@@ -163,7 +163,7 @@ mod tests {
                 "acp"
             }
             fn kind(&self) -> crossagents_core::DriverKind {
-                crossagents_core::DriverKind::AcpGeneric
+                crossagents_core::DriverKind::ACP_GENERIC
             }
             fn capabilities(&self) -> crossagents_core::Capabilities {
                 Default::default()

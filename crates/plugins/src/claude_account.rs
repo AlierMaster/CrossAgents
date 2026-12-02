@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, DataSource, LoginCommand, ModelInfo,
-    RequestUsage, SessionUsage, TokenTotals, mask_email,
+    Account, AccountImportSource, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
+    DataSource, EgressPolicy, LoginCommand, ModelInfo, QuotaPolicy, RequestUsage, SessionUsage,
+    TokenTotals, mask_email,
 };
 use crossagents_drivers::claude_native::{self, wire};
 use crossagents_drivers::process::system_proxy_env;
@@ -299,6 +300,46 @@ impl AccountProvider for ClaudeAccounts {
         "claude"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "Claude".into(),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: true,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: None,
+            copy_import_hint: Some("Claude（~/.claude/.credentials.json）".into()),
+            sites: Vec::new(),
+        }
+    }
+
+    fn default_egress_policy(&self) -> EgressPolicy {
+        EgressPolicy::ProxyOnly
+    }
+
+    fn quota_policy(&self) -> QuotaPolicy {
+        QuotaPolicy {
+            reached_from_windows: true,
+            group_id_is_model_scope: true,
+            ..QuotaPolicy::default()
+        }
+    }
+
+    fn default_model_from_list(&self) -> bool {
+        true
+    }
+
+    fn import_source(&self) -> Option<AccountImportSource> {
+        Some(AccountImportSource {
+            directory: ".claude",
+            file: ".credentials.json",
+            warning: "导入的是同一份 Claude 登录凭据。之后两个目录都可能刷新令牌，刷新后另一边可能需要重新登录。",
+        })
+    }
+
     fn default_home(&self) -> Option<PathBuf> {
         if let Some(home) = std::env::var_os("CLAUDE_CONFIG_DIR") {
             return Some(PathBuf::from(home));
@@ -393,7 +434,7 @@ impl AccountProvider for ClaudeAccounts {
             .unwrap_or_default()
     }
 
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         LoginCommand {
             command: vec![
                 self.program().display().to_string(),
@@ -414,7 +455,7 @@ impl AccountProvider for ClaudeAccounts {
         self.live.lock().unwrap().remove(&account.home);
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
 }
@@ -469,8 +510,8 @@ mod tests {
         assert!(scan_transcript(&dir.join("empty.jsonl")).is_none());
     }
 
-    #[test]
-    fn the_default_directory_keeps_claude_config_dir_unset() {
+    #[tokio::test]
+    async fn the_default_directory_keeps_claude_config_dir_unset() {
         let accounts = ClaudeAccounts::default();
         let account = |home: PathBuf| Account {
             codebuddy_site: None,
@@ -483,11 +524,11 @@ mod tests {
             created_at: Utc::now(),
         };
         if let Some(default) = accounts.default_home() {
-            assert!(accounts.agent_env(&account(default)).is_empty());
+            assert!(accounts.agent_env(&account(default)).await.is_empty());
         }
         let other = account(PathBuf::from("/accounts/claude-work"));
         assert_eq!(
-            accounts.agent_env(&other),
+            accounts.agent_env(&other).await,
             [(
                 "CLAUDE_CONFIG_DIR".to_owned(),
                 other.home.display().to_string()

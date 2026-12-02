@@ -33,6 +33,7 @@ pub mod media;
 pub mod models;
 pub mod notices;
 pub mod paths;
+pub mod plugin_trust;
 pub mod prices;
 pub mod refresh;
 pub mod remote_nodes;
@@ -74,18 +75,11 @@ use crossagents_store_sqlite::SqliteStore;
 
 use crate::accounts::Accounts;
 use crate::collab::{AgentTokens, CollabSetup, HubHost};
-use crossagents_plugins::antigravity_account::AntigravityAccounts;
-use crossagents_plugins::claude_account::ClaudeAccounts;
-use crossagents_plugins::codebuddy_account::CodebuddyAccounts;
-use crossagents_plugins::codex_account::CodexAccounts;
-use crossagents_plugins::cursor_account::CursorAccounts;
-use crossagents_plugins::gemini_account::GeminiAccounts;
-use crossagents_plugins::qoder_account::QoderAccounts;
+use crossagents_plugins::{PluginRegistry, VendorContext, VendorRegistry};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use api::VERSION;
-use crossagents_plugins::PluginRegistry;
 pub use paths::{DEFAULT_PORT, HOME_ENV, HUB_HOME_ENV, HubConfig, HubFile, Paths};
 pub use runtime::{Runtime, SessionExtras, SessionSetup};
 
@@ -169,43 +163,49 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         None => crossagents_drivers::host::disable(),
     }
 
-    let codex_accounts = match &config.codex_usage_url {
-        Some(url) => CodexAccounts::with_usage_url(url.clone()),
-        None => CodexAccounts::default(),
-    };
     // A login is a process the hub starts and watches: the helper is this executable's
-    // hidden subcommand. The stable copy of it when hosts run from one, so the helper
-    // survives a rebuild the way they do.
-    let login_helper = |command: &str| -> Option<Vec<String>> {
-        config
+    // hidden `vendor-login` subcommand. The stable copy of it when hosts run from one, so
+    // the helper survives a rebuild the way they do.
+    let login_helper = |vendor: &str| -> Option<Vec<String>> {
+        let exe = config
             .runtime_host
             .as_ref()
             .and_then(|runtime| runtime.first())
-            .map(|exe| vec![exe.clone(), command.to_owned()])
+            .cloned()
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .map(|exe| vec![exe.display().to_string(), command.to_owned()])
-            })
+                    .map(|exe| exe.display().to_string())
+            })?;
+        Some(vec![
+            exe,
+            "vendor-login".to_owned(),
+            "--vendor".to_owned(),
+            vendor.to_owned(),
+        ])
     };
-    let (plugins, plugin_warnings) = PluginRegistry::load(&config.plugins, &paths.plugins());
+    let plugin_trust = Arc::new(plugin_trust::PluginTrust::load(
+        paths.home.clone(),
+        config.plugins.clone(),
+    ));
+    let (trusted_dir_plugins, plugin_warnings) = plugin_trust.scan();
     for warning in &plugin_warnings {
         tracing::warn!("skipping plugin: {warning}");
     }
-    let qoder_cn = plugins.config("qoder-cn").map(|config| config.cli());
+    let plugins = PluginRegistry::from_sources(&config.plugins, &trusted_dir_plugins);
+    let mut vendor_overrides = std::collections::BTreeMap::new();
+    if let Some(url) = &config.codex_usage_url {
+        vendor_overrides.insert("codex.usage_url".to_owned(), url.clone());
+    }
+    let vendor_ctx = VendorContext {
+        plugins: &plugins,
+        login_helper: &login_helper,
+        overrides: vendor_overrides,
+    };
     let accounts = Arc::new(
         Accounts::new(
             bus.clone(),
-            vec![
-                Arc::new(codex_accounts),
-                Arc::new(ClaudeAccounts::default()),
-                Arc::new(CodebuddyAccounts::default()),
-                Arc::new(CursorAccounts::default()),
-                Arc::new(GeminiAccounts::with_login(login_helper("gemini-login"))),
-                Arc::new(AntigravityAccounts::with_login(login_helper("agy-login"))),
-                Arc::new(QoderAccounts::default()),
-                Arc::new(QoderAccounts::cn(qoder_cn)),
-            ],
+            VendorRegistry::builtin().account_providers(&vendor_ctx),
             paths.accounts(),
         )
         .with_egress(
@@ -219,6 +219,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
             config.egress_block_country_change,
         ),
     );
+    plugin_trust::sync_external_accounts(&plugins, &accounts);
     accounts.watch();
     let tokens = Arc::new(AgentTokens::load(paths.agent_tokens()));
     // B1.2: with the built-in node on, every driver the hub uses runs on it; off, the
@@ -470,6 +471,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         url: format!("http://{addr}"),
         installer: Arc::new(install::Installer::new()),
         refresher,
+        plugin_trust,
         cli_runs,
         self_check: Arc::new(self_check::SelfCheck::new()),
         terminals: terminals.clone(),

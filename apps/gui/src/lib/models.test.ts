@@ -53,17 +53,20 @@ test("model ids read like names", () => {
   assert.equal(vendorLabel("codex"), "Codex");
 });
 
-test("Qoder CN is its own service, separate from the international one", () => {
-  // Two plugins, one driver: the plugin name is what routes to each region.
-  assert.equal(vendorLabel("qoder"), "Qoder");
-  assert.equal(vendorLabel("qoder-cn"), "Qoder CN");
-  assert.equal(vendorRegion("qoder"), "international");
-  assert.equal(vendorRegion("qoder-cn"), "china");
-  assert.equal(vendorRegion("claude"), undefined);
+test("vendor labels and regions come from plugin/provider metadata with safe fallbacks", () => {
+  assert.equal(vendorLabel("qoder", { display_name: "Qoder", region: "international" }), "Qoder");
+  assert.equal(vendorLabel("qoder-cn", { display_name: "Qoder CN", region: "china" }), "Qoder CN");
+  assert.equal(vendorLabel("codebuddy", { display_name: "CodeBuddy" }), "CodeBuddy");
+  assert.equal(vendorLabel("custom-vendor"), "Custom-vendor");
+  assert.equal(vendorRegion({ region: "international" }), "international");
+  assert.equal(vendorRegion({ region: "china" }), "china");
+  assert.equal(vendorRegion({}), undefined);
+  assert.equal(vendorRegion(undefined), undefined);
   assert.equal(regionLabel("china"), "中国站");
   assert.equal(regionLabel("international"), "国际站");
-  assert.equal(providerLabel("qoder"), "Qoder（国际站）");
-  assert.equal(providerLabel("qoder-cn"), "Qoder CN（中国站）");
+  assert.equal(providerLabel("qoder", { display_name: "Qoder", region: "international" }), "Qoder（国际站）");
+  assert.equal(providerLabel("qoder-cn", { display_name: "Qoder CN", region: "china" }), "Qoder CN（中国站）");
+  assert.equal(providerLabel("claude", { display_name: "Claude" }), "Claude");
   assert.equal(providerLabel("claude"), "Claude");
 });
 

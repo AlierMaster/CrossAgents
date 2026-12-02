@@ -14,7 +14,7 @@ import { codeLost, contextLost, resumeScene } from "../views/Continuity.mock";
 import { accountsRiskScene, usageScene } from "../views/Usage.mock";
 import { expertiseScene } from "../views/Expertise.mock";
 import { lessonsScene } from "../views/Lessons/Lessons.mock";
-import { agent, ago, capabilitiesOf, devices, NOTES_REPO, planned, REPO, run, say, team, think, transcript, turn, uid } from "./fixtures";
+import { agent, ago, capabilitiesOf, CLAUDE_SETTINGS_CONTROL, CURSOR_BYPASS_REASON, devices, NOTES_REPO, planned, providerMetaFor, REPO, run, say, team, think, transcript, turn, uid } from "./fixtures";
 import { openFile } from "../FileViewer";
 import { docksNow, openBeside, openTool, placeTab, shutTab } from "../panes";
 import { setBottomHeight, setSidebarWidth, setToolsWidth, SIDEBAR } from "../lib/widths";
@@ -84,6 +84,12 @@ function qoderRegionsState(): MockState {
   const intl: PluginInfo = {
     ...base,
     name: "qoder",
+    display_name: "Qoder",
+    icon: "qoder",
+    region: "international",
+    default_model_family: undefined,
+    reasoning_mode: "effort_flag",
+    settings_control: undefined,
     driver: "qoder-native",
     capabilities: capabilitiesOf("qoder"),
     models,
@@ -92,9 +98,10 @@ function qoderRegionsState(): MockState {
     efforts_by_model: {},
     cli: { ...base.cli!, installed: true, version: "1.1.103", below_minimum: false, verified: [], unverified: true },
   };
-  const cn: PluginInfo = { ...intl, name: "qoder-cn" };
+  const cn: PluginInfo = { ...intl, name: "qoder-cn", display_name: "Qoder CN", region: "china" };
   state.plugins = [...state.plugins.filter((p) => p.name !== "qoder" && p.name !== "qoder-cn"), intl, cn];
   state.quota.providers = ["qoder", "qoder-cn"];
+  state.quota.provider_meta = providerMetaFor(state.quota.providers);
   const template = state.quota.accounts[0];
   const modelsOf = (ids: string[]) => ids.map((id) => ({ id, name: id, description: null, context_window: null }));
   state.quota.accounts = [
@@ -219,6 +226,10 @@ export const SCENARIOS: Scenario[] = [
       const macPlugins: PluginInfo[] = [
         {
           name: "codex",
+          display_name: "Codex",
+          icon: "codex",
+          default_model_family: "openai",
+          reasoning_mode: "effort_flag",
           models: ["gpt-5.3-codex", "gpt-5.3-codex-mini"],
           all_models: ["gpt-5.3-codex", "gpt-5.3-codex-mini"],
           shown: null,
@@ -231,6 +242,11 @@ export const SCENARIOS: Scenario[] = [
         },
         {
           name: "claude",
+          display_name: "Claude",
+          icon: "claude",
+          default_model_family: "claude",
+          reasoning_mode: "effort_flag",
+          settings_control: CLAUDE_SETTINGS_CONTROL,
           models: ["claude-sonnet-4-6", "claude-opus-4-6"],
           all_models: ["claude-sonnet-4-6", "claude-opus-4-6"],
           shown: null,
@@ -395,7 +411,7 @@ export const SCENARIOS: Scenario[] = [
   } },
   { key: "cursor-reasoning", label: "Cursor 推理控件", hint: "基础模型与 Thinking / 强度 / Fast", build: () => {
     const state = usageScene();
-    const cursor: PluginInfo = { ...state.plugins.find((p) => p.name === "codex")!, name: "cursor", driver: "cursor-native", efforts: [],
+    const cursor: PluginInfo = { ...state.plugins.find((p) => p.name === "codex")!, name: "cursor", display_name: "Cursor", icon: "cursor", default_model_family: undefined, reasoning_mode: "model_variants", bypass_only_reason: CURSOR_BYPASS_REASON, driver: "cursor-native", efforts: [],
       models: ["claude-opus-5-high", "claude-opus-5-thinking-high", "claude-opus-5-thinking-max", "claude-opus-5-thinking-high-fast"], all_models: [] };
     cursor.all_models = cursor.models;
     state.plugins = [cursor];
@@ -407,7 +423,7 @@ export const SCENARIOS: Scenario[] = [
   { key: "plan-reasoning", label: "任务推理设置", hint: "Cursor 模式与逐任务强度", build: () => {
     const scene = oauthRun("plan");
     const state = scene.state;
-    const cursor: PluginInfo = { ...state.plugins.find((p) => p.name === "codex")!, name: "cursor", driver: "cursor-native", efforts: [],
+    const cursor: PluginInfo = { ...state.plugins.find((p) => p.name === "codex")!, name: "cursor", display_name: "Cursor", icon: "cursor", default_model_family: undefined, reasoning_mode: "model_variants", bypass_only_reason: CURSOR_BYPASS_REASON, driver: "cursor-native", efforts: [],
       models: ["claude-opus-5-high", "claude-opus-5-thinking-high", "claude-opus-5-thinking-max", "claude-opus-5-thinking-high-fast"], all_models: [] };
     cursor.all_models = cursor.models;
     state.plugins = [...state.plugins.filter((p) => p.name !== "cursor"), cursor];
@@ -762,6 +778,9 @@ export const SCENARIOS: Scenario[] = [
     const scene = oauthRun("plan");
     const kimi: PluginInfo = {
       name: "kimi",
+      display_name: "Kimi",
+      default_model_family: "kimi",
+      reasoning_mode: "effort_flag",
       models: ["kimi-k3", "kimi-k2.7-code"],
       all_models: ["kimi-k3", "kimi-k2.7-code"],
       shown: null,
@@ -853,6 +872,8 @@ export const SCENARIOS: Scenario[] = [
   } },
   { key: "permission-card", label: "Cursor 的权限提醒", hint: "Agents 页：Windows 上权限不是「自动执行」的 Cursor 卡片写着 hub 的原因，旁边是直接打开它权限设置的链接", build: () => {
     const scene = oauthRun("plan");
+    const cursorPlugin: PluginInfo = { ...scene.state.plugins.find((p) => p.name === "codex")!, name: "cursor", display_name: "Cursor", icon: "cursor", default_model_family: undefined, reasoning_mode: "model_variants", bypass_only_reason: CURSOR_BYPASS_REASON, driver: "cursor-native", efforts: [], models: ["claude-opus-5"], all_models: ["claude-opus-5"] };
+    scene.state.plugins = [...scene.state.plugins.filter((p) => p.name !== "cursor"), cursorPlugin];
     const cursor = agent({ name: "pia", plugin: "cursor", model: "claude-opus-5", role: "worker", profile: { display_name: "Pia", title: "Cursor · 前端", color: "teal" } });
     cursor.config = { permission: "deny" };
     scene.state.agents.push(cursor);
@@ -873,6 +894,8 @@ export const SCENARIOS: Scenario[] = [
   { key: "permission", label: "每个 agent 的权限", hint: "Agents 页：Pia 的权限不是自动执行，Windows 上的 Cursor 就用不了——卡片写着原因，点「去设置权限」直接打开它的权限设置；Cursor 的「危险操作要我确认」置灰并写着 hub 的理由", build: () => {
     const scene = oauthRun("plan");
     const state = scene.state;
+    const cursorPlugin: PluginInfo = { ...state.plugins.find((p) => p.name === "codex")!, name: "cursor", display_name: "Cursor", icon: "cursor", default_model_family: undefined, reasoning_mode: "model_variants", bypass_only_reason: CURSOR_BYPASS_REASON, driver: "cursor-native", efforts: [], models: ["claude-opus-5"], all_models: ["claude-opus-5"] };
+    state.plugins = [...state.plugins.filter((p) => p.name !== "cursor"), cursorPlugin];
     const cursor = agent({ name: "pia", plugin: "cursor", model: "claude-opus-5", role: "worker", profile: { display_name: "Pia", title: "Cursor · 前端", color: "teal" } });
     // Not bypass: on Windows this machine cannot give it a usable session, so the card says why
     // and links to the choice that fixes it.

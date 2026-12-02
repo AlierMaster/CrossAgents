@@ -140,7 +140,7 @@ export function CouncilModal({
           value: `${p.name}::${m}`,
           plugin: p.name,
           model: m,
-          label: `${vendorName(p.name)} · ${prettyModel(m)}`,
+          label: `${vendorName(p)} · ${prettyModel(m)}`,
         });
       }
     }

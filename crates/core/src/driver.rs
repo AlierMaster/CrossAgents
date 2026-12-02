@@ -6,6 +6,7 @@
 //! vendor protocol. Callers check capabilities before using optional operations; a driver
 //! answers an operation it lacks with [`CoreError::Unsupported`] rather than faking it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -13,73 +14,95 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::mpsc;
 
 use crate::account::{Credits, LimitGroup, RateWindow, ResetCredit};
 use crate::attachment::AttachmentSupport;
 use crate::error::CoreError;
-use crate::model::Agent;
+use crate::model::{Agent, validate_slug};
 
 /// Which driver runs a Profile (`driver = "..."` in its configuration).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
+///
+/// Open slug-backed identifier (`"codex-native"`, `"acp-generic"`, `"driver-rpc"`, or any custom
+/// registered driver id) so new drivers can be added without modifying `crossagents-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(rename_all = "kebab-case")]
-pub enum DriverKind {
-    /// `codex app-server`: one process per Profile, one thread per session.
-    CodexNative,
-    /// `claude -p` with its stream-json control protocol: one process per session.
-    ClaudeNative,
-    /// WorkBuddy's CodeBuddy CLI, which speaks the same stream-json control protocol as
-    /// Claude Code: one process per session.
-    CodebuddyNative,
-    /// With's `with-cli chat -o stream-json`: one process per turn, the conversation kept
-    /// by its session id.
-    WithNative,
-    /// Cursor's `agent -p`: one process per turn, with a persistent chat id.
-    CursorNative,
-    /// Gemini CLI's `gemini -p -o stream-json`: one process per turn, resumed by its
-    /// own session id.
-    GeminiNative,
-    /// Google Antigravity CLI's `agy --input-format stream-json --output-format
-    /// stream-json`: one process per session, resumed by its conversation id.
-    AntigravityNative,
-    /// Qoder CLI (`qodercli -p --input-format stream-json --output-format stream-json`):
-    /// speaks the same stream-json control protocol as Claude Code, one process per session.
-    QoderNative,
-    /// Any ACP agent; the fallback for everything else. The default, so configurations
-    /// written before drivers existed keep their behaviour.
-    #[default]
-    AcpGeneric,
+#[cfg_attr(feature = "ts", ts(type = "string"))]
+pub struct DriverKind(Cow<'static, str>);
+
+impl Serialize for DriverKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 9] = [
-        Self::CodexNative,
-        Self::ClaudeNative,
-        Self::CodebuddyNative,
-        Self::WithNative,
-        Self::CursorNative,
-        Self::GeminiNative,
-        Self::AntigravityNative,
-        Self::QoderNative,
-        Self::AcpGeneric,
+    /// `codex app-server`: one process per Profile, one thread per session.
+    pub const CODEX_NATIVE: Self = Self::from_static("codex-native");
+    /// `claude -p` with its stream-json control protocol: one process per session.
+    pub const CLAUDE_NATIVE: Self = Self::from_static("claude-native");
+    /// WorkBuddy's CodeBuddy CLI, which speaks the same stream-json control protocol as
+    /// Claude Code: one process per session.
+    pub const CODEBUDDY_NATIVE: Self = Self::from_static("codebuddy-native");
+    /// With's `with-cli chat -o stream-json`: one process per turn, the conversation kept
+    /// by its session id.
+    pub const WITH_NATIVE: Self = Self::from_static("with-native");
+    /// Cursor's `agent -p`: one process per turn, with a persistent chat id.
+    pub const CURSOR_NATIVE: Self = Self::from_static("cursor-native");
+    /// Gemini CLI's `gemini -p -o stream-json`: one process per turn, resumed by its
+    /// own session id.
+    pub const GEMINI_NATIVE: Self = Self::from_static("gemini-native");
+    /// Google Antigravity CLI's `agy --input-format stream-json --output-format
+    /// stream-json`: one process per session, resumed by its conversation id.
+    pub const ANTIGRAVITY_NATIVE: Self = Self::from_static("antigravity-native");
+    /// Qoder CLI (`qodercli -p --input-format stream-json --output-format stream-json`):
+    /// speaks the same stream-json control protocol as Claude Code, one process per session.
+    pub const QODER_NATIVE: Self = Self::from_static("qoder-native");
+    /// Any ACP agent; the fallback for everything else. The default, so configurations
+    /// written before drivers existed keep their behaviour.
+    pub const ACP_GENERIC: Self = Self::from_static("acp-generic");
+    /// Out-of-process driver speaking the CrossAgents node-proto JSON-lines RPC over stdio.
+    pub const DRIVER_RPC: Self = Self::from_static("driver-rpc");
+
+    pub const BUILTIN: [DriverKind; 9] = [
+        Self::CODEX_NATIVE,
+        Self::CLAUDE_NATIVE,
+        Self::CODEBUDDY_NATIVE,
+        Self::WITH_NATIVE,
+        Self::CURSOR_NATIVE,
+        Self::GEMINI_NATIVE,
+        Self::ANTIGRAVITY_NATIVE,
+        Self::QODER_NATIVE,
+        Self::ACP_GENERIC,
     ];
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CodexNative => "codex-native",
-            Self::ClaudeNative => "claude-native",
-            Self::CodebuddyNative => "codebuddy-native",
-            Self::WithNative => "with-native",
-            Self::CursorNative => "cursor-native",
-            Self::GeminiNative => "gemini-native",
-            Self::AntigravityNative => "antigravity-native",
-            Self::QoderNative => "qoder-native",
-            Self::AcpGeneric => "acp-generic",
-        }
+    pub const fn from_static(s: &'static str) -> Self {
+        Self(Cow::Borrowed(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    pub fn is_acp(&self) -> bool {
+        self.0.as_ref() == "acp-generic"
+    }
+
+    pub fn is_driver_rpc(&self) -> bool {
+        self.0.as_ref() == "driver-rpc"
+    }
+}
+
+impl Default for DriverKind {
+    fn default() -> Self {
+        Self::ACP_GENERIC
+    }
+}
+
+impl AsRef<str> for DriverKind {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -93,14 +116,26 @@ impl FromStr for DriverKind {
     type Err = CoreError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
+        if let Some(known) = Self::BUILTIN
+            .iter()
+            .chain(std::iter::once(&Self::DRIVER_RPC))
             .find(|k| k.as_str() == s)
-            .ok_or_else(|| {
-                CoreError::Unsupported(format!(
-                    "driver {s:?} (known: codex-native, claude-native, codebuddy-native, with-native, cursor-native, gemini-native, antigravity-native, qoder-native, acp-generic)"
-                ))
-            })
+        {
+            return Ok(known.clone());
+        }
+        validate_slug(s).map_err(|_| {
+            CoreError::Unsupported(format!(
+                "invalid driver {s:?}: use lowercase letters, digits, '-' or '_'"
+            ))
+        })?;
+        Ok(Self(Cow::Owned(s.to_owned())))
+    }
+}
+
+impl<'de> Deserialize<'de> for DriverKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<Self>().map_err(serde::de::Error::custom)
     }
 }
 
@@ -108,6 +143,7 @@ impl FromStr for DriverKind {
 /// flag is set; a missing capability degrades the feature instead of failing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct Capabilities {
     /// Output arrives while the turn runs.
     pub streaming: bool,
@@ -147,6 +183,84 @@ pub struct Capabilities {
     /// it has not said: ACP agents declare this when their session starts, so a client
     /// allows the entries it knows nothing about and lets the hub decide.
     pub attachments: Option<AttachmentSupport>,
+}
+
+/// How a vendor's CLI expresses reasoning / thinking modes for a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    /// Separate `--effort` / `config.effort` flag (default).
+    #[default]
+    EffortFlag,
+    /// Reasoning modes are encoded solely inside offered model IDs; no separate `effort` flag.
+    ModelVariants,
+    /// Offered model IDs may encode effort suffixes (then no `--effort`), while bare base models
+    /// still accept `--effort` / `efforts`.
+    Hybrid,
+}
+
+/// Geographic service region of a vendor profile (e.g. China vs International endpoints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum VendorRegion {
+    China,
+    International,
+}
+
+/// One preset option for a CLI's own settings/rules loading scope (e.g. `--setting-sources`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SettingSourcePreset {
+    pub value: String,
+    pub label: String,
+}
+
+/// Declarative UI/control metadata for vendors whose CLI supports configurable setting sources
+/// and optional CLI hooks toggle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SettingsControlMeta {
+    pub label: String,
+    #[serde(default)]
+    pub allow_hooks: bool,
+    #[serde(default)]
+    pub presets: Vec<SettingSourcePreset>,
+}
+
+/// Declares which project rule files (e.g. `AGENTS.md`, `CLAUDE.md`) the vendor's CLI loads
+/// natively so the hub avoids injecting duplicate instructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeRulesConfig {
+    /// Rule filenames the CLI reads natively (e.g. `["AGENTS.md"]`, `["CLAUDE.md"]`).
+    pub files: Vec<String>,
+    /// True when the CLI only reads those rule files if `setting_sources` includes `project`.
+    pub requires_project_setting_source: bool,
+    /// Sibling filenames that shadow `files` in the same directory (e.g. `["CODEBUDDY.md", "CODEBUDDY.mdc"]`).
+    pub shadowed_by: Vec<String>,
+}
+
+/// How a driver's session is resumed interactively in a terminal (`GET /v1/agents/{key}/resume-command`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalResumeSpec {
+    /// CLI arguments placed before the session id (e.g. `["--resume"]`, `["resume"]`, `["--conversation"]`).
+    pub args: Vec<String>,
+    /// Trailing subcommand to strip from the hub's launch argv (e.g. `"app-server"` for Codex).
+    pub strip_suffix: Option<String>,
+    /// Account config-directory env variable the terminal command should preserve (e.g. `"CLAUDE_CONFIG_DIR"`).
+    pub config_dir_env: Option<String>,
+    /// Default subdirectory under the user's home when `config_dir_env` is unset (e.g. `".claude"`).
+    pub default_config_subdir: Option<String>,
+    /// Case-insensitive env var prefixes that must be scrubbed in a subshell before invoking the CLI.
+    pub scrub_env_prefixes: Vec<String>,
+    /// Forward the system proxy into the terminal command when the hub itself has no proxy env.
+    pub inherit_system_proxy: bool,
+    /// Session files are indexed under `<config>/projects/<cwd-folder>/<id>.jsonl` and may hide in another cwd.
+    pub session_file_cwd_scoped: bool,
+    /// Resolved config directory for session-file lookup, when the driver computes it dynamically.
+    pub config_dir: Option<PathBuf>,
 }
 
 /// How to answer permission requests when no [`PermissionHandler`] is given.
@@ -702,6 +816,16 @@ pub trait Driver: Send + Sync {
     async fn terminal_command(&self, _command: Option<&[String]>) -> Option<Vec<String>> {
         self.cli_status().await?.located.map(|cli| cli.argv)
     }
+    /// How this driver's sessions can be resumed interactively in a terminal. `None` when the
+    /// CLI has no interactive resume-by-session-id command.
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        None
+    }
+    /// True when terminal resume command generation must fail fast if account environment
+    /// resolution fails (instead of falling back to an empty env).
+    fn requires_strict_env(&self) -> bool {
+        false
+    }
     /// Asks the program its version, so that a later [`Self::cli_status`] can report it.
     /// The hub runs this in the background at startup, never on a request's path: the answer
     /// costs a subprocess, and `GET /v1/plugins` must not wait for one.
@@ -750,13 +874,31 @@ mod tests {
 
     #[test]
     fn driver_kinds_round_trip() {
-        for kind in DriverKind::ALL {
-            assert_eq!(kind.as_str().parse::<DriverKind>().unwrap(), kind);
+        for kind in DriverKind::BUILTIN
+            .iter()
+            .chain(std::iter::once(&DriverKind::DRIVER_RPC))
+        {
+            assert_eq!(&kind.as_str().parse::<DriverKind>().unwrap(), kind);
             let json = serde_json::to_value(kind).unwrap();
             assert_eq!(json, kind.as_str());
-            assert_eq!(serde_json::from_value::<DriverKind>(json).unwrap(), kind);
+            assert_eq!(&serde_json::from_value::<DriverKind>(json).unwrap(), kind);
         }
-        assert_eq!(DriverKind::default(), DriverKind::AcpGeneric);
-        assert!("codex".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::default(), DriverKind::ACP_GENERIC);
+        assert!(DriverKind::ACP_GENERIC.is_acp());
+        assert!(DriverKind::DRIVER_RPC.is_driver_rpc());
+        // Open identifier: any valid slug parses and round-trips; malformed strings fail.
+        let custom: DriverKind = "acme-native".parse().unwrap();
+        assert_eq!(custom.as_str(), "acme-native");
+        assert_eq!(
+            serde_json::from_value::<DriverKind>(serde_json::json!("acme-native")).unwrap(),
+            custom
+        );
+        for bad in ["", "BadCase", "has space", "1starts-digit", "a/b"] {
+            assert!(bad.parse::<DriverKind>().is_err(), "{bad:?}");
+            assert!(
+                serde_json::from_value::<DriverKind>(serde_json::json!(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

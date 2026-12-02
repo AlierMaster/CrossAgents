@@ -10,17 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use crossagents_api_types::{ResumeCommandResponse, ResumeEnv};
-use crossagents_core::DriverKind;
-use crossagents_drivers::claude_native::wire::QODER_CN_ENV_PREFIXES;
+use crossagents_core::{DriverKind, TerminalResumeSpec};
 
-/// Where an account keeps its login: the only account variables a command carries.
-const CONFIG_DIRS: [&str; 5] = [
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    "CODEBUDDY_CONFIG_DIR",
-    "QODER_CONFIG_DIR",
-    "QODERCN_CONFIG_DIR",
-];
 /// Proxies, as the hub hands them to the CLI.
 const PROXIES: [&str; 5] = [
     "HTTPS_PROXY",
@@ -69,8 +60,9 @@ pub struct Facts {
     pub external: bool,
     /// `None`: its plugin has no driver here.
     pub kind: Option<DriverKind>,
-    /// Qoder CN shares the driver kind, but uses its own CLI and credential directory.
-    pub qoder_cn: bool,
+    /// Driver-declared interactive terminal resume specification; `None` when the CLI has no
+    /// interactive resume-by-session-id command.
+    pub resume_spec: Option<TerminalResumeSpec>,
     /// The driver's `resume` capability.
     pub resumes: bool,
     pub session_id: Option<String>,
@@ -97,17 +89,12 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
         session_id: f.session_id.clone(),
         ..ResumeCommandResponse::default()
     };
-    let (env, stripped) = printable_env(&f.env);
-    out.env = env
-        .into_iter()
-        .filter(|var| {
-            if f.qoder_cn {
-                !CONFIG_DIRS.contains(&var.name.as_str()) || var.name == "QODERCN_CONFIG_DIR"
-            } else {
-                var.name != "QODERCN_CONFIG_DIR"
-            }
-        })
-        .collect();
+    let config_dir_env = f
+        .resume_spec
+        .as_ref()
+        .and_then(|spec| spec.config_dir_env.as_deref());
+    let (env, stripped) = printable_env(&f.env, config_dir_env);
+    out.env = env;
     match command(f, shell, &out.env) {
         Ok(command) => out.command = Some(command),
         Err(why) => {
@@ -125,8 +112,12 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
             f.name
         ));
     }
+    let session_file_cwd_scoped = f
+        .resume_spec
+        .as_ref()
+        .is_some_and(|spec| spec.session_file_cwd_scoped);
     if let Some(file) = &f.session_file
-        && is_claude_flavor(f.kind)
+        && session_file_cwd_scoped
         && file
             .parent()
             .and_then(Path::file_name)
@@ -137,7 +128,11 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
             file.display()
         ));
     }
-    if shell == Shell::PowerShell && !f.qoder_cn && !out.env.is_empty() {
+    let scrubs_env = f
+        .resume_spec
+        .as_ref()
+        .is_some_and(|spec| !spec.scrub_env_prefixes.is_empty());
+    if shell == Shell::PowerShell && !scrubs_env && !out.env.is_empty() {
         out.notes
             .push("命令里用 $env: 设的变量会留在这个 PowerShell 窗口里".into());
     }
@@ -153,7 +148,7 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
             "{name} 是外部接入的会话，CrossAgents 不知道它的 CLI 怎么恢复"
         ));
     }
-    let Some(kind) = f.kind else {
+    let Some(ref kind) = f.kind else {
         return Err(format!("{name} 的插件在这台机器上没有可用的驱动"));
     };
     if !f.resumes {
@@ -161,18 +156,10 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
             "{name} 的驱动（{kind}）不能恢复会话：进程停了，上下文就没了"
         ));
     }
-    let resume: Vec<String> = match kind {
-        DriverKind::ClaudeNative | DriverKind::CodebuddyNative | DriverKind::QoderNative => {
-            vec!["--resume".into()]
-        }
-        DriverKind::CodexNative => vec!["resume".into()],
-        DriverKind::CursorNative | DriverKind::GeminiNative => vec!["--resume".into()],
-        DriverKind::AntigravityNative => vec!["--conversation".into()],
-        DriverKind::WithNative | DriverKind::AcpGeneric => {
-            return Err(format!(
-                "{kind} 驱动的 CLI 没有在终端里按 session id 接着聊的命令"
-            ));
-        }
+    let Some(spec) = f.resume_spec.as_ref() else {
+        return Err(format!(
+            "{kind} 驱动的 CLI 没有在终端里按 session id 接着聊的命令"
+        ));
     };
     let Some(id) = &f.session_id else {
         return Err(format!("{name} 还没开过会话，没有可以恢复的 session id"));
@@ -191,11 +178,12 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
         return Err(format!("这台机器上找不到 {name} 用的 CLI"));
     };
     let mut argv = program.clone();
-    // `codex app-server` is how the hub talks to Codex; a person talks to `codex` itself.
-    if kind == DriverKind::CodexNative && argv.last().is_some_and(|a| a == "app-server") {
+    if let Some(suffix) = spec.strip_suffix.as_deref()
+        && argv.last().is_some_and(|a| a == suffix)
+    {
         argv.pop();
     }
-    argv.extend(resume);
+    argv.extend(spec.args.iter().cloned());
     argv.push(id.clone());
     let args = argv
         .iter()
@@ -203,8 +191,14 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
         .collect::<Vec<_>>()
         .join(" ");
     let cwd = f.cwd.display().to_string();
-    if f.qoder_cn {
-        return Ok(qoder_cn_command(shell, &cwd, &args, env));
+    if !spec.scrub_env_prefixes.is_empty() {
+        return Ok(scrubbed_env_command(
+            shell,
+            &cwd,
+            &args,
+            env,
+            &spec.scrub_env_prefixes,
+        ));
     }
     Ok(match shell {
         Shell::PowerShell => {
@@ -226,8 +220,14 @@ fn command(f: &Facts, shell: Shell, env: &[ResumeEnv]) -> Result<String, String>
     })
 }
 
-fn qoder_cn_command(shell: Shell, cwd: &str, args: &str, env: &[ResumeEnv]) -> String {
-    let prefixes = QODER_CN_ENV_PREFIXES.join("|");
+fn scrubbed_env_command(
+    shell: Shell,
+    cwd: &str,
+    args: &str,
+    env: &[ResumeEnv],
+    scrub_prefixes: &[String],
+) -> String {
+    let prefixes = scrub_prefixes.join("|");
     let cwd = shell.quote(cwd);
     match shell {
         Shell::PowerShell => {
@@ -264,14 +264,14 @@ fn qoder_cn_command(shell: Shell, cwd: &str, args: &str, env: &[ResumeEnv]) -> S
             // ENVIRON directly, so values never enter the list of keys to remove.
             format!(
                 "(cd {cwd} || exit; set -- -- {vars}{args}; \
-                 QODERCN_CA_ENV_KEYS=$(LC_ALL=C awk 'BEGIN {{ for (key in ENVIRON) \
+                 CROSSAGENTS_SCRUB_KEYS=$(LC_ALL=C awk 'BEGIN {{ for (key in ENVIRON) \
                  if (toupper(key) ~ /^({prefixes})/) {{ if (key ~ /\\n/) exit 1; print key }} }}') || exit; \
-                 while IFS= read -r QODERCN_CA_ENV_KEY; do \
-                 [ -z \"$QODERCN_CA_ENV_KEY\" ] || set -- -u \"$QODERCN_CA_ENV_KEY\" \"$@\"; \
-                 done <<CROSSAGENTS_QODER_ENV\n\
-                 $QODERCN_CA_ENV_KEYS\n\
-                 CROSSAGENTS_QODER_ENV\n\
-                 unset QODERCN_CA_ENV_KEYS QODERCN_CA_ENV_KEY; \
+                 while IFS= read -r CROSSAGENTS_SCRUB_KEY; do \
+                 [ -z \"$CROSSAGENTS_SCRUB_KEY\" ] || set -- -u \"$CROSSAGENTS_SCRUB_KEY\" \"$@\"; \
+                 done <<CROSSAGENTS_SCRUB_ENV\n\
+                 $CROSSAGENTS_SCRUB_KEYS\n\
+                 CROSSAGENTS_SCRUB_ENV\n\
+                 unset CROSSAGENTS_SCRUB_KEYS CROSSAGENTS_SCRUB_KEY; \
                  env \"$@\")"
             )
         }
@@ -292,13 +292,16 @@ fn quote_arg(shell: Shell, arg: &str) -> String {
     }
 }
 
-/// The config directories and proxies of `env`, first value of each name, and whether a
-/// proxy's user and password were taken out.
-fn printable_env(env: &[(String, String)]) -> (Vec<ResumeEnv>, bool) {
+/// The driver's config directory variable (if any) and proxies of `env`, first value of each
+/// name, and whether a proxy's user and password were taken out.
+fn printable_env(
+    env: &[(String, String)],
+    config_dir_env: Option<&str>,
+) -> (Vec<ResumeEnv>, bool) {
     let mut out: Vec<ResumeEnv> = Vec::new();
     let mut stripped = false;
     for (name, value) in env {
-        let config = CONFIG_DIRS.contains(&name.as_str());
+        let config = config_dir_env.is_some_and(|expected| name == expected);
         let proxy = PROXIES.contains(&name.as_str());
         if !(config || proxy) || value.is_empty() || out.iter().any(|e| &e.name == name) {
             continue;
@@ -334,13 +337,6 @@ fn without_credentials(url: &str) -> (String, bool) {
     (clean, true)
 }
 
-fn is_claude_flavor(kind: Option<DriverKind>) -> bool {
-    matches!(
-        kind,
-        Some(DriverKind::ClaudeNative | DriverKind::CodebuddyNative | DriverKind::QoderNative)
-    )
-}
-
 /// Whether `folder` (a name under `<config>/projects/`) is where the CLI keeps `cwd`'s
 /// sessions. The CLIs spell it differently — Claude Code `C--repo--crossagents-…`, CodeBuddy
 /// `c-Users-me-.crossagents-…` — so only letters and digits are compared, in any case.
@@ -354,8 +350,8 @@ pub fn is_project_dir_of(folder: &str, cwd: &Path) -> bool {
     key(folder) == key(&cwd.display().to_string())
 }
 
-/// `<config>/projects/*/<id>.jsonl`, for a Claude-flavoured CLI whose config directory is
-/// `config`.
+/// `<config>/projects/*/<id>.jsonl`, for a CLI whose config directory indexes sessions per
+/// project directory.
 pub fn find_session_file(config: &Path, id: &str) -> Option<PathBuf> {
     let file = format!("{id}.jsonl");
     std::fs::read_dir(config.join("projects"))
@@ -365,38 +361,34 @@ pub fn find_session_file(config: &Path, id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The config directory a Claude-flavoured CLI uses with `env`: the account's, else the one
-/// the hub was started with, else the default under the user's home.
-pub fn claude_config_dir(
-    kind: DriverKind,
-    qoder_cn: bool,
+/// Resolves the config directory declared by `spec` against `env`: a dynamically computed
+/// `spec.config_dir`, else `spec.config_dir_env` from `env` or the process environment, else
+/// `spec.default_config_subdir` under the user's home directory.
+pub fn resolve_config_dir(
+    spec: &TerminalResumeSpec,
     env: &[(String, String)],
 ) -> Option<PathBuf> {
-    use crossagents_drivers::{claude_native::wire::Flavor, qoder_native};
-    let (var, default) = match kind {
-        DriverKind::ClaudeNative => ("CLAUDE_CONFIG_DIR", ".claude"),
-        DriverKind::CodebuddyNative => ("CODEBUDDY_CONFIG_DIR", ".codebuddy"),
-        DriverKind::QoderNative => {
-            let flavor = if qoder_cn {
-                Flavor::QoderCn
-            } else {
-                Flavor::Qoder
-            };
-            return qoder_native::home_for(flavor, env);
-        }
-        _ => return None,
-    };
-    env.iter()
-        .find(|(k, _)| k == var)
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var_os(var).map(PathBuf::from))
-        .or_else(|| dirs::home_dir().map(|h| h.join(default)))
+    if let Some(dir) = &spec.config_dir {
+        return Some(dir.clone());
+    }
+    if let Some(var) = spec.config_dir_env.as_deref()
+        && let Some(dir) = env
+            .iter()
+            .find(|(k, _)| k == var)
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| std::env::var_os(var).map(PathBuf::from))
+    {
+        return Some(dir);
+    }
+    spec.default_config_subdir
+        .as_deref()
+        .and_then(|sub| dirs::home_dir().map(|h| h.join(sub)))
 }
 
-/// The proxy the hub hands a CLI of `kind`: its own when it was started with one (children
-/// inherit it), else for Claude-flavoured CLIs the system proxy it passes on
+/// The proxy the hub hands a CLI: its own when it was started with one (children inherit it),
+/// else the system proxy when `inherit_system_proxy` is true
 /// (`crossagents_drivers::process::system_proxy_env`).
-pub fn proxy_env(kind: Option<DriverKind>) -> Vec<(String, String)> {
+pub fn proxy_env(inherit_system_proxy: bool) -> Vec<(String, String)> {
     let own: Vec<(String, String)> = PROXIES
         .iter()
         .filter_map(|k| {
@@ -406,7 +398,7 @@ pub fn proxy_env(kind: Option<DriverKind>) -> Vec<(String, String)> {
                 .map(|v| ((*k).to_owned(), v))
         })
         .collect();
-    if !own.is_empty() || !is_claude_flavor(kind) {
+    if !own.is_empty() || !inherit_system_proxy {
         return own;
     }
     crossagents_drivers::process::system_proxy_env()
@@ -419,10 +411,43 @@ pub fn proxy_env(kind: Option<DriverKind>) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
+    fn claude_spec() -> TerminalResumeSpec {
+        TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            config_dir_env: Some("CLAUDE_CONFIG_DIR".into()),
+            default_config_subdir: Some(".claude".into()),
+            inherit_system_proxy: true,
+            session_file_cwd_scoped: true,
+            ..TerminalResumeSpec::default()
+        }
+    }
+
+    fn qoder_spec() -> TerminalResumeSpec {
+        TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            config_dir_env: Some("QODER_CONFIG_DIR".into()),
+            inherit_system_proxy: true,
+            session_file_cwd_scoped: true,
+            ..TerminalResumeSpec::default()
+        }
+    }
+
+    fn qoder_cn_spec() -> TerminalResumeSpec {
+        TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            config_dir_env: Some("QODERCN_CONFIG_DIR".into()),
+            scrub_env_prefixes: vec!["QODERCN_".into(), "QODER_".into(), "QODERCLI_".into()],
+            inherit_system_proxy: true,
+            session_file_cwd_scoped: true,
+            ..TerminalResumeSpec::default()
+        }
+    }
+
     fn claude(dir: &Path) -> Facts {
         Facts {
             name: "Rex".into(),
-            kind: Some(DriverKind::ClaudeNative),
+            kind: Some(DriverKind::CLAUDE_NATIVE),
+            resume_spec: Some(claude_spec()),
             resumes: true,
             session_id: Some("0b5c-11".into()),
             cwd: dir.to_path_buf(),
@@ -491,7 +516,13 @@ mod tests {
     #[test]
     fn codex_is_resumed_with_its_subcommand_not_the_app_server() {
         let mut f = claude(Path::new("/w"));
-        f.kind = Some(DriverKind::CodexNative);
+        f.kind = Some(DriverKind::CODEX_NATIVE);
+        f.resume_spec = Some(TerminalResumeSpec {
+            args: vec!["resume".into()],
+            strip_suffix: Some("app-server".into()),
+            config_dir_env: Some("CODEX_HOME".into()),
+            ..TerminalResumeSpec::default()
+        });
         f.program = Some(vec!["codex".into(), "app-server".into()]);
         f.env = vec![("CODEX_HOME".into(), "/h/.codex-2".into())];
         let r = build(&f, Shell::Sh);
@@ -504,7 +535,11 @@ mod tests {
     #[test]
     fn cursor_is_resumed_with_its_chat_id() {
         let mut f = claude(Path::new("/w"));
-        f.kind = Some(DriverKind::CursorNative);
+        f.kind = Some(DriverKind::CURSOR_NATIVE);
+        f.resume_spec = Some(TerminalResumeSpec {
+            args: vec!["--resume".into()],
+            ..TerminalResumeSpec::default()
+        });
         f.program = Some(vec!["agent".into()]);
         f.env.clear();
         let r = build(&f, Shell::Sh);
@@ -517,7 +552,8 @@ mod tests {
     #[test]
     fn qoder_is_resumed_with_its_config_dir_and_session_id() {
         let mut f = claude(Path::new("/w"));
-        f.kind = Some(DriverKind::QoderNative);
+        f.kind = Some(DriverKind::QODER_NATIVE);
+        f.resume_spec = Some(qoder_spec());
         f.program = Some(vec!["qodercli".into()]);
         f.env = vec![
             ("QODER_CONFIG_DIR".into(), "/h/.qoder-work".into()),
@@ -542,13 +578,14 @@ mod tests {
         let cli = dir.path().join("qodercli.mjs");
         std::fs::write(&cli, "console.log(process.env.QODER_CONFIG_DIR);").unwrap();
         let mut facts = claude(dir.path());
-        facts.kind = Some(DriverKind::QoderNative);
+        facts.kind = Some(DriverKind::QODER_NATIVE);
+        facts.resume_spec = Some(qoder_spec());
         facts.program = Some(vec!["node".into(), cli.display().to_string()]);
         let selected = dir.path().join("international user's .qoder");
         facts.env = vec![("QODER_CONFIG_DIR".into(), selected.display().to_string())];
         let command = build(&facts, Shell::Sh).command.unwrap();
         let cn_default = crossagents_drivers::qoder_native::default_home_for(
-            crossagents_drivers::claude_native::wire::Flavor::QoderCn,
+            crossagents_drivers::qoder_native::QoderRegion::China,
         )
         .unwrap();
         for inherited in [cn_default, dir.path().join("registered-cn")] {
@@ -568,8 +605,8 @@ mod tests {
     #[test]
     fn qoder_cn_resume_uses_its_executable_and_config_without_leaking_tokens() {
         let mut f = claude(Path::new("/w"));
-        f.kind = Some(DriverKind::QoderNative);
-        f.qoder_cn = true;
+        f.kind = Some(DriverKind::QODER_NATIVE);
+        f.resume_spec = Some(qoder_cn_spec());
         f.program = Some(vec!["qoderclicn".into()]);
         f.env = vec![
             ("QODERCN_CONFIG_DIR".into(), "/h/.qoder-cn-work".into()),
@@ -596,7 +633,7 @@ mod tests {
             ["QODERCN_CONFIG_DIR"]
         );
         assert_eq!(
-            claude_config_dir(DriverKind::QoderNative, true, &f.env),
+            resolve_config_dir(f.resume_spec.as_ref().unwrap(), &f.env),
             Some(PathBuf::from("/h/.qoder-cn-work"))
         );
     }
@@ -631,8 +668,8 @@ assert.equal(process.env.CROSSAGENTS_OTHER_ENV, "unrelated");
         )
         .unwrap();
         let mut facts = claude(dir.path());
-        facts.kind = Some(DriverKind::QoderNative);
-        facts.qoder_cn = true;
+        facts.kind = Some(DriverKind::QODER_NATIVE);
+        facts.resume_spec = Some(qoder_cn_spec());
         facts.program = Some(vec!["node".into(), cli.display().to_string()]);
         facts.env = vec![(
             "QODERCN_CONFIG_DIR".into(),
@@ -710,7 +747,13 @@ assert.equal(process.env.CROSSAGENTS_OTHER_ENV, "unrelated");
         };
         assert!(why(&|f| f.session_id = None).contains("还没开过会话"));
         assert!(why(&|f| f.resumes = false).contains("不能恢复会话"));
-        assert!(why(&|f| f.kind = Some(DriverKind::WithNative)).contains("没有在终端里"));
+        assert!(
+            why(&|f| {
+                f.kind = Some(DriverKind::WITH_NATIVE);
+                f.resume_spec = None;
+            })
+            .contains("没有在终端里")
+        );
         assert!(why(&|f| f.external = true).contains("外部接入"));
         assert!(
             why(&|f| f.context_lost = Some("run「x」删除了".into())).contains("run「x」删除了")

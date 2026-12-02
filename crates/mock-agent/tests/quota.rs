@@ -19,7 +19,7 @@ async fn another_models_exhausted_limit_does_not_reroute() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },
@@ -102,7 +102,7 @@ async fn another_models_exhausted_top_update_does_not_reroute() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },
@@ -210,7 +210,7 @@ async fn a_rate_limited_worker_hands_its_task_to_another_account() {
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
-                driver: Some(DriverKind::CodexNative),
+                driver: Some(DriverKind::CODEX_NATIVE),
                 native_command: vec![MOCK_AGENT.into(), "app-server".into()],
                 ..PluginConfig::default()
             },

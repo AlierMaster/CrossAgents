@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub use crossagents_core::{
-    Account, AccountStatus, Agent, AgentCommand, AgentCommandKind, AgentId, AgentProfile,
-    AgentStatus, Capabilities, CheckResult, ClaimRole, ContinuationPolicy, DataSource,
-    DeliveryState, DeliveryStatus, Device, DeviceKind, DeviceLevel, DeviceOs, DiffSource,
-    DriverKind, Event, EventKind, FindingAnswer, FindingStatus, Handoff, HandoffKind, HistoryTask,
-    LeadPlace, MessageId, MessageSource, ModelInfo, OutputStream, PlannedTask, QueuedReason, Role,
-    Run, RunHistory, RunId, RunPolicy, RunStatus, SessionJob, SessionJobStatus, SessionRef,
-    StopReason, Task, TaskId, TaskStatus, TokenTotals, ToolInfo, ToolStatus,
+    Account, AccountProviderMeta, AccountStatus, Agent, AgentCommand, AgentCommandKind, AgentId,
+    AgentProfile, AgentStatus, Capabilities, CheckResult, ClaimRole, ContinuationPolicy,
+    DataSource, DeliveryState, DeliveryStatus, Device, DeviceKind, DeviceLevel, DeviceOs,
+    DiffSource, DriverKind, Event, EventKind, FindingAnswer, FindingStatus, Handoff, HandoffKind,
+    HistoryTask, LeadPlace, MessageId, MessageSource, ModelInfo, OutputStream, PlannedTask,
+    QueuedReason, ReasoningMode, Role, Run, RunHistory, RunId, RunPolicy, RunStatus, SessionJob,
+    SessionJobStatus, SessionRef, SettingSourcePreset, SettingsControlMeta, SiteOption, StopReason,
+    Task, TaskId, TaskStatus, TokenTotals, ToolInfo, ToolStatus, VendorRegion,
 };
 
 /// Handoff cards and how a task's chain of them reads.
@@ -940,6 +941,85 @@ pub struct PluginInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cli: Option<CliInfo>,
+    /// Human-friendly display name for this vendor/profile (e.g. `"CodeBuddy"`, `"Qoder CN"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    /// Brand icon key (defaults to `name` when absent, e.g. `"qoder"` for `"qoder-cn"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub icon: Option<String>,
+    /// Geographic region when a vendor ships distinct regional profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub region: Option<crossagents_core::VendorRegion>,
+    /// Default model family key for brand icons when a model name is generic (e.g. `"openai"` for Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model_family: Option<String>,
+    /// How reasoning effort / thinking modes are expressed by this vendor's CLI.
+    #[serde(default)]
+    pub reasoning_mode: crossagents_core::ReasoningMode,
+    /// Present when this plugin cannot use non-bypass permissions (e.g. `guard`) on the target
+    /// node's OS, explaining why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bypass_only_reason: Option<String>,
+    /// Optional CLI setting-sources & hooks configuration metadata for the agent editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub settings_control: Option<crossagents_core::SettingsControlMeta>,
+    /// Snapshot approval state for external directory plugins defining executable adapters
+    /// (`account_adapter`, `driver-rpc`) or overriding built-in commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trust: Option<PluginTrustInfo>,
+}
+
+/// Trust state of an external plugin directory (`~/.crossagents/plugins/<name>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrustStatus {
+    Approved,
+    Pending,
+    Error,
+}
+
+/// Snapshot & approval metadata for an external plugin directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PluginTrustInfo {
+    pub status: PluginTrustStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_fingerprint: Option<String>,
+    #[serde(default)]
+    pub auto_trust: bool,
+    #[serde(default)]
+    pub overrides_builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+/// `POST /v1/plugins/{name}/approve`: approves one exact snapshot fingerprint of an external
+/// plugin directory so its `account_adapter` or `driver-rpc` executable can run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovePluginRequest {
+    pub fingerprint: String,
+}
+
+/// `POST /v1/plugins/{name}/auto-trust`: enables or disables automatic approval of future
+/// changes to an external plugin directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SetPluginAutoTrustRequest {
+    pub auto_trust: bool,
 }
 
 /// Where a native driver's CLI is on this machine, and how to install it when it is not.
@@ -1044,6 +1124,10 @@ pub struct CliInfo {
     /// A self-check (`POST /v1/plugins/{name}/self-check`) is running now.
     #[serde(default)]
     pub self_checking: bool,
+    /// Deprecation notice for the current install method (e.g. deprecated npm install).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub deprecation_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2967,6 +3051,9 @@ pub struct QuotaResponse {
     pub accounts: Vec<AccountQuota>,
     /// Account providers the hub supports, for adding accounts.
     pub providers: Vec<String>,
+    /// Declarative UI/capability metadata per account provider.
+    #[serde(default)]
+    pub provider_meta: std::collections::BTreeMap<String, crossagents_core::AccountProviderMeta>,
 }
 
 /// How account token usage is grouped.
@@ -4037,6 +4124,12 @@ mod tests {
         crossagents_core::SessionSearchHit::export_all(&cfg).unwrap();
         crossagents_core::CouncilRecord::export_all(&cfg).unwrap();
         crossagents_core::CouncilMemberSpec::export_all(&cfg).unwrap();
+        crossagents_core::ReasoningMode::export_all(&cfg).unwrap();
+        crossagents_core::VendorRegion::export_all(&cfg).unwrap();
+        crossagents_core::SettingSourcePreset::export_all(&cfg).unwrap();
+        crossagents_core::SettingsControlMeta::export_all(&cfg).unwrap();
+        crossagents_core::SiteOption::export_all(&cfg).unwrap();
+        crossagents_core::AccountProviderMeta::export_all(&cfg).unwrap();
     }
 
     /// The list `/v1/info` carries: a hub that predates the field omits it, and the GUI hides

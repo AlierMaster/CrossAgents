@@ -44,18 +44,19 @@ export function mentionsFor(agents: Agent[], plugins: PluginInfo[]): Mention[] {
   );
   const seen = new Set<string>();
   const models = plugins.flatMap((p) =>
-    // Cursor hides its mode in the ID: one row per base model, the token still a real variant.
-    reasoningModels(p.name, p.models)
+    // Variant-reasoning plugins encode mode in the ID: one row per base model, the token still a real variant.
+    reasoningModels(p, p.models)
       .filter((m) => !seen.has(m) && !!seen.add(m))
       .map((m): Mention => {
-        const base = usesVariantReasoning(p.name) ? cursorMode(m).base : m;
+        const base = usesVariantReasoning(p) ? cursorMode(m).base : m;
+        const label = vendorLabel(p.name, p);
         return {
           key: `m/${p.name}/${m}`,
           token: m,
-          search: `${m} ${prettyModel(base)} ${vendorLabel(p.name)}`.toLowerCase(),
-          label: `${vendorLabel(p.name)} ${prettyModel(base)}`,
+          search: `${m} ${prettyModel(base)} ${label}`.toLowerCase(),
+          label: `${label} ${prettyModel(base)}`,
           sub: m,
-          icon: <VendorMark plugin={p.name} size={14} />,
+          icon: <VendorMark plugin={p} size={14} />,
           group: "找一个模型来做",
         };
       }),

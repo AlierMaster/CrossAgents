@@ -1,8 +1,25 @@
+import type { PluginInfo } from "@bindings/PluginInfo";
+import type { ReasoningMode } from "@bindings/ReasoningMode";
 import { effortLabel } from "./models.ts";
 
-/** Vendors whose CLI encodes reasoning modes/effort directly in offered model IDs. */
-export function usesVariantReasoning(plugin: string | undefined): boolean {
-  return plugin === "cursor" || plugin === "antigravity";
+/** Metadata describing how a plugin exposes reasoning levels (or bare mode, or absent on older hubs). */
+export type ReasoningSource = Pick<PluginInfo, "reasoning_mode"> | ReasoningMode | undefined | null;
+
+/** How this plugin expresses reasoning modes; defaults to `"effort_flag"` when metadata is absent. */
+export function reasoningModeOf(source: ReasoningSource): ReasoningMode {
+  if (!source) return "effort_flag";
+  if (typeof source === "string") return source;
+  return source.reasoning_mode ?? "effort_flag";
+}
+
+/** Vendors whose CLI encodes reasoning modes/effort in offered model IDs (`"model_variants"` or `"hybrid"`). */
+export function usesVariantReasoning(source: ReasoningSource): boolean {
+  return reasoningModeOf(source) !== "effort_flag";
+}
+
+/** Vendors whose reasoning modes exist exclusively as model ID variants (never an effort flag). */
+export function isVariantsOnly(source: ReasoningSource): boolean {
+  return reasoningModeOf(source) === "model_variants";
 }
 
 /** Cursor and Antigravity encode reasoning modes in model IDs; never manufacture an ID the CLI didn't offer. */
@@ -62,8 +79,8 @@ export function cursorVariantsOrdered(models: readonly string[], model: string):
 }
 
 /** One entry per base model, preserving the selected variant and the CLI's default order. */
-export function reasoningModels(plugin: string, models: readonly string[], selected?: string | null): string[] {
-  if (!usesVariantReasoning(plugin)) return [...models];
+export function reasoningModels(source: ReasoningSource, models: readonly string[], selected?: string | null): string[] {
+  if (!usesVariantReasoning(source)) return [...models];
   const seen = new Set<string>();
   return models.filter((m) => {
     const base = cursorMode(m).base;

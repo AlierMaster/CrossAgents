@@ -320,8 +320,8 @@ export function NewChatModal({
                           setEffort("");
                         }}
                       >
-                        <VendorMark plugin={p.name} size={14} />
-                        <span>{vendorName(p.name)}</span>
+                        <VendorMark plugin={p} size={14} />
+                        <span>{vendorName(p)}</span>
                       </button>
                     ))}
                   </div>

@@ -34,13 +34,29 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
             .map_err(anyhow::Error::msg);
     }
+    if let Command::VendorLogin(args) = cli.command {
+        return crossagents_plugins::VendorRegistry::builtin()
+            .run_login_helper(&args.vendor, &args.args)
+            .await
+            .map_err(anyhow::Error::msg);
+    }
     if let Command::GeminiLogin(args) = cli.command {
-        return crossagents_drivers::gemini_native::login::login(&args.command)
+        let mut forwarded = Vec::with_capacity(args.command.len() + 1);
+        forwarded.push("--command".to_owned());
+        forwarded.extend(args.command);
+        return crossagents_plugins::VendorRegistry::builtin()
+            .run_login_helper("gemini", &forwarded)
             .await
             .map_err(anyhow::Error::msg);
     }
     if let Command::AgyLogin(args) = cli.command {
-        return crossagents_drivers::antigravity_native::login::login(&args.command, args.port)
+        let mut forwarded = Vec::with_capacity(args.command.len() + 3);
+        forwarded.push("--port".to_owned());
+        forwarded.push(args.port.to_string());
+        forwarded.push("--command".to_owned());
+        forwarded.extend(args.command);
+        return crossagents_plugins::VendorRegistry::builtin()
+            .run_login_helper("antigravity", &forwarded)
             .await
             .map_err(anyhow::Error::msg);
     }
@@ -69,6 +85,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Setup(args) => setup::run(&ctx, args).await,
         Command::Mcp
         | Command::RuntimeHost(_)
+        | Command::VendorLogin(_)
         | Command::GeminiLogin(_)
         | Command::AgyLogin(_)
         | Command::Exec(_) => {

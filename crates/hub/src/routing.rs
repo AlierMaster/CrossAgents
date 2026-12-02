@@ -617,7 +617,7 @@ mod tests {
         async fn models(&self, _account: &Account) -> Vec<ModelInfo> {
             Vec::new()
         }
-        fn login_command(&self, _account: &Account) -> LoginCommand {
+        async fn login_command(&self, _account: &Account) -> LoginCommand {
             LoginCommand {
                 command: Vec::new(),
                 env: Default::default(),
@@ -626,7 +626,7 @@ mod tests {
                 opens_browser: false,
             }
         }
-        fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
+        async fn agent_env(&self, _account: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
     }

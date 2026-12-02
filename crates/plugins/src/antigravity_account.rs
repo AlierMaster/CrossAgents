@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CoreError, Credits, DataSource, LimitGroup,
-    LoginCommand, ModelInfo, RateWindow, SessionUsage,
+    Account, AccountCreateInput, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
+    Credits, DataSource, LimitGroup, LoginCommand, ModelInfo, QuotaPolicy, RateWindow,
+    SessionUsage,
 };
 #[cfg(not(windows))]
 use crossagents_drivers::antigravity_native::prepare_query;
@@ -262,6 +263,48 @@ impl AccountProvider for AntigravityAccounts {
         "antigravity"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "Antigravity".into(),
+            region: None,
+            supports_new_home: false,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: false,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: Some(
+                "Antigravity 的登录保存在系统钥匙串中，与本机 CLI 共用。添加后可点击「登录」或「重新登录」；重新登录会同时切换本机 CLI 使用的账号。"
+                    .into(),
+            ),
+            reset_credit_hint: None,
+            copy_import_hint: None,
+            sites: Vec::new(),
+        }
+    }
+
+    fn quota_policy(&self) -> QuotaPolicy {
+        QuotaPolicy {
+            overage_credits: true,
+            group_name_families: &["gemini", "claude", "gpt"],
+            ..QuotaPolicy::default()
+        }
+    }
+
+    fn prepare_account_create(
+        &self,
+        req: &AccountCreateInput<'_>,
+        _home: &mut PathBuf,
+        _existing: &[Account],
+    ) -> Result<(), CoreError> {
+        if !req.import_default || req.home.is_some() {
+            return Err(CoreError::Conflict(
+                "Antigravity uses the machine keyring login; use import_default without a custom home"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn default_home(&self) -> Option<PathBuf> {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
         Some(PathBuf::from(home))
@@ -356,7 +399,7 @@ impl AccountProvider for AntigravityAccounts {
     /// `<crossagents> agy-login --command <agy> --port <n>`: the helper serves the page the
     /// GUI opens, and writes the pasted code into `agy acp --login`. The hub watches the
     /// account until the CLI reports a sign-in.
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         let port = free_port().unwrap_or(8323);
         let mut command = self.login.clone().unwrap_or_else(|| {
             vec![
@@ -402,7 +445,7 @@ impl AccountProvider for AntigravityAccounts {
 
     /// The credential is in the OS keyring, not in the account's home, so only an explicit
     /// proxy override is carried in the environment.
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         explicit_proxy_env(account.proxy.as_deref())
     }
 }
@@ -683,7 +726,7 @@ else process.exit(1);
             Some(vec!["crossagents".into(), "agy-login".into()]),
             Vec::new(),
         );
-        let login = accounts.login_command(&account(home.path()));
+        let login = accounts.login_command(&account(home.path())).await;
         assert_eq!(login.command[..2], ["crossagents", "agy-login"]);
         assert_eq!(login.command[2], "--port");
         let port: u16 = login.command[3].parse().expect("a port");
@@ -856,7 +899,7 @@ console.log('gemini-3.8-flash-high');
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let login = accounts.login_command(&account(dir.path()));
+        let login = accounts.login_command(&account(dir.path())).await;
         assert_eq!(
             login.command[4..],
             ["--command", &bin.display().to_string()]

@@ -2,6 +2,7 @@
 // repositories, and builders for agents, runs, tasks and transcripts. Each view's own data is in
 // its `views/*.mock.ts`; scenarios.ts puts them together.
 
+import type { AccountProviderMeta } from "@bindings/AccountProviderMeta";
 import type { Agent } from "@bindings/Agent";
 import type { AgentProfile } from "@bindings/AgentProfile";
 import type { AgentStatus } from "@bindings/AgentStatus";
@@ -12,6 +13,7 @@ import type { DriverKind } from "@bindings/DriverKind";
 import type { MessageSource } from "@bindings/MessageSource";
 import type { PlannedTask } from "@bindings/PlannedTask";
 import type { Role } from "@bindings/Role";
+import type { SettingsControlMeta } from "@bindings/SettingsControlMeta";
 import type { AgentNow, AgentRelations, SessionOf } from "../lib/relations";
 import type { Run } from "@bindings/Run";
 import type { RunStatus } from "@bindings/RunStatus";
@@ -46,7 +48,7 @@ export const NOTES_REPO = "C:/work/notes";
 
 // ---- Agents -------------------------------------------------------------------------------
 
-const CAPS: Record<DriverKind, Capabilities> = {
+const CAPS: Record<string, Capabilities> = {
   "codex-native": {
     streaming: true, interrupt: true, steer: true, mcp: true, multi_session: true, resume: true, move_cwd: true, fork: true, rollback: true,
     revert_files: false, set_model: true, structured_diff: true, usage: true, rate_limits: true, permission_callback: true, compaction: true,
@@ -94,9 +96,135 @@ const CAPS: Record<DriverKind, Capabilities> = {
   },
 };
 
-export const capabilitiesOf = (plugin: string): Capabilities => CAPS[driverOf(plugin)];
+export const capabilitiesOf = (plugin: string): Capabilities => CAPS[driverOf(plugin)] ?? CAPS["acp-generic"];
 export const driverOf = (plugin: string): DriverKind =>
   plugin === "codex" ? "codex-native" : plugin === "claude" ? "claude-native" : plugin === "codebuddy" ? "codebuddy-native" : plugin === "with" ? "with-native" : plugin === "cursor" ? "cursor-native" : plugin === "gemini" ? "gemini-native" : plugin === "antigravity" ? "antigravity-native" : plugin === "qoder" || plugin === "qoder-cn" ? "qoder-native" : "acp-generic";
+
+/** Shared declarative plugin & provider metadata for mock scenarios (mirrors hub API payloads). */
+export const CURSOR_BYPASS_REASON =
+  "Cursor cannot ask before each action on Windows; set this agent's permission to 自动执行 (bypass)";
+
+export const CLAUDE_SETTINGS_CONTROL: SettingsControlMeta = {
+  label: "读取 Claude 设置（CLAUDE.md、.claude/ 规则、hooks、权限）",
+  allow_hooks: true,
+  presets: [
+    { value: "default", label: "项目与本地（缺省）：仓库的 CLAUDE.md 与 .claude/" },
+    { value: "user,project,local", label: "全部：再加本机 ~/.claude 的个人设置与 hooks" },
+    { value: "", label: "都不读：只用 CrossAgents 注入的项目规则（最可控）" },
+  ],
+};
+
+export const CODEBUDDY_SETTINGS_CONTROL: SettingsControlMeta = {
+  label: "读取 CodeBuddy 设置（hooks、权限等；它不读 CLAUDE.md，项目规则总由 CrossAgents 注入）",
+  allow_hooks: true,
+  presets: [
+    { value: "default", label: "项目与本地（缺省）：仓库里 CodeBuddy 自己的设置" },
+    { value: "user,project,local", label: "全部：再加本机 ~/.codebuddy 的个人设置与 hooks" },
+    { value: "", label: "都不读：只用 CrossAgents 注入的项目规则（最可控）" },
+  ],
+};
+
+export const PROVIDER_META: Record<string, AccountProviderMeta> = {
+  claude: {
+    display_name: "Claude",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: true,
+    local_browser_only: false,
+    copy_import_hint: "Claude（~/.claude/.credentials.json）",
+    sites: [],
+  },
+  codex: {
+    display_name: "Codex",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: true,
+    local_browser_only: false,
+    reset_credit_hint: "用一张可以把限额清零，在 Codex 里使用",
+    copy_import_hint: "Codex（~/.codex/auth.json）",
+    sites: [],
+  },
+  codebuddy: {
+    display_name: "CodeBuddy",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    sites: [
+      { id: "china", label: "国内站" },
+      { id: "international", label: "国际站" },
+    ],
+  },
+  cursor: {
+    display_name: "Cursor",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    sites: [],
+  },
+  gemini: {
+    display_name: "Gemini",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    sites: [],
+  },
+  antigravity: {
+    display_name: "Antigravity",
+    supports_new_home: false,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    shared_login_notice:
+      "Antigravity 的登录保存在系统钥匙串中，与本机 CLI 共用。添加后可点击「登录」或「重新登录」；重新登录会同时切换本机 CLI 使用的账号。",
+    sites: [],
+  },
+  qoder: {
+    display_name: "Qoder",
+    region: "international",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    sites: [],
+  },
+  "qoder-cn": {
+    display_name: "Qoder CN",
+    region: "china",
+    supports_new_home: true,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: true,
+    login_notice:
+      "Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。",
+    sites: [],
+  },
+  with: {
+    display_name: "With",
+    supports_new_home: false,
+    supports_local_home: true,
+    supports_copy_import: false,
+    local_browser_only: false,
+    sites: [],
+  },
+};
+
+export function providerMetaFor(providers: readonly string[]): Record<string, AccountProviderMeta> {
+  const out: Record<string, AccountProviderMeta> = {};
+  for (const p of providers) {
+    out[p] = PROVIDER_META[p] ?? {
+      display_name: p ? p[0].toUpperCase() + p.slice(1) : p,
+      supports_new_home: true,
+      supports_local_home: true,
+      supports_copy_import: false,
+      local_browser_only: false,
+      sites: [],
+    };
+  }
+  return out;
+}
 
 type AgentInit = {
   name: string;

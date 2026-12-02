@@ -62,9 +62,12 @@ pub struct SessionInfo {
     pub handle: String,
     /// The vendor's session id ([`crossagents_core::SessionEventKind::Started`]).
     pub session_id: String,
+    #[serde(default)]
     pub attachment_support: Option<WireAttachmentSupport>,
+    #[serde(default)]
     pub outlives_hub: bool,
     /// The commands the CLI reported at start, when it did.
+    #[serde(default)]
     pub commands: Option<Vec<WireAgentCommand>>,
 }
 
@@ -428,6 +431,7 @@ impl From<WireAgentCommand> for core::AgentCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTurnOutcome {
     pub stop_reason: WireStopReason,
+    #[serde(default)]
     pub turn_id: Option<String>,
 }
 impl From<&core::TurnOutcome> for WireTurnOutcome {

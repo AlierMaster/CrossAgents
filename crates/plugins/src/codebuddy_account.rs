@@ -20,8 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Account, AccountProvider, AccountStatus, CodebuddySite, CoreError, DataSource, LoginCommand,
-    ModelInfo, RateWindow, RequestUsage, SessionUsage, TokenTotals,
+    Account, AccountCreateInput, AccountProvider, AccountProviderMeta, AccountStatus,
+    CodebuddySite, CoreError, DataSource, LoginCommand, ModelInfo, QuotaPolicy, RateWindow,
+    RequestUsage, SessionUsage, SiteOption, TokenTotals,
 };
 use crossagents_drivers::codebuddy_native;
 use crossagents_drivers::locate::Cli;
@@ -492,7 +493,7 @@ fn models_of(init: &Value) -> Vec<ModelInfo> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(a) == canon(b)
 }
 
@@ -598,6 +599,81 @@ impl AccountProvider for CodebuddyAccounts {
         "codebuddy"
     }
 
+    fn meta(&self) -> AccountProviderMeta {
+        AccountProviderMeta {
+            display_name: "CodeBuddy".into(),
+            region: None,
+            supports_new_home: true,
+            supports_local_home: self.default_home().is_some(),
+            supports_copy_import: false,
+            local_browser_only: false,
+            login_notice: None,
+            shared_login_notice: None,
+            reset_credit_hint: None,
+            copy_import_hint: None,
+            sites: vec![
+                SiteOption {
+                    id: "china".into(),
+                    label: "国内站".into(),
+                },
+                SiteOption {
+                    id: "international".into(),
+                    label: "国际站".into(),
+                },
+            ],
+        }
+    }
+
+    fn quota_policy(&self) -> QuotaPolicy {
+        QuotaPolicy {
+            group_id_is_model_scope: true,
+            ..QuotaPolicy::default()
+        }
+    }
+
+    fn prepare_account_create(
+        &self,
+        req: &AccountCreateInput<'_>,
+        home: &mut PathBuf,
+        existing: &[Account],
+    ) -> Result<(), CoreError> {
+        if req.codebuddy_site.is_none() {
+            return Ok(());
+        }
+        if req.provider != "codebuddy" || req.import_default {
+            return Err(CoreError::Conflict(
+                "a CodeBuddy site requires a new, independent CodeBuddy login; it cannot import the machine login"
+                    .into(),
+            ));
+        }
+        let conflicts = |candidate: &Path| {
+            self.default_home()
+                .is_some_and(|default| same_path(&default, candidate))
+                || existing.iter().any(|a| same_path(&a.home, candidate))
+        };
+        if conflicts(home) {
+            return Err(CoreError::Conflict(
+                "use a separate home for each CodeBuddy site account".into(),
+            ));
+        }
+        std::fs::create_dir_all(home.as_path())
+            .map_err(|e| CoreError::Storage(format!("cannot create {}: {e}", home.display())))?;
+        let canonical = dunce::canonicalize(home.as_path())
+            .map_err(|e| CoreError::Storage(format!("cannot resolve account home: {e}")))?;
+        if conflicts(&canonical) {
+            return Err(CoreError::Conflict(
+                "use a separate home for each CodeBuddy site account".into(),
+            ));
+        }
+        for directory in ["profile/AppData/Roaming", "profile/AppData/Local"] {
+            std::fs::create_dir_all(canonical.join(directory)).map_err(|e| {
+                CoreError::Storage(format!("cannot create private login profile: {e}"))
+            })?;
+        }
+        *home = canonical;
+        Ok(())
+    }
+
     /// `~/.codebuddy`. Not `CODEBUDDY_CONFIG_DIR`: a hub started from a WorkBuddy terminal
     /// inherits WorkBuddy's own, which agents never get.
     fn default_home(&self) -> Option<PathBuf> {
@@ -672,7 +748,7 @@ impl AccountProvider for CodebuddyAccounts {
     /// The CLI's web UI, served on a free local port: the CLI itself logs in only inside
     /// its TUI, whose menu and login link do not survive being driven through a pipe. The
     /// hub stops the server once the account reports the login.
-    fn login_command(&self, account: &Account) -> LoginCommand {
+    async fn login_command(&self, account: &Account) -> LoginCommand {
         let port = free_port().unwrap_or(8322);
         let mut command = self.command().unwrap_or_else(|| vec!["codebuddy".into()]);
         command.extend(codebuddy_native::serve_args(port));
@@ -695,7 +771,7 @@ impl AccountProvider for CodebuddyAccounts {
         self.init_cache.lock().unwrap().remove(&account.home);
     }
 
-    fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
+    async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
 }
@@ -707,8 +783,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn site_logins_probes_and_agents_share_private_profiles() {
+    #[tokio::test]
+    async fn site_logins_probes_and_agents_share_private_profiles() {
         let provider = CodebuddyAccounts::new(None);
         let accounts = [CodebuddySite::China, CodebuddySite::International].map(|site| Account {
             id: site.environment().into(),
@@ -721,8 +797,8 @@ mod tests {
             created_at: Utc::now(),
         });
         for account in &accounts {
-            let env: BTreeMap<_, _> = provider.agent_env(account).into_iter().collect();
-            let login = provider.login_command(account);
+            let env: BTreeMap<_, _> = provider.agent_env(account).await.into_iter().collect();
+            let login = provider.login_command(account).await;
             for (key, value) in &env {
                 if ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"].contains(&key.as_str()) {
                     assert!(!login.env.contains_key(key), "{key}");
@@ -747,8 +823,8 @@ mod tests {
                 account.codebuddy_site.unwrap().environment()
             );
         }
-        let a: BTreeMap<_, _> = provider.agent_env(&accounts[0]).into_iter().collect();
-        let b: BTreeMap<_, _> = provider.agent_env(&accounts[1]).into_iter().collect();
+        let a: BTreeMap<_, _> = provider.agent_env(&accounts[0]).await.into_iter().collect();
+        let b: BTreeMap<_, _> = provider.agent_env(&accounts[1]).await.into_iter().collect();
         assert_ne!(a["USERPROFILE"], b["USERPROFILE"]);
         assert_ne!(
             a["CODEBUDDY_INTERNET_ENVIRONMENT"],
@@ -927,8 +1003,8 @@ mod tests {
         assert_eq!(signed_out.note.as_deref(), Some("not logged in"));
     }
 
-    #[test]
-    fn the_default_directory_keeps_codebuddy_config_dir_unset() {
+    #[tokio::test]
+    async fn the_default_directory_keeps_codebuddy_config_dir_unset() {
         let accounts = CodebuddyAccounts::new(None);
         let account = |home: PathBuf| Account {
             codebuddy_site: None,
@@ -941,18 +1017,18 @@ mod tests {
             created_at: Utc::now(),
         };
         if let Some(default) = accounts.default_home() {
-            assert!(accounts.agent_env(&account(default)).is_empty());
+            assert!(accounts.agent_env(&account(default)).await.is_empty());
         }
         let other = account(PathBuf::from("/accounts/codebuddy-work"));
         assert_eq!(
-            accounts.agent_env(&other),
+            accounts.agent_env(&other).await,
             [(
                 "CODEBUDDY_CONFIG_DIR".to_owned(),
                 other.home.display().to_string()
             )]
         );
-        assert!(accounts.manual_login(&other).is_none());
-        let login = accounts.login_command(&other);
+        assert!(accounts.manual_login(&other).await.is_none());
+        let login = accounts.login_command(&other).await;
         let page = login.serves.expect("a login page");
         let port = login
             .command

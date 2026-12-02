@@ -18,7 +18,7 @@ async fn a_caller_giving_up_does_not_leave_the_session_compacting() {
         config.plugins.insert(
             "native".to_owned(),
             PluginConfig {
-                driver: Some(DriverKind::ClaudeNative),
+                driver: Some(DriverKind::CLAUDE_NATIVE),
                 native_command: vec![
                     MOCK_AGENT.to_owned(),
                     "stream-json".to_owned(),

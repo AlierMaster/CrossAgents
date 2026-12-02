@@ -3,6 +3,7 @@
 //! without a `claude` process. Shapes: docs/research/claude-stream-json.md.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use crossagents_core::{
@@ -56,148 +57,67 @@ pub enum Start {
     },
 }
 
-/// Which CLI is driven: Claude Code, or a fork that keeps the protocol but not every flag.
+/// How a stream-json CLI changes reasoning effort over the control channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Flavor {
+pub enum EffortControl {
+    /// `apply_flag_settings` with `{"effortLevel": effort}`.
     #[default]
-    Claude,
-    /// WorkBuddy's CodeBuddy CLI: it routes permission asks over the stream-json channel by
-    /// itself and rejects `--permission-prompt-tool`.
-    Codebuddy,
-    /// Qoder CLI (`qodercli`): speaks the full stream-json control protocol (`initialize`,
-    /// `can_use_tool`, `set_model`, `get_context_usage`, `get_usage_info`, `--strict-mcp-config`,
-    /// `--permission-prompt-tool stdio`, `--replay-user-messages`), with `--reasoning-effort`
-    /// instead of `--effort`, snake_case `--permission-mode`, and no `--verbose`.
-    Qoder,
-    QoderCn,
+    ApplyFlagSettingsEffortLevel,
+    /// `set_config` with `{"reasoningEffort": effort}`.
+    SetConfigReasoningEffort,
+    /// `apply_flag_settings` with `{"model": {"reasoningEffort": effort}}`.
+    ApplyFlagSettingsModelReasoningEffort,
 }
 
-/// `CODEBUDDY_*` variables a session keeps when started from inside another CodeBuddy or
-/// WorkBuddy session: the ones that say how to sign in.
-const CODEBUDDY_KEPT_ENV: [&str; 3] = [
-    "CODEBUDDY_API_KEY",
-    "CODEBUDDY_AUTH_TOKEN",
-    "CODEBUDDY_INTERNET_ENVIRONMENT",
-];
-
-/// A historical authentication variable also recognized by the international CLI.
-pub(crate) const QODER_LEGACY_SERVICE_ACCOUNT_KEY: &str = "QODERCN_SERVICE_ACCOUNT_KEY";
-
-pub const QODER_CN_ENV_PREFIXES: &[&str] = &["QODERCN_", "QODER_", "QODERCLI_"];
-
-/// Variables an international Qoder session keeps from another Qoder session:
-/// credentials and region selection, never the enclosing session's id or runtime role.
-const QODER_KEPT_ENV: [&str; 5] = [
-    "QODER_PERSONAL_ACCESS_TOKEN",
-    "QODER_SERVICE_ACCOUNT_KEY",
-    QODER_LEGACY_SERVICE_ACCOUNT_KEY,
-    "QODER_SDK_ACCESS_TOKEN",
-    "QODER_REGION",
-];
-
-impl Flavor {
-    /// The CLI's name, for messages.
-    pub fn program(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codebuddy => "codebuddy",
-            Self::Qoder => "qodercli",
-            Self::QoderCn => "qodercn",
-        }
-    }
-
-    pub fn is_qoder(self) -> bool {
-        matches!(self, Self::Qoder | Self::QoderCn)
-    }
-
-    /// Whether an inherited variable is withheld from the CLI. A hub started from a
-    /// WorkBuddy or Qoder terminal inherits that session's vendor variables (its session id,
-    /// runtime role, or config directory), which would tie the worker to the enclosing
-    /// session; everything but sign-in credentials is dropped. An agent's own `env` is
-    /// applied after this and can set any of them again.
-    pub fn withholds(self, key: &str) -> bool {
-        match self {
-            Self::Codebuddy => {
-                key.to_ascii_uppercase().starts_with("CODEBUDDY_")
-                    && !CODEBUDDY_KEPT_ENV
-                        .iter()
-                        .any(|kept| kept.eq_ignore_ascii_case(key))
-            }
-            Self::QoderCn => {
-                let upper = key.to_ascii_uppercase();
-                QODER_CN_ENV_PREFIXES
-                    .iter()
-                    .any(|prefix| upper.starts_with(prefix))
-            }
-            Self::Qoder => {
-                let upper = key.to_ascii_uppercase();
-                (international_qoder_env(&upper) || upper.starts_with("QODERCN_"))
-                    && !QODER_KEPT_ENV
-                        .iter()
-                        .any(|kept| kept.eq_ignore_ascii_case(key))
-            }
-            Self::Claude => false,
-        }
-    }
-
-    /// The host this CLI reaches through the proxy, which
-    /// [`crate::process::check_proxy`] checks before a session starts.
-    ///
-    /// `ANTHROPIC_BASE_URL` wins when the agent's environment sets it: a Profile may point
-    /// Claude Code at a gateway instead (see `docs/DESIGN.md`), and the CLI then never
-    /// calls the vendor at all. Otherwise Claude Code calls `api.anthropic.com`, a CodeBuddy
-    /// login talks to `www.workbuddy.cn` or `www.codebuddy.ai`, and Qoder CLI talks to
-    /// `api.qoder.sh` (or `gateway.qoder.com.cn` for the mainland site).
-    pub fn api_host(self, env: &[(String, String)]) -> String {
-        if self == Self::QoderCn {
-            return "gateway.qoder.cn".to_owned();
-        }
-        if let Some(host) = base_url_host(env) {
-            return host;
-        }
-        match self {
-            Self::QoderCn => unreachable!(),
-            Self::Claude => "api.anthropic.com".to_owned(),
-            Self::Codebuddy => {
-                let region = env
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("CODEBUDDY_INTERNET_ENVIRONMENT"))
-                    .map(|(_, value)| value.clone())
-                    .or_else(|| std::env::var("CODEBUDDY_INTERNET_ENVIRONMENT").ok());
-                if region.as_deref() == Some("internal") {
-                    "www.workbuddy.cn".to_owned()
-                } else {
-                    "www.codebuddy.ai".to_owned()
-                }
-            }
-            Self::Qoder => {
-                let region = env
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("QODER_REGION"))
-                    .map(|(_, value)| value.clone())
-                    .or_else(|| std::env::var("QODER_REGION").ok());
-                if region
-                    .as_deref()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("cn"))
-                {
-                    "gateway.qoder.com.cn".to_owned()
-                } else {
-                    "api.qoder.sh".to_owned()
-                }
-            }
-        }
-    }
+/// How a stream-json CLI reports input/cache tokens and context window size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageAccounting {
+    /// `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens`.
+    #[default]
+    Additive,
+    /// `input_tokens` already includes cache hits/misses and `result.usage` is cumulative
+    /// across turns and `--resume`.
+    InclusiveCumulative,
+    /// Adaptive gateway/BYOK: adds cache fields only when they exceed `input_tokens`, and
+    /// recovers `context_size` from `context_usage_ratio` when `contextWindow` is 0.
+    AdaptiveRatio,
 }
 
-pub(crate) fn international_qoder_env(upper: &str) -> bool {
-    upper.starts_with("QODER_") || upper.starts_with("QODERCLI_")
+/// Behavioral protocol dialect flags shared by stream-json control-protocol CLIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamJsonDialect {
+    pub pass_verbose: bool,
+    pub strict_mcp_config: bool,
+    pub permission_prompt_tool_stdio: bool,
+    pub replay_user_messages: bool,
+    pub effort_flag: &'static str,
+    pub snake_case_permission_mode: bool,
+    pub effort_control: EffortControl,
+    pub include_allowed_bool_in_permission_response: bool,
+    pub usage_accounting: UsageAccounting,
+    pub emit_rate_limit_events: bool,
+}
+
+impl Default for StreamJsonDialect {
+    fn default() -> Self {
+        Self {
+            pass_verbose: true,
+            strict_mcp_config: true,
+            permission_prompt_tool_stdio: true,
+            replay_user_messages: true,
+            effort_flag: "--effort",
+            snake_case_permission_mode: false,
+            effort_control: EffortControl::ApplyFlagSettingsEffortLevel,
+            include_allowed_bool_in_permission_response: false,
+            usage_accounting: UsageAccounting::Additive,
+            emit_rate_limit_events: true,
+        }
+    }
 }
 
 /// The host of `ANTHROPIC_BASE_URL`, taken from the agent's own environment first and the
 /// hub's second: a child inherits both.
-fn base_url_host(env: &[(String, String)]) -> Option<String> {
+pub fn base_url_host(env: &[(String, String)]) -> Option<String> {
     let value = env
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("ANTHROPIC_BASE_URL"))
@@ -217,7 +137,12 @@ fn base_url_host(env: &[(String, String)]) -> Option<String> {
 
 pub const DEFAULT_SETTING_SOURCES: &str = "project,local";
 
-pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
+pub fn args(
+    launch: &Launch,
+    start: &Start,
+    dialect: StreamJsonDialect,
+    user_mcp_config: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -227,7 +152,7 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    if !flavor.is_qoder() {
+    if dialect.pass_verbose {
         args.push("--verbose".into());
     }
     args.push("--include-partial-messages".into());
@@ -237,16 +162,18 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     // settings.json is one of them and may carry hooks; `--settings` merges over every file,
     // so this switches hooks off without touching the rest of the settings.
     args.extend(crate::hooks::args(launch.allow_hooks));
-    // Only `--mcp-config` counts, so nothing from the CLI's own settings arrives with the
-    // session. Claude Code and Qoder need that; CodeBuddy reads its own `mcp.json` and loading
-    // it twice would start those servers twice (docs/research/multica.md §2.10).
-    if flavor == Flavor::Claude || flavor.is_qoder() {
+    if dialect.strict_mcp_config {
         args.push("--strict-mcp-config".into());
+    }
+    if dialect.permission_prompt_tool_stdio {
         args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+    }
+    if dialect.replay_user_messages {
         // A steered/replayed message is echoed with `isReplay` and the uuid we gave it.
         args.push("--replay-user-messages".into());
     }
-    if let Some(config) = crate::mcp_config::config_arg(flavor, &launch.env, &launch.mcp_servers) {
+    let merge_path = dialect.strict_mcp_config.then_some(user_mcp_config).flatten();
+    if let Some(config) = crate::mcp_config::merge_config_arg(merge_path, &launch.mcp_servers) {
         args.push("--mcp-config".into());
         args.push(config);
     }
@@ -258,17 +185,15 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
         args.push(model.clone());
     }
     if let Some(effort) = &launch.effort {
-        args.push(match flavor {
-            Flavor::Qoder | Flavor::QoderCn => "--reasoning-effort".into(),
-            Flavor::Claude | Flavor::Codebuddy => "--effort".into(),
-        });
+        args.push(dialect.effort_flag.into());
         args.push(effort.clone());
     }
     if let Some(mode) = &launch.permission_mode {
         args.push("--permission-mode".into());
-        args.push(match flavor {
-            Flavor::Qoder | Flavor::QoderCn => qoder_permission_mode(mode),
-            Flavor::Claude | Flavor::Codebuddy => mode.clone(),
+        args.push(if dialect.snake_case_permission_mode {
+            snake_case_permission_mode(mode)
+        } else {
+            mode.clone()
         });
     }
     if let Some(instructions) = &launch.instructions {
@@ -294,10 +219,9 @@ pub fn args(launch: &Launch, start: &Start, flavor: Flavor) -> Vec<String> {
     args
 }
 
-/// Qoder CLI accepts snake_case choices on `--permission-mode`
-/// (`default`, `accept_edits`, `bypass_permissions`, `dont_ask`, `auto`). Normalize camelCase
-/// values configured in Claude Code's spelling so existing agent configs keep working.
-fn qoder_permission_mode(mode: &str) -> String {
+/// Normalizes camelCase permission modes (`acceptEdits`, `bypassPermissions`, `dontAsk`) to
+/// snake_case for CLIs that require snake_case `--permission-mode` values.
+fn snake_case_permission_mode(mode: &str) -> String {
     match mode {
         "acceptEdits" => "accept_edits".into(),
         "bypassPermissions" => "bypass_permissions".into(),
@@ -351,29 +275,26 @@ pub fn user_content(prompt: &crossagents_core::Prompt) -> Value {
     Value::Array(blocks)
 }
 
-/// The control request that changes a running session's reasoning effort: Claude Code's
-/// `apply_flag_settings`, Qoder's `apply_flag_settings` under `model.reasoningEffort`, and
-/// CodeBuddy's `set_config` (for this session only, its settings file is left alone).
-pub fn set_effort(flavor: Flavor, effort: &str) -> Value {
-    match flavor {
-        Flavor::Claude => {
+/// The control request that changes a running session's reasoning effort according to `control`.
+pub fn set_effort(control: EffortControl, effort: &str) -> Value {
+    match control {
+        EffortControl::ApplyFlagSettingsEffortLevel => {
             json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } })
         }
-        Flavor::Codebuddy => {
+        EffortControl::SetConfigReasoningEffort => {
             json!({ "subtype": "set_config", "config": { "reasoningEffort": effort } })
         }
-        Flavor::Qoder | Flavor::QoderCn => {
+        EffortControl::ApplyFlagSettingsModelReasoningEffort => {
             json!({ "subtype": "apply_flag_settings", "settings": { "model": { "reasoningEffort": effort } } })
         }
     }
 }
 
-/// Qoder CLI's token usage spans both its OpenAI-style gateway (where `input_tokens`
-/// already includes `cache_read_input_tokens`) and Anthropic-compatible BYOK (where
-/// `input_tokens` excludes cache read and cache creation). When the cache fields exceed
-/// `input_tokens`, they cannot be a subset and are added on top; otherwise `input_tokens`
-/// is already the whole prompt.
-pub fn qoder_input_tokens(usage: &Value) -> (u64, u64, u64) {
+/// Adaptive token usage parsing across OpenAI-style gateways (where `input_tokens` already
+/// includes `cache_read_input_tokens`) and Anthropic-compatible endpoints (where `input_tokens`
+/// excludes cache read and cache creation). When the cache fields exceed `input_tokens`, they
+/// cannot be a subset and are added on top; otherwise `input_tokens` is already the whole prompt.
+pub fn adaptive_input_tokens(usage: &Value) -> (u64, u64, u64) {
     let num = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let raw = num("input_tokens");
     let cache_read = num("cache_read_input_tokens");
@@ -720,36 +641,30 @@ pub struct Translator {
     /// A `/compact` turn is running: its summary is the session's own bookkeeping, not a
     /// reply, so its text and thinking are not shown.
     pub compacting: bool,
-    /// Which CLI prints the stream: CodeBuddy counts its usage differently (see
-    /// [`CodebuddyCounts`]).
-    flavor: Flavor,
-    /// CodeBuddy only: what the turn's finished requests and the request being streamed
+    /// Protocol dialect flags governing usage accounting and rate-limit events.
+    dialect: StreamJsonDialect,
+    /// Cumulative-usage CLIs: what the turn's finished requests and the request being streamed
     /// reported, and the session total its last `result` gave.
-    turn_requests: CodebuddyCounts,
-    message_request: CodebuddyCounts,
-    session_reported: Option<CodebuddyCounts>,
-    /// Qoder only: the latest single-request raw `input_tokens` and `context_usage_ratio`
-    /// (`input_tokens / contextWindow`), used to recover `context_size` because Qoder
-    /// hardcodes `modelUsage[*].contextWindow = 0`.
+    turn_requests: CumulativeCounts,
+    message_request: CumulativeCounts,
+    session_reported: Option<CumulativeCounts>,
+    /// Ratio-inferred window CLIs: the latest single-request raw `input_tokens` and
+    /// `context_usage_ratio` (`input_tokens / contextWindow`), used to recover `context_size`
+    /// when `modelUsage[*].contextWindow` is 0.
     turn_last_raw_input: Option<u64>,
     context_usage_ratio: Option<f64>,
 }
 
-/// CodeBuddy's usage, which is not Claude Code's although the frames look alike (verified
-/// against codebuddy 2.173.0 and its transcripts, docs/USAGE-TRIM.md §7):
-/// - `input_tokens` is the whole prompt; `cache_read_input_tokens` is the part served from
-///   the cache and `cache_creation_input_tokens` the rest (the cache misses), both already
-///   inside `input_tokens`. Claude Code's `input_tokens` leaves both out.
-/// - `result.usage` is the session's running total, across turns and across `--resume`
-///   (it is read back from the transcript), not the turn's.
+/// Usage tracking for CLIs whose `input_tokens` already includes cache hits/misses and whose
+/// `result.usage` is a cumulative session total across turns and `--resume`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CodebuddyCounts {
+struct CumulativeCounts {
     input: u64,
     cached: u64,
     output: u64,
 }
 
-impl CodebuddyCounts {
+impl CumulativeCounts {
     fn of(usage: &Value) -> Self {
         let num = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
         Self {
@@ -778,9 +693,9 @@ impl CodebuddyCounts {
 }
 
 impl Translator {
-    pub fn new(flavor: Flavor) -> Self {
+    pub fn new(dialect: StreamJsonDialect) -> Self {
         Self {
-            flavor,
+            dialect,
             ..Self::default()
         }
     }
@@ -790,12 +705,10 @@ impl Translator {
         self.context_size
     }
 
-    /// Qoder writes `contextWindow: 0` in `modelUsage` but includes
-    /// `context_usage_ratio = raw_input / contextWindow` on stream usage frames and
-    /// `result.usage`. Invert the ratio against a single request's raw `input_tokens`
-    /// (never the multi-request turn sum) to recover the window size.
-    fn note_qoder_ratio(&mut self, usage: &Value, single_request: bool) {
-        if !self.flavor.is_qoder() {
+    /// Recovers `context_size` from `context_usage_ratio = raw_input / contextWindow` when a
+    /// CLI reports `contextWindow: 0` in `modelUsage`.
+    fn note_usage_ratio(&mut self, usage: &Value, single_request: bool) {
+        if self.dialect.usage_accounting != UsageAccounting::AdaptiveRatio {
             return;
         }
         if let Some(ratio) = usage.get("context_usage_ratio").and_then(Value::as_f64)
@@ -831,13 +744,13 @@ impl Translator {
         }
     }
 
-    /// CodeBuddy: the turn's own usage. The difference of two session totals once one is
-    /// known; for the first turn of a process (whose total includes every turn before a
+    /// Cumulative-usage CLIs: the turn's own usage. The difference of two session totals once
+    /// one is known; for the first turn of a process (whose total includes every turn before a
     /// `--resume`) and a turn without a total, the sum of its streamed requests.
-    fn codebuddy_turn(&mut self, usage: &Value) -> CodebuddyCounts {
+    fn cumulative_turn(&mut self, usage: &Value) -> CumulativeCounts {
         let streamed =
             std::mem::take(&mut self.turn_requests).add(std::mem::take(&mut self.message_request));
-        let total = CodebuddyCounts::of(usage);
+        let total = CumulativeCounts::of(usage);
         if total.input == 0 {
             // An interrupted turn: its requests will be in the next total, so they move the
             // baseline too, or they would count twice.
@@ -874,7 +787,7 @@ impl Translator {
             Some("stream_event") => self.stream_event(message.get("event").unwrap_or(&Value::Null)),
             Some("assistant") => self.assistant(message.get("message").unwrap_or(&Value::Null)),
             Some("user") => self.tool_results(message),
-            Some("rate_limit_event") if self.flavor != Flavor::QoderCn => message
+            Some("rate_limit_event") if self.dialect.emit_rate_limit_events => message
                 .get("rate_limit_info")
                 .map(|info| {
                     vec![SessionEventKind::RateLimits {
@@ -900,7 +813,7 @@ impl Translator {
                 }],
                 Some("status") => {
                     if let Some(usage) = message.get("usage") {
-                        self.note_qoder_ratio(usage, true);
+                        self.note_usage_ratio(usage, true);
                     }
                     Vec::new()
                 }
@@ -920,7 +833,7 @@ impl Translator {
                     .turn_requests
                     .add(std::mem::take(&mut self.message_request));
                 if let Some(usage) = event.pointer("/message/usage") {
-                    self.note_qoder_ratio(usage, true);
+                    self.note_usage_ratio(usage, true);
                 }
                 self.streaming = event
                     .pointer("/message/id")
@@ -933,17 +846,17 @@ impl Translator {
                     return Vec::new();
                 };
                 let num = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-                let input = match self.flavor {
-                    Flavor::Claude => {
+                let input = match self.dialect.usage_accounting {
+                    UsageAccounting::Additive => {
                         num("input_tokens")
                             + num("cache_read_input_tokens")
                             + num("cache_creation_input_tokens")
                     }
                     // Already the whole prompt; adding the cache fields doubled it.
-                    Flavor::Codebuddy => num("input_tokens"),
-                    Flavor::Qoder | Flavor::QoderCn => {
-                        self.note_qoder_ratio(usage, true);
-                        qoder_input_tokens(usage).0
+                    UsageAccounting::InclusiveCumulative => num("input_tokens"),
+                    UsageAccounting::AdaptiveRatio => {
+                        self.note_usage_ratio(usage, true);
+                        adaptive_input_tokens(usage).0
                     }
                 };
                 let output = num("output_tokens");
@@ -952,9 +865,9 @@ impl Translator {
                 if input > 0 {
                     self.last_request = Some(input + output);
                     self.context_used = input + output;
-                    if self.flavor == Flavor::Codebuddy {
+                    if self.dialect.usage_accounting == UsageAccounting::InclusiveCumulative {
                         // A message's deltas repeat its input; the latest is the request's.
-                        self.message_request = CodebuddyCounts::of(usage);
+                        self.message_request = CumulativeCounts::of(usage);
                     }
                 }
                 if output <= self.message_output {
@@ -1109,8 +1022,8 @@ impl Translator {
         // (or omits them, interrupted) must not make the total go backwards.
         let streamed =
             std::mem::take(&mut self.turn_output) + std::mem::take(&mut self.message_output);
-        let (input, cached, cache_write, reported_output) = match self.flavor {
-            Flavor::Claude => (
+        let (input, cached, cache_write, reported_output) = match self.dialect.usage_accounting {
+            UsageAccounting::Additive => (
                 num(usage, "input_tokens")
                     + num(usage, "cache_read_input_tokens")
                     + num(usage, "cache_creation_input_tokens"),
@@ -1118,15 +1031,14 @@ impl Translator {
                 num(usage, "cache_creation_input_tokens"),
                 num(usage, "output_tokens"),
             ),
-            // `cache_creation_input_tokens` are the misses, not cache writes: the transcript
-            // says `prompt_cache_write_tokens: 0` for the same requests.
-            Flavor::Codebuddy => {
-                let turn = self.codebuddy_turn(usage);
+            // `cache_creation_input_tokens` are the misses, not cache writes.
+            UsageAccounting::InclusiveCumulative => {
+                let turn = self.cumulative_turn(usage);
                 (turn.input, turn.cached, 0, turn.output)
             }
-            Flavor::Qoder | Flavor::QoderCn => {
-                self.note_qoder_ratio(usage, false);
-                let (input, cached, cache_write) = qoder_input_tokens(usage);
+            UsageAccounting::AdaptiveRatio => {
+                self.note_usage_ratio(usage, false);
+                let (input, cached, cache_write) = adaptive_input_tokens(usage);
                 (input, cached, cache_write, num(usage, "output_tokens"))
             }
         };
@@ -1267,11 +1179,15 @@ pub fn permission_request(request_id: &str, request: &Value) -> PermissionReques
     }
 }
 
-/// The answer to `can_use_tool`. CodeBuddy reads `allowed` and `reason` instead of
-/// `behavior` and `message` (2.174): without them it takes every answer for a denial.
-pub fn permission_response(decision: PermissionDecision, request: &Value, flavor: Flavor) -> Value {
-    let mut answer = claude_permission_response(decision, request);
-    if flavor == Flavor::Codebuddy {
+/// The answer to `can_use_tool`. When `dialect.include_allowed_bool_in_permission_response`
+/// is set, also includes `allowed` / `reason` beside `behavior` / `message`.
+pub fn permission_response(
+    decision: PermissionDecision,
+    request: &Value,
+    dialect: StreamJsonDialect,
+) -> Value {
+    let mut answer = standard_permission_response(decision, request);
+    if dialect.include_allowed_bool_in_permission_response {
         answer["allowed"] = json!(answer["behavior"] == "allow");
         if let Some(message) = answer.get("message").cloned() {
             answer["reason"] = message;
@@ -1280,7 +1196,7 @@ pub fn permission_response(decision: PermissionDecision, request: &Value, flavor
     answer
 }
 
-fn claude_permission_response(decision: PermissionDecision, request: &Value) -> Value {
+fn standard_permission_response(decision: PermissionDecision, request: &Value) -> Value {
     let input = request.get("input").cloned().unwrap_or(json!({}));
     match decision {
         PermissionDecision::Allow => json!({ "behavior": "allow", "updatedInput": input }),
@@ -1489,152 +1405,6 @@ pub fn context_parts_for_window(answer: &Value, context_size: u64) -> Option<Vec
     (!qoder.is_empty()).then_some(qoder)
 }
 
-fn qoder_expiry(account: &Value) -> Option<DateTime<Utc>> {
-    let raw = account
-        .get("expiresAt")
-        .or_else(|| account.get("expires_at"))?;
-    match raw {
-        Value::String(s) => s.parse().ok(),
-        v => {
-            let n = v.as_i64()?;
-            if n <= 0 {
-                None
-            } else if n > 1_000_000_000_000 {
-                DateTime::from_timestamp_millis(n)
-            } else {
-                DateTime::from_timestamp(n, 0)
-            }
-        }
-    }
-}
-
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
-fn qoder_quota_window(
-    name: &str,
-    q: &Value,
-    resets_at: Option<DateTime<Utc>>,
-) -> Option<RateWindow> {
-    if !q.is_object() {
-        return None;
-    }
-    if q.get("available").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    let total = q
-        .get("total")
-        .or_else(|| q.get("cap"))
-        .and_then(Value::as_f64);
-    let used = q.get("used").and_then(Value::as_f64);
-    let remaining = q
-        .get("remaining")
-        .and_then(Value::as_f64)
-        .or_else(|| Some((total? - used?).max(0.0)));
-    if total.is_some_and(|t| t <= 0.0) && remaining.is_none_or(|r| r <= 0.0) {
-        return None;
-    }
-    let used_percent = q
-        .get("percentage")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            let t = total.filter(|&t| t > 0.0)?;
-            let u = used.or_else(|| remaining.map(|r| (t - r).max(0.0)))?;
-            Some(u / t * 100.0)
-        })?
-        .clamp(0.0, 100.0);
-    Some(RateWindow {
-        name: name.into(),
-        used_percent,
-        window_seconds: None,
-        resets_at,
-        remaining: remaining.map(round2),
-        total: total.map(round2),
-    })
-}
-
-/// Subscription expiration timestamp from a Qoder `get_usage_info` answer, if present.
-pub fn qoder_subscription_until(answer: &Value) -> Option<DateTime<Utc>> {
-    let account = answer
-        .get("usage")
-        .or_else(|| answer.get("accountUsage"))
-        .filter(|v| v.is_object())?;
-    qoder_expiry(account)
-}
-
-/// Quota limits from Qoder CLI's `get_usage_info` control response (`{ usage: { ... } }`).
-pub fn qoder_usage_limits(answer: &Value) -> Option<RateLimits> {
-    let account = answer
-        .get("usage")
-        .or_else(|| answer.get("accountUsage"))
-        .filter(|v| v.is_object())?;
-    let resets_at = qoder_expiry(account);
-    let mut windows = Vec::new();
-    for (key, label) in [
-        ("userQuota", "套餐额度"),
-        ("addOnQuota", "加油包额度"),
-        ("orgResourcePackage", "组织额度"),
-    ] {
-        if let Some(q) = account.get(key)
-            && let Some(w) = qoder_quota_window(label, q, resets_at)
-        {
-            windows.push(w);
-        }
-    }
-    if windows.is_empty()
-        && let Some(pct) = account
-            .get("totalUsagePercentage")
-            .and_then(Value::as_f64)
-            .filter(|p| p.is_finite())
-    {
-        windows.push(RateWindow {
-            name: "总额度".into(),
-            used_percent: pct.clamp(0.0, 100.0),
-            window_seconds: None,
-            resets_at,
-            remaining: None,
-            total: None,
-        });
-    }
-    let exceeded = account.get("isQuotaExceeded").and_then(Value::as_bool) == Some(true)
-        || (!windows.is_empty() && windows.iter().all(|w| w.used_percent >= 100.0));
-    let total_remaining: f64 = windows.iter().filter_map(|w| w.remaining).sum();
-    let has_credit_pools = windows.iter().any(|w| w.remaining.is_some());
-    let credits = has_credit_pools.then(|| Credits {
-        has_credits: true,
-        unlimited: false,
-        balance: Some(format!("{:.2}", round2(total_remaining))),
-    });
-    let plan = account
-        .get("userType")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if windows.is_empty() && plan.is_none() {
-        return None;
-    }
-    let by_limit = if windows.is_empty() {
-        Vec::new()
-    } else {
-        vec![LimitGroup {
-            id: "all".into(),
-            name: None,
-            model: None,
-            windows: windows.clone(),
-            reached: exceeded,
-        }]
-    };
-    Some(RateLimits {
-        windows,
-        credits,
-        plan,
-        reached: exceeded.then(|| "quota_exceeded".to_owned()),
-        by_limit,
-        reset_credits: None,
-    })
-}
-
 /// A full read (`get_usage`): the plan, the five-hour and weekly windows, the per-model weekly
 /// limits and extra usage. `None` when the account has no plan limits (an API key).
 pub fn usage_limits(usage: &Value) -> Option<RateLimits> {
@@ -1740,18 +1510,30 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn codebuddy_site_selects_its_own_proxy_probe_host() {
-        for (region, host) in [
-            ("internal", "www.workbuddy.cn"),
-            ("external", "www.codebuddy.ai"),
-        ] {
-            let env = vec![
-                ("ANTHROPIC_BASE_URL".into(), String::new()),
-                ("CODEBUDDY_INTERNET_ENVIRONMENT".into(), region.into()),
-            ];
-            assert_eq!(Flavor::Codebuddy.api_host(&env), host);
-            assert_eq!(Flavor::Claude.api_host(&env), "api.anthropic.com");
+    fn standard_dialect() -> StreamJsonDialect {
+        StreamJsonDialect::default()
+    }
+
+    fn non_strict_cumulative_dialect() -> StreamJsonDialect {
+        StreamJsonDialect {
+            strict_mcp_config: false,
+            permission_prompt_tool_stdio: false,
+            replay_user_messages: false,
+            effort_control: EffortControl::SetConfigReasoningEffort,
+            include_allowed_bool_in_permission_response: true,
+            usage_accounting: UsageAccounting::InclusiveCumulative,
+            ..StreamJsonDialect::default()
+        }
+    }
+
+    fn adaptive_ratio_dialect() -> StreamJsonDialect {
+        StreamJsonDialect {
+            pass_verbose: false,
+            effort_flag: "--reasoning-effort",
+            snake_case_permission_mode: true,
+            effort_control: EffortControl::ApplyFlagSettingsModelReasoningEffort,
+            usage_accounting: UsageAccounting::AdaptiveRatio,
+            ..StreamJsonDialect::default()
         }
     }
 
@@ -1768,14 +1550,12 @@ mod tests {
                 args: vec!["mcp".into()],
                 env: BTreeMap::from([("TOKEN".into(), "t".into())]),
             }],
-            // A config directory with nothing in it: the test does not read the machine's
-            // own MCP configuration.
-            env: vec![("CLAUDE_CONFIG_DIR".into(), "/nonexistent/claude".into())],
+            env: Vec::new(),
             instructions: Some("You are w1.".into()),
             setting_sources: DEFAULT_SETTING_SOURCES.into(),
             allow_hooks: false,
         };
-        let new = args(&launch, &Start::New("s1".into()), Flavor::Claude);
+        let new = args(&launch, &Start::New("s1".into()), standard_dialect(), None);
         let after = |flag: &str| {
             let i = new.iter().position(|a| a == flag).expect(flag);
             new[i + 1].clone()
@@ -1791,12 +1571,8 @@ mod tests {
         let mcp: Value = serde_json::from_str(&after("--mcp-config")).unwrap();
         assert_eq!(mcp["mcpServers"]["crossagents"]["env"]["TOKEN"], "t");
 
-        // No servers of the hub's and none in the config directory the test names.
-        let bare = Launch {
-            env: vec![("CLAUDE_CONFIG_DIR".into(), "/nonexistent/claude".into())],
-            ..Launch::default()
-        };
-        let resumed = args(&bare, &Start::Resume("s1".into()), Flavor::Claude);
+        let bare = Launch::default();
+        let resumed = args(&bare, &Start::Resume("s1".into()), standard_dialect(), None);
         assert!(resumed.windows(2).any(|w| w == ["--resume", "s1"]));
         assert!(!resumed.contains(&"--mcp-config".to_owned()));
         assert!(!resumed.contains(&"--dangerously-skip-permissions".to_owned()));
@@ -1808,7 +1584,8 @@ mod tests {
                 id: "s2".into(),
                 at: Some("m9".into()),
             },
-            Flavor::Claude,
+            standard_dialect(),
+            None,
         );
         for pair in [
             ["--resume", "s1"],
@@ -1820,18 +1597,22 @@ mod tests {
         assert!(fork.contains(&"--fork-session".to_owned()));
     }
 
-    /// Hooks are off unless the agent allows them: the default launch switches them off
+    /// Hooks are off unless the launch allows them: the default launch switches them off
     /// through `--settings`, and a launch that allows them passes no such settings.
     #[test]
     fn hooks_are_disabled_unless_the_launch_allows_them() {
-        for flavor in [Flavor::Claude, Flavor::Codebuddy, Flavor::Qoder] {
-            let off = args(&Launch::default(), &Start::New("s1".into()), flavor);
+        for dialect in [
+            standard_dialect(),
+            non_strict_cumulative_dialect(),
+            adaptive_ratio_dialect(),
+        ] {
+            let off = args(&Launch::default(), &Start::New("s1".into()), dialect, None);
             let i = off
                 .iter()
                 .position(|a| a == "--settings")
-                .unwrap_or_else(|| panic!("no --settings for {flavor:?}: {off:?}"));
+                .unwrap_or_else(|| panic!("no --settings for {dialect:?}: {off:?}"));
             let settings: Value = serde_json::from_str(&off[i + 1]).unwrap();
-            assert_eq!(settings, json!({ "disableAllHooks": true }), "{flavor:?}");
+            assert_eq!(settings, json!({ "disableAllHooks": true }), "{dialect:?}");
 
             let on = args(
                 &Launch {
@@ -1839,18 +1620,20 @@ mod tests {
                     ..Launch::default()
                 },
                 &Start::New("s1".into()),
-                flavor,
+                dialect,
+                None,
             );
-            assert!(!on.contains(&"--settings".to_owned()), "{flavor:?}: {on:?}");
+            assert!(!on.contains(&"--settings".to_owned()), "{dialect:?}: {on:?}");
         }
     }
 
     #[test]
-    fn codebuddy_gets_the_protocol_without_claude_only_flags() {
+    fn non_strict_dialect_omits_strict_and_prompt_tool_flags() {
         let args = args(
             &Launch::default(),
             &Start::New("s1".into()),
-            Flavor::Codebuddy,
+            non_strict_cumulative_dialect(),
+            None,
         );
         assert!(!args.contains(&"--permission-prompt-tool".to_owned()));
         for flag in [
@@ -1862,8 +1645,6 @@ mod tests {
         ] {
             assert!(args.contains(&flag.to_owned()), "{flag}");
         }
-        // CodeBuddy loads its own `mcp.json`; strict mode would hide it, and passing it in
-        // `--mcp-config` as well would start those servers twice.
         assert!(!args.contains(&"--strict-mcp-config".to_owned()));
     }
 
@@ -1967,32 +1748,36 @@ mod tests {
     }
 
     #[test]
-    fn effort_changes_use_each_cli_s_own_request() {
+    fn effort_changes_use_each_control_variant() {
         assert_eq!(
-            set_effort(Flavor::Claude, "high"),
+            set_effort(EffortControl::ApplyFlagSettingsEffortLevel, "high"),
             json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "high" } })
         );
         assert_eq!(
-            set_effort(Flavor::Codebuddy, "minimal"),
+            set_effort(EffortControl::SetConfigReasoningEffort, "minimal"),
             json!({ "subtype": "set_config", "config": { "reasoningEffort": "minimal" } })
         );
         assert_eq!(
-            set_effort(Flavor::Qoder, "xhigh"),
+            set_effort(EffortControl::ApplyFlagSettingsModelReasoningEffort, "xhigh"),
             json!({ "subtype": "apply_flag_settings", "settings": { "model": { "reasoningEffort": "xhigh" } } })
         );
     }
 
     #[test]
-    fn qoder_launch_args_env_withholding_and_api_host() {
+    fn adaptive_ratio_dialect_launch_args_and_context_window_recovery() {
         let launch = Launch {
             model: Some("ultimate".into()),
             effort: Some("high".into()),
             permission_mode: Some("acceptEdits".into()),
             setting_sources: DEFAULT_SETTING_SOURCES.into(),
-            env: vec![("QODER_CONFIG_DIR".into(), "/nonexistent/qoder".into())],
             ..Launch::default()
         };
-        let argv = args(&launch, &Start::New("s1".into()), Flavor::Qoder);
+        let argv = args(
+            &launch,
+            &Start::New("s1".into()),
+            adaptive_ratio_dialect(),
+            None,
+        );
         assert!(!argv.contains(&"--verbose".to_owned()), "{argv:?}");
         assert!(argv.contains(&"--strict-mcp-config".to_owned()));
         assert!(argv.contains(&"--replay-user-messages".to_owned()));
@@ -2007,32 +1792,7 @@ mod tests {
                 .any(|w| w == ["--permission-mode", "accept_edits"])
         );
 
-        assert!(Flavor::Qoder.withholds("QODER_CONFIG_DIR"));
-        assert!(Flavor::Qoder.withholds("QODERCLI_SESSION_ID"));
-        assert!(Flavor::Qoder.withholds("QODERCN_RUNTIME"));
-        assert!(!Flavor::Qoder.withholds("qodercn_service_account_key"));
-        assert!(Flavor::QoderCn.withholds("QODERCN_SERVICE_ACCOUNT_KEY"));
-        assert!(!Flavor::Qoder.withholds("QODER_PERSONAL_ACCESS_TOKEN"));
-        assert!(!Flavor::Qoder.withholds("QODER_REGION"));
-        assert!(!Flavor::Qoder.withholds("HTTPS_PROXY"));
-
-        let unset = vec![
-            ("ANTHROPIC_BASE_URL".into(), String::new()),
-            ("QODER_REGION".into(), String::new()),
-        ];
-        assert_eq!(Flavor::Qoder.api_host(&unset), "api.qoder.sh");
-        assert_eq!(
-            Flavor::Qoder.api_host(&[
-                ("ANTHROPIC_BASE_URL".into(), String::new()),
-                ("QODER_REGION".into(), "cn".into()),
-            ]),
-            "gateway.qoder.com.cn"
-        );
-    }
-
-    #[test]
-    fn qoder_recovers_context_window_from_ratio_and_parses_breakdown_and_quota() {
-        let mut t = Translator::new(Flavor::Qoder);
+        let mut t = Translator::new(adaptive_ratio_dialect());
         // Step 1: 10,000 input at 5% of a 200k window.
         t.translate(&stream(json!({
             "type": "message_start",
@@ -2056,8 +1816,6 @@ mod tests {
             "type": "message_delta",
             "usage": { "input_tokens": 16_000, "cache_read_input_tokens": 10_000, "output_tokens": 100, "context_usage_ratio": 0.08 }
         })));
-        // Result sums both steps (26k input) and hardcodes `contextWindow: 0`.
-        // Context size must still recover 200k (16k / 0.08), not 26k / 0.08.
         let (_, end) = t.turn_end(
             &json!({
                 "type": "result",
@@ -2088,7 +1846,6 @@ mod tests {
             (26_000, 16_000, 300)
         );
 
-        // Qoder `get_context_usage` returns percentages; convert using recovered window.
         let ctx_answer = json!({
             "model": "auto",
             "contextWindow": { "usedPercentage": 8.0 },
@@ -2109,68 +1866,16 @@ mod tests {
         assert_eq!(parts[4].id, "autocompact_buffer");
         assert_eq!(parts[4].kind, "buffer");
         assert_eq!(parts[4].tokens, 40_000);
+    }
 
-        // Qoder `get_usage_info` returns `{ usage: { ... }, session: { ... } }`.
-        let quota = qoder_usage_limits(&json!({
-            "usage": {
-                "userId": "u1",
-                "userType": "pro",
-                "totalUsagePercentage": 42.5,
-                "expiresAt": 1793084400,
-                "isQuotaExceeded": false,
-                "usageType": "credits",
-                "userQuota": { "total": 2000, "used": 850, "remaining": 1150, "percentage": 42.5, "unit": "credits" },
-                "addOnQuota": { "total": 500, "used": 100, "remaining": 400, "percentage": 20.0, "unit": "credits" }
-            },
-            "session": { "total_credits": 1.5, "model_usage": {} }
-        }))
-        .unwrap();
-        assert_eq!(quota.plan.as_deref(), Some("pro"));
-        assert_eq!(quota.windows.len(), 2);
-        assert_eq!(quota.windows[0].used_percent, 42.5);
-        assert_eq!(quota.windows[0].remaining, Some(1150.0));
-        assert_eq!(quota.windows[0].total, Some(2000.0));
-        assert!(quota.windows[0].resets_at.is_some());
+    #[test]
+    fn base_url_host_extracts_gateway_host() {
         assert_eq!(
-            quota.credits.as_ref().and_then(|c| c.balance.as_deref()),
-            Some("1550.00")
+            base_url_host(&[("ANTHROPIC_BASE_URL".into(), String::new())]),
+            None
         );
-        assert!(quota.reached.is_none());
-    }
-
-    #[test]
-    fn codebuddy_withholds_an_enclosing_session_but_keeps_sign_in() {
-        for key in [
-            "CODEBUDDY_MCP_CONFIG",
-            "CODEBUDDY_SESSION_ID",
-            "CODEBUDDY_HOST",
-            "CODEBUDDY_SERVICE_PROXY_URL",
-            "codebuddy_force_lite_wb_bundle",
-        ] {
-            assert!(Flavor::Codebuddy.withholds(key), "{key}");
-        }
-        for key in [
-            "CODEBUDDY_API_KEY",
-            "CODEBUDDY_INTERNET_ENVIRONMENT",
-            "HTTPS_PROXY",
-        ] {
-            assert!(!Flavor::Codebuddy.withholds(key), "{key}");
-        }
-        assert!(!Flavor::Claude.withholds("CODEBUDDY_MCP_CONFIG"));
-    }
-
-    #[test]
-    fn the_api_host_follows_the_gateway_an_agent_points_the_cli_at() {
-        // An empty value keeps the process environment out of these: it means "unset".
-        let unset = vec![
-            ("ANTHROPIC_BASE_URL".to_owned(), String::new()),
-            ("CODEBUDDY_INTERNET_ENVIRONMENT".to_owned(), String::new()),
-        ];
-        assert_eq!(Flavor::Claude.api_host(&unset), "api.anthropic.com");
-        assert_eq!(Flavor::Codebuddy.api_host(&unset), "www.codebuddy.ai");
-
         let gateway = |url: &str| {
-            Flavor::Claude.api_host(&[("ANTHROPIC_BASE_URL".to_owned(), url.to_owned())])
+            base_url_host(&[("ANTHROPIC_BASE_URL".to_owned(), url.to_owned())]).unwrap()
         };
         assert_eq!(
             gateway("https://api.deepseek.com/anthropic"),
@@ -2400,7 +2105,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
 
-        let mut t = Translator::new(Flavor::Codebuddy);
+        let mut t = Translator::new(non_strict_cumulative_dialect());
         // Turn 1: a Read and the answer.
         t.translate(&start("01a1c98a17a1"));
         let (used, _) = usage(&t.translate(&delta(25_230, 22_286, 2_944, 73)));
@@ -2447,7 +2152,7 @@ mod tests {
 
         // A new process on `--resume`: its first total carries every earlier turn (one more
         // turn ran in between), so the turn is what its requests streamed.
-        let mut t = Translator::new(Flavor::Codebuddy);
+        let mut t = Translator::new(non_strict_cumulative_dialect());
         t.translate(&start("01a1c98d24ff"));
         t.translate(&delta(25_527, 0, 25_344, 3));
         let (_, tokens) = usage(
@@ -2657,33 +2362,31 @@ mod tests {
             (asked.id.as_str(), asked.kind.as_str(), asked.title.as_str()),
             ("t1", "command", "Remove-Item x")
         );
-        let allow = permission_response(PermissionDecision::Allow, &request, Flavor::Claude);
+        let std_dialect = standard_dialect();
+        let compat_dialect = non_strict_cumulative_dialect();
+        let allow = permission_response(PermissionDecision::Allow, &request, std_dialect);
         assert_eq!(allow["updatedInput"]["command"], "Remove-Item x");
         assert!(allow.get("updatedPermissions").is_none());
         assert!(
-            permission_response(
-                PermissionDecision::AllowForSession,
-                &request,
-                Flavor::Claude
-            )["updatedPermissions"]
+            permission_response(PermissionDecision::AllowForSession, &request, std_dialect)
+                ["updatedPermissions"]
                 .is_array()
         );
         assert_eq!(
-            permission_response(PermissionDecision::Deny, &request, Flavor::Claude)["behavior"],
+            permission_response(PermissionDecision::Deny, &request, std_dialect)["behavior"],
             "deny"
         );
         assert_eq!(
-            permission_response(PermissionDecision::Cancel, &request, Flavor::Claude)["interrupt"],
+            permission_response(PermissionDecision::Cancel, &request, std_dialect)["interrupt"],
             true
         );
-        // CodeBuddy reads `allowed` / `reason`; Claude Code's own fields stay.
-        let allow = permission_response(PermissionDecision::Allow, &request, Flavor::Codebuddy);
+        let allow = permission_response(PermissionDecision::Allow, &request, compat_dialect);
         assert_eq!(
             (allow["allowed"].clone(), allow["behavior"].clone()),
             (json!(true), json!("allow"))
         );
         assert_eq!(allow["updatedInput"]["command"], "Remove-Item x");
-        let deny = permission_response(PermissionDecision::Deny, &request, Flavor::Codebuddy);
+        let deny = permission_response(PermissionDecision::Deny, &request, compat_dialect);
         assert_eq!(deny["allowed"], false);
         assert!(
             deny["reason"]
@@ -2692,7 +2395,7 @@ mod tests {
                 .contains("Declined by CrossAgents")
         );
         assert!(
-            permission_response(PermissionDecision::Allow, &request, Flavor::Claude)
+            permission_response(PermissionDecision::Allow, &request, std_dialect)
                 .get("allowed")
                 .is_none()
         );

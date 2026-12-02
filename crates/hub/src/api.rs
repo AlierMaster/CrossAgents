@@ -105,6 +105,8 @@ pub struct AppState {
     /// Looks for the CLIs again and asks their versions, in the background; one probe per
     /// plugin at a time.
     pub refresher: Arc<crate::refresh::Refresher>,
+    /// Snapshot & approval gate for external plugin directories (`<home>/plugins/`).
+    pub plugin_trust: Arc<crate::plugin_trust::PluginTrust>,
     /// What each CLI version did when it ran (`<home>/cli-runs.json`).
     pub cli_runs: Arc<crate::cli_runs::CliRuns>,
     /// One short session per plugin on request, to see whether its CLI still talks.
@@ -226,6 +228,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/plugins/{name}/install", post(install_plugin))
         .route("/v1/plugins/{name}/upgrade", post(upgrade_plugin))
         .route("/v1/plugins/{name}/self-check", post(self_check_plugin))
+        .route("/v1/plugins/{name}/approve", post(approve_plugin))
+        .route("/v1/plugins/{name}/revoke", post(revoke_plugin))
+        .route("/v1/plugins/{name}/auto-trust", post(set_plugin_auto_trust))
         .route("/v1/usage", get(usage))
         .route("/v1/usage/series", get(usage_series))
         .route("/v1/accounts", get(list_accounts).post(create_account))
@@ -696,6 +701,22 @@ struct ListAgentsQuery {
     run: Option<String>,
 }
 
+async fn agent_target_os(state: &AppState, agent: &Agent) -> crossagents_core::DeviceOs {
+    if let Some(node) = agent
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
+    {
+        if let Some(info) = state.remote_nodes.resolve_online(node).await {
+            return crossagents_core::DeviceOs::parse_reported(&info.os)
+                .unwrap_or(crossagents_core::DeviceOs::Other);
+        }
+        return crossagents_core::DeviceOs::Other;
+    }
+    crossagents_core::DeviceOs::current()
+}
+
 async fn list_agents(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListAgentsQuery>,
@@ -720,11 +741,18 @@ async fn list_agents(
             agent,
             policy.as_ref(),
         ));
+        let target_os = agent_target_os(&state, agent).await;
+        let effective =
+            crossagents_orchestrator::approval::effective_permission(agent, policy.as_ref());
+        let constraint = state
+            .runtime
+            .permission_constraint_for_os(&agent.plugin, target_os, effective);
         unusable.push(
-            crossagents_orchestrator::approval::unusable_for(
+            crossagents_orchestrator::approval::unusable_for_with_constraint(
                 state.store().as_ref(),
                 agent,
                 policy.as_ref(),
+                constraint,
             )
             .await?,
         );
@@ -818,10 +846,21 @@ async fn session_candidates(
     };
     let mut sessions = Vec::new();
     for candidate in candidates {
-        let unusable = crossagents_orchestrator::approval::unusable_for(
+        let target_os = agent_target_os(&state, &candidate.agent).await;
+        let effective = crossagents_orchestrator::approval::effective_permission(
+            &candidate.agent,
+            policy.as_ref(),
+        );
+        let constraint = state.runtime.permission_constraint_for_os(
+            &candidate.agent.plugin,
+            target_os,
+            effective,
+        );
+        let unusable = crossagents_orchestrator::approval::unusable_for_with_constraint(
             state.store().as_ref(),
             &candidate.agent,
             policy.as_ref(),
+            constraint,
         )
         .await?;
         sessions.push(crossagents_api_types::SessionCandidate {
@@ -919,15 +958,25 @@ async fn create_agent(
         ),
         None => None,
     };
-    let target_is_windows = remote_node
+    let target_os = remote_node
         .as_ref()
-        .map(|n| n.os.eq_ignore_ascii_case("windows"))
-        .unwrap_or(cfg!(windows));
-    if target_is_windows
-        && req.plugin == "cursor"
-        && req.config.get("permission").and_then(|v| v.as_str()) == Some("guard")
+        .map(|n| {
+            crossagents_core::DeviceOs::parse_reported(&n.os)
+                .unwrap_or(crossagents_core::DeviceOs::Other)
+        })
+        .unwrap_or_else(crossagents_core::DeviceOs::current);
+    let requested_permission = req
+        .config
+        .get("permission")
+        .and_then(|v| serde_json::from_value::<crossagents_core::PermissionPolicy>(v.clone()).ok());
+    if requested_permission == Some(crossagents_core::PermissionPolicy::Guard)
+        && let Some(reason) = state
+            .runtime
+            .plugins()
+            .config(&req.plugin)
+            .and_then(|c| c.bypass_only_reason_for(target_os).map(str::to_owned))
     {
-        return Err(AppError::bad_request(CURSOR_WINDOWS_GUARD_ERROR));
+        return Err(AppError::bad_request(reason));
     }
     let chats_dir = state.home.join("chats");
     let name_dir: Option<PathBuf> = {
@@ -1015,6 +1064,20 @@ async fn create_agent(
     }
     if let Some(driver) = &req.driver {
         driver.parse::<DriverKind>()?;
+        if remote_node.is_none() && !state.runtime.plugins().has_driver(driver) {
+            let known: Vec<String> = state
+                .runtime
+                .plugins()
+                .driver_kinds()
+                .into_iter()
+                .map(|k| k.as_str().to_owned())
+                .collect();
+            return Err(CoreError::Unsupported(format!(
+                "driver {driver:?} (registered: {})",
+                known.join(", ")
+            ))
+            .into());
+        }
     }
     let mut profile = req.profile.normalized()?;
     crate::avatars::assign_new(&state.home, state.store(), &mut profile).await?;
@@ -1202,8 +1265,6 @@ async fn update_profile(
     Ok(Json(agent))
 }
 
-const CURSOR_WINDOWS_GUARD_ERROR: &str = "Cursor cannot ask before each action on Windows; set this agent's permission to 自动执行 (bypass)";
-
 /// `POST /v1/agents/{key}/settings`: which of Claude Code's settings the agent loads, and
 /// whether their hooks may run (docs/tasks/DOGFOOD.md §6, SELF.md §B5). The CLI reads both
 /// only at launch, so an idle session is stopped and resumes with them on the next message; a
@@ -1238,11 +1299,16 @@ async fn agent_settings(
         }
     }
     if let Some(permission) = req.permission {
-        if cfg!(windows)
-            && agent.plugin == "cursor"
-            && permission == Some(crossagents_core::PermissionPolicy::Guard)
-        {
-            return Err(AppError::bad_request(CURSOR_WINDOWS_GUARD_ERROR));
+        if permission == Some(crossagents_core::PermissionPolicy::Guard) {
+            let target_os = agent_target_os(&state, &agent).await;
+            if let Some(reason) = state
+                .runtime
+                .plugins()
+                .config(&agent.plugin)
+                .and_then(|c| c.bypass_only_reason_for(target_os).map(str::to_owned))
+            {
+                return Err(AppError::bad_request(reason));
+            }
         }
         match permission {
             Some(p) => {
@@ -2147,9 +2213,9 @@ async fn store_uploads(
         .runtime
         .plugins()
         .driver(&agent.plugin, agent.driver.as_deref())
-        .map(|resolved| resolved.driver.kind().as_str())
-        .unwrap_or("unknown");
-    crate::attachments::check_support(&uploads, support, &agent.name, driver).map_err(
+        .map(|resolved| resolved.driver.kind().as_str().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    crate::attachments::check_support(&uploads, support, &agent.name, &driver).map_err(
         |refused| AppError::bad_request(refused.0).with_reason(QueuedReason::AttachmentRefused),
     )?;
     crate::attachments::store(&state.home, agent.id, uploads).map_err(|refused| {
@@ -2331,15 +2397,54 @@ async fn list_plugins(
         .map(str::trim)
         .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
     {
-        let plugins = state.remote_nodes.remote_plugins(node).await?;
+        let plugins = state
+            .remote_nodes
+            .remote_plugins_with(node, Some(state.runtime.plugins()))
+            .await?;
         return Ok(Json(ListPluginsResponse { plugins }));
     }
     let registry = state.runtime.plugins();
     let mut plugins = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for d in registry.defaults() {
+        seen.insert(d.name().to_owned());
         plugins.push(plugin_info(&state, d.as_ref()).await);
     }
+    for (name, cfg, trust) in state.plugin_trust.pending_only() {
+        if !seen.contains(&name) {
+            plugins.push(pending_plugin_info(&name, &cfg, trust));
+        }
+    }
     Ok(Json(ListPluginsResponse { plugins }))
+}
+
+fn pending_plugin_info(
+    name: &str,
+    config: &crossagents_plugins::PluginConfig,
+    trust: crossagents_api_types::PluginTrustInfo,
+) -> PluginInfo {
+    PluginInfo {
+        name: name.to_owned(),
+        models: Vec::new(),
+        all_models: Vec::new(),
+        shown: None,
+        models_pinned: !config.models.is_empty(),
+        driver: config.default_driver(),
+        capabilities: crossagents_core::Capabilities::default(),
+        efforts: Vec::new(),
+        efforts_by_model: Default::default(),
+        cli: None,
+        display_name: config.display_name.clone(),
+        icon: config.icon.clone(),
+        region: config.region,
+        default_model_family: config.default_model_family.clone(),
+        reasoning_mode: config.reasoning_mode,
+        bypass_only_reason: config
+            .bypass_only_reason_for(crossagents_core::DeviceOs::current())
+            .map(str::to_owned),
+        settings_control: config.settings_control.clone(),
+        trust: Some(trust),
+    }
 }
 
 async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> PluginInfo {
@@ -2358,6 +2463,7 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         .and_then(|status| status.located.as_ref())
         .and_then(|located| located.version.clone());
     let config = registry.config(name);
+    let config = config.as_ref();
     // A CLI older than the description's minimum is not registered: no models are offered
     // for it, and the row says why (docs/research/multica.md §2.9).
     let below_minimum = config.is_some_and(|config| config.too_old(found.as_deref()));
@@ -2379,48 +2485,55 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         .zip(found.as_deref())
         .map(|(located, version)| {
             let verified = config.is_some_and(|config| {
-                !config.verified.is_empty() && !config.unverified(Some(version))
+                !config.verified.is_empty() && !config.is_unverified(Some(version))
             });
             state
                 .cli_runs
                 .standing(name, &located.path.display().to_string(), version, verified)
         });
     let self_checking = state.self_check.running(name).await;
-    let cli = status.map(|status| CliInfo {
-        installed: status.located.is_some(),
-        probing: status.probing,
-        path: status
-            .located
-            .as_ref()
-            .map(|located| located.path.display().to_string()),
-        source: status
-            .located
-            .as_ref()
-            .map(|located| located.source.as_str().to_owned()),
-        version: found.clone(),
-        install_hint: status.install_hint,
-        docs: status.docs,
-        installed_via: status.installed_via,
-        install_command: status.install_command,
-        upgrade_command: status.upgrade_command,
-        can_upgrade: status.can_upgrade,
-        installing,
-        described_by: status.described_by,
-        min_version: config.and_then(|config| config.min_version.clone()),
-        below_minimum,
-        verified: config
-            .map(|config| config.verified.clone())
-            .filter(|series| !series.is_empty()),
-        unverified: config.is_some_and(|config| {
-            (name == "qoder-cn" && config.verified.is_empty() && found.is_some())
-                || config.unverified(found.as_deref())
-        }),
-        version_status: standing.as_ref().map(|s| s.status.to_owned()),
-        last_ok_at: standing.as_ref().and_then(|s| s.last_ok_at),
-        last_protocol_fail_at: standing.as_ref().and_then(|s| s.last_protocol_fail_at),
-        protocol_fail_message: standing.as_ref().and_then(|s| s.fail_message.clone()),
-        last_good_version: standing.and_then(|s| s.last_good_version),
-        self_checking,
+    let cli = status.map(|status| {
+        let deprecation_notice = config.and_then(|config| {
+            status
+                .installed_via
+                .as_deref()
+                .and_then(|via| config.install.deprecated_via.get(via))
+                .cloned()
+        });
+        CliInfo {
+            installed: status.located.is_some(),
+            probing: status.probing,
+            path: status
+                .located
+                .as_ref()
+                .map(|located| located.path.display().to_string()),
+            source: status
+                .located
+                .as_ref()
+                .map(|located| located.source.as_str().to_owned()),
+            version: found.clone(),
+            install_hint: status.install_hint,
+            docs: status.docs,
+            installed_via: status.installed_via,
+            install_command: status.install_command,
+            upgrade_command: status.upgrade_command,
+            can_upgrade: status.can_upgrade,
+            installing,
+            described_by: status.described_by,
+            min_version: config.and_then(|config| config.min_version.clone()),
+            below_minimum,
+            verified: config
+                .map(|config| config.verified.clone())
+                .filter(|series| !series.is_empty()),
+            unverified: config.is_some_and(|config| config.is_unverified(found.as_deref())),
+            version_status: standing.as_ref().map(|s| s.status.to_owned()),
+            last_ok_at: standing.as_ref().and_then(|s| s.last_ok_at),
+            last_protocol_fail_at: standing.as_ref().and_then(|s| s.last_protocol_fail_at),
+            protocol_fail_message: standing.as_ref().and_then(|s| s.fail_message.clone()),
+            last_good_version: standing.and_then(|s| s.last_good_version),
+            self_checking,
+            deprecation_notice,
+        }
     });
     PluginInfo {
         name: name.to_owned(),
@@ -2431,30 +2544,37 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         driver: d.kind(),
         capabilities: d.capabilities(),
         // The ACP driver does not pass an effort on, so none is offered there.
-        efforts: match d.kind() {
-            DriverKind::AcpGeneric => Vec::new(),
-            _ => registry
-                .config(name)
-                .map(|c| c.efforts.clone())
-                .unwrap_or_default(),
+        efforts: if d.kind().is_acp() {
+            Vec::new()
+        } else {
+            config.map(|c| c.efforts.clone()).unwrap_or_default()
         },
         // What the CLI or account reports each model takes (`with-cli`, `agy`, Codex
         // `models_cache.json`, Claude `initialize`, CodeBuddy `local_storage`): the profile's
         // list above is then only the fallback for models it did not name.
-        efforts_by_model: match d.kind() {
-            DriverKind::AcpGeneric => Default::default(),
-            _ => {
-                let mut by_model: std::collections::BTreeMap<String, Vec<String>> = all
-                    .iter()
-                    .filter_map(|model| d.model_efforts(model).map(|levels| (model.clone(), levels)))
-                    .collect();
-                for (model, levels) in state.accounts.offered_model_efforts(name).await {
-                    by_model.insert(model, levels);
-                }
-                by_model
+        efforts_by_model: if d.kind().is_acp() {
+            Default::default()
+        } else {
+            let mut by_model: std::collections::BTreeMap<String, Vec<String>> = all
+                .iter()
+                .filter_map(|model| d.model_efforts(model).map(|levels| (model.clone(), levels)))
+                .collect();
+            for (model, levels) in state.accounts.offered_model_efforts(name).await {
+                by_model.insert(model, levels);
             }
+            by_model
         },
         cli,
+        display_name: config.and_then(|c| c.display_name.clone()),
+        icon: config.and_then(|c| c.icon.clone()),
+        region: config.and_then(|c| c.region),
+        default_model_family: config.and_then(|c| c.default_model_family.clone()),
+        reasoning_mode: config.map(|c| c.reasoning_mode).unwrap_or_default(),
+        bypass_only_reason: config
+            .and_then(|c| c.bypass_only_reason_for(crossagents_core::DeviceOs::current()))
+            .map(str::to_owned),
+        settings_control: config.and_then(|c| c.settings_control.clone()),
+        trust: state.plugin_trust.info(name),
     }
 }
 
@@ -2491,6 +2611,20 @@ async fn refresh_plugins(
     Query(query): Query<RefreshPluginsQuery>,
 ) -> ApiResult<StatusCode> {
     let registry = state.runtime.plugins();
+    let (changed, warnings) = {
+        let trust = state.plugin_trust.clone();
+        let registry = registry.clone();
+        let accounts = state.accounts.clone();
+        tokio::task::spawn_blocking(move || trust.apply_reload(&registry, &accounts))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+    };
+    for warning in warnings {
+        tracing::warn!("plugin refresh warning: {warning}");
+    }
+    for name in changed {
+        let _ = state.bus.publish(EventKind::PluginChanged { name }).await;
+    }
     let drivers = match &query.plugin {
         Some(name) => vec![registry.get(name).ok_or_else(|| CoreError::NotFound {
             kind: "plugin",
@@ -2502,6 +2636,171 @@ async fn refresh_plugins(
         state.refresher.start(state.bus.clone(), driver).await;
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+fn require_person_grant(grant: &crate::access::Grant, action: &str) -> Result<(), AppError> {
+    if !grant.is_person() {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            format!("only a person's admin credential may {action}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/plugins/{name}/approve`: approves an exact snapshot fingerprint of an external
+/// plugin directory, hot-reloads the plugin registry and external account providers, and
+/// returns the updated [`PluginInfo`].
+async fn approve_plugin(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Path(name): Path<String>,
+    Json(req): Json<crossagents_api_types::ApprovePluginRequest>,
+) -> ApiResult<Json<PluginInfo>> {
+    require_person_grant(&grant, "approve an external plugin")?;
+    let trust = state.plugin_trust.clone();
+    let registry = state.runtime.plugins().clone();
+    let accounts = state.accounts.clone();
+    let name_for_task = name.clone();
+    let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let info = trust.approve(&name_for_task, &req.fingerprint)?;
+        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        Ok::<_, CoreError>((info, changed))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))??;
+
+    let mut published = std::collections::HashSet::new();
+    for changed_name in changed {
+        published.insert(changed_name.clone());
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: changed_name })
+            .await;
+    }
+    if published.insert(name.clone()) {
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: name.clone() })
+            .await;
+    }
+    if let Some(driver) = state.runtime.plugins().get(&name) {
+        state.refresher.start(state.bus.clone(), driver.clone()).await;
+        return Ok(Json(plugin_info(&state, driver.as_ref()).await));
+    }
+    let fallback_cfg = state
+        .plugin_trust
+        .pending_only()
+        .into_iter()
+        .find(|(n, _, _)| n == &name)
+        .map(|(_, cfg, _)| cfg)
+        .unwrap_or_default();
+    Ok(Json(pending_plugin_info(&name, &fallback_cfg, trust_info)))
+}
+
+/// `POST /v1/plugins/{name}/revoke`: revokes approval (and auto-trust) for an external
+/// plugin directory and hot-reloads the registry so built-ins are restored immediately.
+async fn revoke_plugin(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<PluginInfo>> {
+    require_person_grant(&grant, "revoke an external plugin")?;
+    let trust = state.plugin_trust.clone();
+    let registry = state.runtime.plugins().clone();
+    let accounts = state.accounts.clone();
+    let name_for_task = name.clone();
+    let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let info = trust.revoke(&name_for_task)?;
+        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        Ok::<_, CoreError>((info, changed))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))??;
+
+    let mut published = std::collections::HashSet::new();
+    for changed_name in changed {
+        published.insert(changed_name.clone());
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: changed_name })
+            .await;
+    }
+    if published.insert(name.clone()) {
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: name.clone() })
+            .await;
+    }
+    if let Some(driver) = state.runtime.plugins().get(&name) {
+        return Ok(Json(plugin_info(&state, driver.as_ref()).await));
+    }
+    if let Some((_, cfg, pending_info)) = state
+        .plugin_trust
+        .pending_only()
+        .into_iter()
+        .find(|(n, _, _)| n == &name)
+    {
+        return Ok(Json(pending_plugin_info(&name, &cfg, pending_info)));
+    }
+    let info = trust_info.unwrap_or(crossagents_api_types::PluginTrustInfo {
+        status: crossagents_api_types::PluginTrustStatus::Pending,
+        fingerprint: None,
+        pending_fingerprint: None,
+        auto_trust: false,
+        overrides_builtin: false,
+        error: None,
+    });
+    Ok(Json(pending_plugin_info(&name, &Default::default(), info)))
+}
+
+/// `POST /v1/plugins/{name}/auto-trust`: enables or disables automatic snapshot approval on
+/// future changes to an external plugin directory.
+async fn set_plugin_auto_trust(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Path(name): Path<String>,
+    Json(req): Json<crossagents_api_types::SetPluginAutoTrustRequest>,
+) -> ApiResult<Json<PluginInfo>> {
+    require_person_grant(&grant, "change auto-trust for an external plugin")?;
+    let trust = state.plugin_trust.clone();
+    let registry = state.runtime.plugins().clone();
+    let accounts = state.accounts.clone();
+    let name_for_task = name.clone();
+    let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let info = trust.set_auto_trust(&name_for_task, req.auto_trust)?;
+        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        Ok::<_, CoreError>((info, changed))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))??;
+
+    let mut published = std::collections::HashSet::new();
+    for changed_name in changed {
+        published.insert(changed_name.clone());
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: changed_name })
+            .await;
+    }
+    if published.insert(name.clone()) {
+        let _ = state
+            .bus
+            .publish(EventKind::PluginChanged { name: name.clone() })
+            .await;
+    }
+    if let Some(driver) = state.runtime.plugins().get(&name) {
+        return Ok(Json(plugin_info(&state, driver.as_ref()).await));
+    }
+    let fallback_cfg = state
+        .plugin_trust
+        .pending_only()
+        .into_iter()
+        .find(|(n, _, _)| n == &name)
+        .map(|(_, cfg, _)| cfg)
+        .unwrap_or_default();
+    Ok(Json(pending_plugin_info(&name, &fallback_cfg, trust_info)))
 }
 
 /// `POST /v1/plugins/{name}/self-check`: one short session on the plugin's CLI, in the
@@ -4058,6 +4357,7 @@ async fn quota(State(state): State<Arc<AppState>>) -> ApiResult<Json<QuotaRespon
     Ok(Json(QuotaResponse {
         accounts: views,
         providers: state.accounts.provider_names(),
+        provider_meta: state.accounts.provider_meta(),
     }))
 }
 
@@ -4851,13 +5151,10 @@ mod candidate_policy_tests {
                 .await
                 .unwrap();
             assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
-            assert!(
-                refused
-                    .text()
-                    .await
-                    .unwrap()
-                    .contains("cannot ask before each action on Windows")
-            );
+            let expected_reason = crossagents_plugins::builtin::config("cursor")
+                .and_then(|c| c.bypass_only_reason_for(crossagents_core::DeviceOs::Windows))
+                .expect("cursor defines a Windows bypass-only reason");
+            assert!(refused.text().await.unwrap().contains(expected_reason));
         }
         let set = client
             .post(&settings)

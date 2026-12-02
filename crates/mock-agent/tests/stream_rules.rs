@@ -336,7 +336,7 @@ async fn a_slow_steer_does_not_hold_back_the_output() {
         config.plugins.insert(
             "codex".into(),
             crossagents_plugins::PluginConfig {
-                driver: Some(crossagents_core::DriverKind::CodexNative),
+                driver: Some(crossagents_core::DriverKind::CODEX_NATIVE),
                 native_command: vec![
                     common::MOCK_AGENT.into(),
                     "app-server".into(),

@@ -36,7 +36,10 @@ test("the brands behind the gateways keep their own family", () => {
   assert.equal(key("longcat-flash"), "longcat");
 });
 
-test("with no model the plugin's own family stands in; an unknown model claims none", () => {
+test("with no model, defaultFamily metadata wins over fallback; an unknown model claims none", () => {
+  assert.equal(modelFamily("custom-cli", null, "deepseek")?.key, "deepseek");
+  assert.equal(modelFamily("claude", null, "openai")?.key, "openai");
+  assert.equal(modelFamily("claude", "glm-5.3", "claude")?.key, "glm");
   assert.equal(modelFamily("claude", null)?.key, "claude");
   assert.equal(modelFamily("codex", "")?.key, "openai");
   assert.equal(modelFamily("codebuddy", null), null);

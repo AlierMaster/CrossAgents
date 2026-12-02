@@ -7,7 +7,9 @@
 # The models below are what `gemini --list-models` offered on 0.68.0; the driver asks the
 # installed CLI again at startup and prefers its answer.
 name = "gemini"
+display_name = "Gemini"
 driver = "gemini-native"
+default_model_family = "gemini"
 # The upstream series the driver was checked against (docs/DESIGN.md §9.4); outside them
 # the CLI still runs, marked unverified.
 verified = ["0.68"]

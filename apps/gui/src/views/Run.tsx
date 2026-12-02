@@ -62,7 +62,7 @@ import { modelPickValue, parseModelPick, reasoningWorkerRequest, workerAgentRequ
 import { ReasoningPicks } from "../reasoningPicks";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import { useOperation } from "../lib/features";
-import { configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
+import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { refusedTasks, unusableOf } from "../lib/unusable";
 import { StateWord, TaskChanges } from "../parts";
@@ -681,7 +681,7 @@ function LeadPhaseModelsCard({ run, agents, onDone }: { run: Run; agents?: Agent
         {hasAny ? t("phaseModels.summary", { parts: summaryParts.join(" / ") }) : t("phaseModels.off")}
       </summary>
       <p className="small muted phase-models-hint">
-        {t("phaseModels.hint", { lead: lead ? ` (${lead.name} · ${vendorLabel(lead.plugin)}) ` : " " })}
+        {t("phaseModels.hint", { lead: lead ? ` (${lead.name} · ${vendorLabel(lead.plugin, pluginInfo)}) ` : " " })}
       </p>
       <div className="phase-models-grid">
         <label className="phase-models-row">
@@ -1055,6 +1055,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
   /** The plugin that choice applies to: the assignee's, or the one a new worker would run on. */
   const permPluginOf = (task: PlannedTask): string | undefined =>
     assigneeOf(task)?.plugin ?? parseModelPick(pickOf(task))?.plugin ?? fallback?.plugin;
+  const pluginInfoOf = (name?: string) => (name ? plugins.data?.find((p) => p.name === name) : undefined);
   // A guard run with a worker set to bypass: it acts without asking (approval.rs `unguarded`).
   const guardRun = presetPolicy(preset, policy).approvals === "guard";
 
@@ -1069,7 +1070,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
       const template = pick.startsWith("agent:") ? everyone.find((a) => a.id === pick.slice(6)) : !pick ? fallback : undefined;
       const base = template ?? (parsed ? workerAgentRequest(workerTarget(parsed.plugin, parsed.model, accounts, leadRef), run.repo) : undefined);
       if (!base) throw new Error("无法确定任务执行者，请重新选择");
-      const built = reasoningWorkerRequest(base, run.repo, override);
+      const built = reasoningWorkerRequest(base, run.repo, override, pluginInfoOf(base.plugin));
       const body = { ...built, config: configWithPermission(built.config, permission) };
       const key = JSON.stringify([pick, body]);
       const known = made.get(key);
@@ -1156,7 +1157,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
   const pick = (task: PlannedTask) => {
     const value = pickOf(task);
     const selectedModel = parseModelPick(value);
-    const offered = new Set((plugins.data ?? []).flatMap((p) => reasoningModels(p.name, p.models, selectedModel?.plugin === p.name ? selectedModel.model : undefined).map((m) => modelPickValue(p.name, m))));
+    const offered = new Set((plugins.data ?? []).flatMap((p) => reasoningModels(p, p.models, selectedModel?.plugin === p.name ? selectedModel.model : undefined).map((m) => modelPickValue(p.name, m))));
     const set = (v: string) => {
       setPicks({ ...picks, [task.key]: v });
       setReasoning((prev) => { const next = { ...prev }; delete next[task.key]; return next; });
@@ -1219,13 +1220,14 @@ export function usePlanApproval(run: Run, busy: boolean) {
         { kind: "header", key: `h-${group.key}`, label: t("plan.newWorkerFamily", { family: group.label }) },
         ...group.options.filter((o) => offered.has(modelPickValue(o.plugin, o.model))).map((option): MenuItem => {
           const v = modelPickValue(option.plugin, option.model);
+          const optPlugin = pluginInfoOf(option.plugin);
           return {
             kind: "item",
             key: v,
-            label: usesVariantReasoning(option.plugin) ? `${prettyModel(cursorMode(option.model).base)} · ${vendorLabel(option.plugin)}` : workerModelLabel(option, workerOptions, accounts),
+            label: usesVariantReasoning(optPlugin) ? `${prettyModel(cursorMode(option.model).base)} · ${vendorLabel(option.plugin, optPlugin)}` : workerModelLabel(option, workerOptions, accounts, plugins.data),
             sub: option.blocked ? t(option.blocked.key) : option.model,
             ...(option.blocked ? { subDir: "ltr" as const } : {}),
-            icon: <VendorMark plugin={option.plugin} size={14} />,
+            icon: <VendorMark plugin={optPlugin ?? option.plugin} size={14} />,
             on: value === v,
             disabled: !!option.blocked,
             onPick: () => set(v),
@@ -1238,16 +1240,16 @@ export function usePlanApproval(run: Run, busy: boolean) {
     const model = parseModelPick(value);
     const option = model && workerOptions.find((o) => o.plugin === model.plugin && o.model === model.model);
     const template = chosen ?? (!value ? fallback : undefined);
-    const plugin = plugins.data?.find((p) => p.name === (model?.plugin ?? template?.plugin));
+    const plugin = pluginInfoOf(model?.plugin ?? template?.plugin);
     const setting = reasoning[task.key] ?? { model: model?.model ?? template?.model ?? null, effort: template ? effortOf(template.config) ?? "" : "" };
     const icon = chosen ? (
       <Avatar agent={chosen} size={16} />
     ) : model ? (
-      <VendorMark plugin={model.plugin} size={14} />
+      <VendorMark plugin={plugin ?? model.plugin} size={14} />
     ) : fallback ? (
       <Avatar agent={fallback} size={16} />
     ) : undefined;
-    const label = chosen ? sessionLabel(chosen) : model ? usesVariantReasoning(model.plugin) ? `${prettyModel(cursorMode(model.model).base)} · ${vendorLabel(model.plugin)}` : (option ? workerModelLabel(option, workerOptions, accounts) : prettyModel(model.model)) : autoLabel;
+    const label = chosen ? sessionLabel(chosen) : model ? usesVariantReasoning(plugin) ? `${prettyModel(cursorMode(model.model).base)} · ${vendorLabel(model.plugin, plugin)}` : (option ? workerModelLabel(option, workerOptions, accounts, plugins.data) : prettyModel(model.model)) : autoLabel;
     const chosenWhy = whyOf(template);
     // The hub's reason for refusing this task, read off the failed approval's message.
     const refusal = refused[task.key];
@@ -1269,7 +1271,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
           label="这个任务执行者的权限"
           value={permOf(task)}
           onChange={(choice) => setPerms({ ...perms, [task.key]: choice })}
-          plugin={permPluginOf(task)}
+          bypassOnlyReason={bypassOnlyReasonOf(pluginInfoOf(permPluginOf(task)))}
           disabled={busy}
         />
         {guardRun && permOf(task) === "bypass" && unguardedMark}

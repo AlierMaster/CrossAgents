@@ -15,7 +15,7 @@ use crate::process::resolve_program;
 
 /// Prompts longer than this (UTF-16 units) go in a file: a Windows command line
 /// holds 32767, and the other arguments need room too.
-pub use crate::with_native::wire::PROMPT_ARG_LIMIT;
+pub const PROMPT_ARG_LIMIT: usize = 24_000;
 
 /// `node.exe` and `index.js` that `cursor-agent.ps1` would run for the install
 /// that contains `program` (`agent.cmd` / `cursor-agent.cmd`). `None` when this

@@ -46,6 +46,11 @@ impl Drop for Serving {
 
 impl DriverWrap for NodeWrap {
     fn wrap(&self, plugin: &str, kind: DriverKind, local: Arc<dyn Driver>) -> Arc<dyn Driver> {
+        // Out-of-process `driver-rpc` drivers already run over a RemoteNode + stdio link;
+        // avoid double-wrapping them in a second in-memory RemoteNode hop.
+        if kind.is_driver_rpc() {
+            return local;
+        }
         Arc::new(
             self.node
                 .driver(plugin, Some(kind), Arc::new(LocalDriverInfo::new(local))),

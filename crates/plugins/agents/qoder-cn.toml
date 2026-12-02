@@ -1,7 +1,12 @@
 # The CN executable is independent. Windows 1.1.103 reached the authentication
 # gate with the stream-json flags; authenticated control replies remain unverified.
 name = "qoder-cn"
+display_name = "Qoder CN"
+icon = "qoder"
 driver = "qoder-native"
+region = "china"
+unverified_when_empty = true
+allowed_drivers = ["qoder-native"]
 
 [models]
 fallback = ["auto"]
@@ -35,3 +40,7 @@ label = "Qoder CN"
 hint = "Install Qoder CLI CN using the official installer"
 login = "Use Qoder CN browser sign-in on the execution machine"
 docs = "https://docs.qoder.cn/cli/installation"
+
+[rules]
+files = ["AGENTS.md"]
+requires_project_setting_source = true

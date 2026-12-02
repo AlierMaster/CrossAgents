@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use crossagents_core::{
     AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession,
     MessageId, PermissionDecision, PermissionHandler, PermissionPolicy, Prompt, SessionEvent,
-    SessionEventKind, SessionSpec, TokenUsage, TurnOutcome,
+    SessionEventKind, SessionSpec, TerminalResumeSpec, TokenUsage, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -176,7 +176,7 @@ impl Driver for CodexNativeDriver {
     }
 
     fn kind(&self) -> DriverKind {
-        DriverKind::CodexNative
+        DriverKind::CODEX_NATIVE
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -230,6 +230,16 @@ impl Driver for CodexNativeDriver {
 
     async fn cli_status(&self) -> Option<CliStatus> {
         Some(self.status().await)
+    }
+
+    fn terminal_resume_spec(&self, _env: &[(String, String)]) -> Option<TerminalResumeSpec> {
+        Some(TerminalResumeSpec {
+            args: vec!["resume".into()],
+            strip_suffix: Some("app-server".into()),
+            config_dir_env: Some("CODEX_HOME".into()),
+            default_config_subdir: Some(".codex".into()),
+            ..TerminalResumeSpec::default()
+        })
     }
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.

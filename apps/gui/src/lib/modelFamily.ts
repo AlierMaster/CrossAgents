@@ -49,17 +49,23 @@ export function familyKeys(): string[] {
   return FAMILIES.map((family) => family.key);
 }
 
-/** Families known by the plugin alone, for a session whose model is not recorded yet. */
-const PLUGIN_FAMILIES: readonly { prefix: string; key: string }[] = [
-  { prefix: "claude", key: "claude" },
-  { prefix: "codex", key: "openai" },
-];
-
-/** The family of `model`, or of the plugin's own models when none is recorded; null when neither says. */
-export function modelFamily(plugin: string, model: string | null | undefined): ModelFamily | null {
+/**
+ * The family of `model`, or `defaultFamily` (`PluginInfo.default_model_family`), or a fallback match
+ * on the plugin name when no model is recorded; null when neither says.
+ */
+export function modelFamily(
+  plugin: string,
+  model: string | null | undefined,
+  defaultFamily?: string | null,
+): ModelFamily | null {
   const id = model ? bareModel(model) : "";
   if (id) return FAMILIES.find((family) => family.match.test(id)) ?? null;
+  if (defaultFamily) {
+    const key = defaultFamily.trim().toLowerCase();
+    const explicit = FAMILIES.find((family) => family.key === key);
+    if (explicit) return explicit;
+  }
   const p = plugin.trim().toLowerCase();
-  const own = PLUGIN_FAMILIES.find((entry) => p.startsWith(entry.prefix));
-  return (own && FAMILIES.find((family) => family.key === own.key)) ?? null;
+  if (!p) return null;
+  return FAMILIES.find((family) => family.match.test(p)) ?? null;
 }

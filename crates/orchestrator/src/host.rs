@@ -225,6 +225,15 @@ pub trait AgentHost: Send + Sync {
         let _ = agent;
         Ok(false)
     }
+    /// Optional platform/vendor permission constraint reason for `agent` running under
+    /// `permission` (e.g. a plugin that only supports `bypass` on its target node's OS).
+    fn permission_constraint(
+        &self,
+        _agent: &Agent,
+        _permission: crossagents_core::PermissionPolicy,
+    ) -> Option<String> {
+        None
+    }
     /// Runs a multi-model council consultation (2..=5 seats in parallel, with an optional
     /// cross-critique round) and returns the persisted record.
     async fn run_council(

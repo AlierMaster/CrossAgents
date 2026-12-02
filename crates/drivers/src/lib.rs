@@ -34,6 +34,8 @@ pub mod jsonrpc;
 pub mod launch;
 pub mod locate;
 pub mod mcp_config;
+pub mod oneshot_stream;
 pub mod process;
 pub mod qoder_native;
+pub mod stream_json;
 pub mod with_native;
