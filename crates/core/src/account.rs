@@ -390,6 +390,11 @@ pub struct AccountProviderMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub copy_import_hint: Option<String>,
+    /// Set when the provider can use a personal access token the user pastes once; the text
+    /// says where to create it. `None` hides the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub token_hint: Option<String>,
     #[serde(default)]
     pub sites: Vec<SiteOption>,
 }
@@ -460,6 +465,7 @@ pub trait AccountProvider: Send + Sync {
             shared_login_notice: None,
             reset_credit_hint: None,
             copy_import_hint: None,
+            token_hint: None,
             sites: Vec::new(),
         }
     }
@@ -548,6 +554,15 @@ pub trait AccountProvider: Send + Sync {
     /// instead of running [`Self::login_command`].
     async fn manual_login(&self, _account: &Account) -> Option<Vec<String>> {
         None
+    }
+    /// Stores the personal access token the user pasted for this account, or forgets it with
+    /// `None`. The token never goes into the account record or an API response: where it
+    /// lands is the provider's own business. Providers whose credential stays inside their
+    /// CLI reject it.
+    async fn set_token(&self, _account: &Account, _token: Option<&str>) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported(
+            "this provider does not take a personal access token".into(),
+        ))
     }
     /// Drops any status kept for this account, so the next [`Self::status`] asks the
     /// vendor (used while a login is being watched).

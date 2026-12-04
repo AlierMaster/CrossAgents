@@ -278,6 +278,7 @@ impl AccountProvider for AntigravityAccounts {
             ),
             reset_credit_hint: None,
             copy_import_hint: None,
+            token_hint: None,
             sites: Vec::new(),
         }
     }

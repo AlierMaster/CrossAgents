@@ -679,6 +679,11 @@ export const api = {
   cancelLogin: (id: string) => request<void>("DELETE", `/v1/accounts/${enc(id)}/login`),
   setAccountEgress: (id: string, req: SetAccountEgressRequest) =>
     request<Account>("POST", `/v1/accounts/${enc(id)}/egress`, req),
+  /** Hands a personal access token to the account's provider (Qoder CN reads its quota with
+   * one); an empty value forgets it. The hub keeps it in the account's own directory and
+   * never returns it. */
+  setAccountToken: (id: string, token: string) =>
+    request<Account>("POST", `/v1/accounts/${enc(id)}/token`, { token }),
   egressCandidates: () => request<EgressCandidatesResponse>("GET", "/v1/egress/candidates"),
   saveEgressProxy: (req: SaveEgressProxyRequest) =>
     request<EgressCandidatesResponse>("POST", "/v1/egress/proxies", req),

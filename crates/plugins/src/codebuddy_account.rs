@@ -611,6 +611,7 @@ impl AccountProvider for CodebuddyAccounts {
             shared_login_notice: None,
             reset_credit_hint: None,
             copy_import_hint: None,
+            token_hint: None,
             sites: vec![
                 SiteOption {
                     id: "china".into(),

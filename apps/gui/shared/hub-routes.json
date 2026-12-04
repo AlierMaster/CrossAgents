@@ -101,6 +101,7 @@
   {"method":"POST","path":"^/v1/accounts/[^/]+/login$","level":"admin"},
   {"method":"DELETE","path":"^/v1/accounts/[^/]+/login$","level":"admin","note":"Cancels a sign-in this desktop started on the hub machine; the vendor page stays the human's."},
   {"method":"POST","path":"^/v1/accounts/[^/]+/egress$","level":"admin"},
+  {"method":"POST","path":"^/v1/accounts/[^/]+/token$","level":"admin","note":"Hands a personal access token to the account's provider; the hub keeps it in the account directory and never returns it."},
   {"method":"GET","path":"^/v1/egress/candidates$","level":"read"},
   {"method":"POST","path":"^/v1/egress/proxies$","level":"admin"},
   {"method":"GET","path":"^/v1/(agents/[^/]+|runs/[^/]+(/tasks/[^/]+)?)/files/(tree|content|status|search)$","level":"read","note":"Files of a scope: a session's cwd, a run's checkout, a task's worktree."},

@@ -266,6 +266,10 @@ function AccountRow({
   // The POST that starts a sign-in, before its answer arrives: a second click must not start
   // another one (the hub would answer `already running`) and steal this row's attempt flag.
   const [starting, setStarting] = useState(false);
+  // A personal access token the person pastes for a provider that reads its quota with one
+  // (Qoder CN). Never prefilled: the hub does not hand it back.
+  const [token, setToken] = useState("");
+  const [savingToken, setSavingToken] = useState(false);
   // A local-browser sign-in is already under way for this account (started here, or by the add
   // form): starting another is refused by the hub, so the button waits instead.
   const localSigningIn = localBrowserOnly && (starting || !!login || signingIn);
@@ -328,6 +332,20 @@ function AccountRow({
       setError(errorText(err));
     } finally {
       setCancelling(false);
+    }
+  }
+
+  async function saveToken(value: string) {
+    setSavingToken(true);
+    setError(undefined);
+    try {
+      await api.setAccountToken(account.id, value);
+      setToken("");
+      onChange();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSavingToken(false);
     }
   }
 
@@ -521,6 +539,30 @@ function AccountRow({
             </div>
           )}
           <ResetCredits credits={status.reset_credits} hint={meta?.reset_credit_hint} />
+          {meta?.token_hint && (
+            <div>
+              <p className="account-detail-note">{meta.token_hint}</p>
+              <div className="row">
+                <input
+                  type="password"
+                  value={token}
+                  autoComplete="off"
+                  placeholder="个人访问令牌"
+                  onChange={(e) => setToken(e.target.value)}
+                />
+                <button
+                  className="ghost small"
+                  disabled={savingToken || !token.trim()}
+                  onClick={() => saveToken(token.trim())}
+                >
+                  {savingToken ? "保存中…" : "保存令牌"}
+                </button>
+                <button className="ghost small" disabled={savingToken} onClick={() => saveToken("")}>
+                  清除
+                </button>
+              </div>
+            </div>
+          )}
           {models.length > 0 && (
             <details className="account-models">
               <summary>{models.length} 个可用模型</summary>

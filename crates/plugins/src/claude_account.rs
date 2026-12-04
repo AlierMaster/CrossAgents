@@ -312,6 +312,7 @@ impl AccountProvider for ClaudeAccounts {
             shared_login_notice: None,
             reset_credit_hint: None,
             copy_import_hint: Some("Claude（~/.claude/.credentials.json）".into()),
+            token_hint: None,
             sites: Vec::new(),
         }
     }

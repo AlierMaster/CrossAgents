@@ -248,6 +248,54 @@ else if (args[0] === "login") console.log("https://other.example/?mock-private-c
 }
 
 #[tokio::test]
+async fn a_pasted_token_goes_to_the_account_directory_and_never_comes_back() {
+    let t = TestHub::start().await;
+    let created = t
+        .post("/v1/accounts")
+        .json(&json!({ "provider": "qoder-cn", "id": "cn-token" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let account: Value = created.json().await.unwrap();
+    let home = Path::new(account["home"].as_str().unwrap()).to_path_buf();
+
+    let saved = t
+        .post("/v1/accounts/cn-token/token")
+        .json(&json!({ "token": "pt-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let echoed: Value = saved.json().await.unwrap();
+    assert!(!echoed.to_string().contains("pt-secret"));
+    assert_eq!(
+        std::fs::read_to_string(home.join(".crossagents-pat")).unwrap(),
+        "pt-secret"
+    );
+
+    let cleared = t
+        .post("/v1/accounts/cn-token/token")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert!(!home.join(".crossagents-pat").exists());
+
+    assert_eq!(
+        t.post("/v1/accounts/missing/token")
+            .json(&json!({ "token": "pt-secret" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    t.hub.shutdown();
+}
+
+#[tokio::test]
 async fn qoder_worktree_config_cannot_open_or_resume_against_cn_accounts() {
     use crossagents_drivers::qoder_native::{self, QoderRegion};
 

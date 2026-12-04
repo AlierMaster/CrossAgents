@@ -6,4 +6,9 @@ import type { VendorRegion } from "./VendorRegion";
  * Declarative UI & capability metadata for one [`AccountProvider`], exposed on `GET /v1/quota`
  * so clients do not hardcode provider names.
  */
-export type AccountProviderMeta = { display_name: string, region?: VendorRegion, supports_new_home: boolean, supports_local_home: boolean, supports_copy_import: boolean, local_browser_only: boolean, login_notice?: string, shared_login_notice?: string, reset_credit_hint?: string, copy_import_hint?: string, sites: Array<SiteOption>, };
+export type AccountProviderMeta = { display_name: string, region?: VendorRegion, supports_new_home: boolean, supports_local_home: boolean, supports_copy_import: boolean, local_browser_only: boolean, login_notice?: string, shared_login_notice?: string, reset_credit_hint?: string, copy_import_hint?: string, 
+/**
+ * Set when the provider can use a personal access token the user pastes once; the text
+ * says where to create it. `None` hides the field.
+ */
+token_hint?: string, sites: Array<SiteOption>, };

@@ -37,7 +37,8 @@ use crossagents_api_types::{
     QueuedReason, QuotaResponse, RejectRunRequest, RenameAgentRequest, ResolvePathsRequest,
     ResolvePathsResponse, ResolvedPath, RunCostResponse, RunDetail, RunTrace,
     SaveEgressProxyRequest, SearchSessionsResponse, SendMessageRequest, SendMessageResponse,
-    SetAccountEgressRequest, SetModelRequest, SetPluginModelsRequest, SetTopicRequest,
+    SetAccountEgressRequest, SetAccountTokenRequest, SetModelRequest, SetPluginModelsRequest,
+    SetTopicRequest,
     StartCouncilRequest, TaskReviewRequest, TaskTrace, ToolCallDetailResponse, Transcript,
     TurnDiffResponse,
     UpdateRunPolicyRequest, UploadAvatarsRequest, UploadAvatarsResponse, UsageGroup, UsageResponse,
@@ -271,6 +272,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(account_login).delete(account_login_cancel),
         )
         .route("/v1/accounts/{id}/egress", post(set_account_egress))
+        .route("/v1/accounts/{id}/token", post(set_account_token))
         .route("/v1/egress/candidates", get(egress_candidates))
         .route("/v1/egress/proxies", post(save_egress_proxy))
         .route("/v1/works", get(list_works).post(create_work))
@@ -4599,6 +4601,18 @@ async fn set_account_egress(
             }
         }
     }
+    Ok(Json(account))
+}
+
+/// `POST /v1/accounts/{id}/token`: hand a personal access token to the account's provider,
+/// which keeps it in the account's own home. The token is never stored with the account nor
+/// returned.
+async fn set_account_token(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAccountTokenRequest>,
+) -> ApiResult<Json<Account>> {
+    let account = state.accounts.set_token(&id, req.token.as_deref()).await?;
     Ok(Json(account))
 }
 

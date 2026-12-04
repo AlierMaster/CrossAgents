@@ -204,6 +204,7 @@ impl AccountProvider for GeminiAccounts {
             shared_login_notice: None,
             reset_credit_hint: None,
             copy_import_hint: None,
+            token_hint: None,
             sites: Vec::new(),
         }
     }

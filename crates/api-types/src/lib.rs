@@ -3219,6 +3219,16 @@ pub struct SetAccountEgressRequest {
     pub egress: Option<Option<crossagents_core::EgressPolicy>>,
 }
 
+/// `POST /v1/accounts/{id}/token`: store the personal access token a provider reads its
+/// quota with, or forget it (absent or blank). Never echoed back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SetAccountTokenRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct QuotaResponse {

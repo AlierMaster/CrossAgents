@@ -4,6 +4,10 @@
 //! token usage from session transcripts under `projects/*/*.jsonl`. Login runs `qodercli login`
 //! with `NO_BROWSER=1`, which prints the browser OAuth URL to stdout and waits until auth
 //! finishes.
+//!
+//! Qoder CN has no such quota channel: its CLI dropped the stream-json control mode and ACP
+//! carries no account method. Its quota is read from the account API instead, with a personal
+//! access token the user pastes once (see [`cn_quota`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -25,6 +29,138 @@ use serde_json::Value;
 
 /// Live status and quota are asked at most once a minute per account.
 const LIVE_TTL: Duration = Duration::from_secs(60);
+
+/// Qoder CN's account API: the same host the CLI talks to for `account.getQuotaUsage`.
+const CN_ORIGIN: &str = "https://gateway.qoder.com.cn";
+const CN_QUOTA_PATH: &str = "/qsvr/api/v2/quota/usage";
+const CN_PLAN_PATH: &str = "/qsvr/api/v2/user/plan";
+const CN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Where a pasted token is kept: in the account's own home, so it never reaches the account
+/// record, an API response or an event.
+fn token_path(home: &Path) -> PathBuf {
+    home.join(".crossagents-pat")
+}
+
+fn read_token(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(token_path(home)).ok()?;
+    let token = text.lines().next()?.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn write_token(home: &Path, token: &str) -> Result<(), CoreError> {
+    let path = token_path(home);
+    std::fs::create_dir_all(home)
+        .and_then(|()| std::fs::write(&path, token))
+        .map_err(|e| CoreError::Storage(format!("cannot write {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn remove_token(home: &Path) -> Result<(), CoreError> {
+    let path = token_path(home);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CoreError::Storage(format!(
+            "cannot remove {}: {e}",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// One `GET` against Qoder CN's account API. The gateway answers JSON for failures too, so a
+/// body that is not JSON on a successful call means the payload was encrypted for the CLI's
+/// own decoder.
+async fn cn_get(path: &str, token: &str, proxy: Option<&str>) -> Result<Value, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(CN_TIMEOUT)
+        .user_agent(concat!("CrossAgents/", env!("CARGO_PKG_VERSION")));
+    match proxy.map(str::trim).filter(|p| !p.is_empty()) {
+        Some("direct") => builder = builder.no_proxy(),
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(url).map_err(|e| e.without_url().to_string())?;
+            builder = builder.proxy(proxy);
+        }
+        None => {}
+    }
+    let http = builder.build().map_err(|e| e.to_string())?;
+    let response = http
+        .get(format!("{CN_ORIGIN}{path}"))
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let body: Value = serde_json::from_str(&text).map_err(|_| {
+        if status.is_success() {
+            "the answer is not readable JSON (the gateway encrypts it for the CLI)".to_owned()
+        } else {
+            format!(
+                "HTTP {} {}",
+                status.as_u16(),
+                text.trim().chars().take(120).collect::<String>()
+            )
+        }
+    })?;
+    if !status.is_success() {
+        let code = body.get("code").and_then(Value::as_str).unwrap_or_default();
+        let message = body
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Err(format!("HTTP {} {code} {message}", status.as_u16()));
+    }
+    Ok(body
+        .get("data")
+        .filter(|data| data.is_object())
+        .cloned()
+        .unwrap_or(body))
+}
+
+/// Qoder CN's live quota, in the shape [`qoder_native::qoder_usage_limits`] reads. The plan
+/// call only names the tier, so a failure there must not cost the quota.
+async fn cn_quota(token: &str, proxy: Option<&str>) -> Result<Value, String> {
+    let (quota, plan) = tokio::join!(
+        cn_get(CN_QUOTA_PATH, token, proxy),
+        cn_get(CN_PLAN_PATH, token, proxy),
+    );
+    Ok(cn_usage_answer(&quota?, &plan.unwrap_or(Value::Null)))
+}
+
+/// The gateway answers snake_case (`user_quota`, `is_quota_exceeded`); the CLI's control
+/// answer, which the shared reader parses, is camelCase.
+fn cn_usage_answer(quota: &Value, plan: &Value) -> Value {
+    let mut usage = serde_json::Map::new();
+    for (snake, camel) in [
+        ("user_quota", "userQuota"),
+        ("add_on_quota", "addOnQuota"),
+        ("org_resource_package", "orgResourcePackage"),
+        ("total_usage_percentage", "totalUsagePercentage"),
+        ("is_quota_exceeded", "isQuotaExceeded"),
+        ("expires_at", "expiresAt"),
+    ] {
+        if let Some(value) = quota.get(snake).or_else(|| quota.get(camel)) {
+            usage.insert(camel.to_owned(), value.clone());
+        }
+    }
+    for (snake, camel) in [("user_type", "userType"), ("plan_tier_name", "planTierName")] {
+        if !usage.contains_key(camel)
+            && let Some(value) = plan.get(snake).or_else(|| plan.get(camel))
+        {
+            usage.insert(camel.to_owned(), value.clone());
+        }
+    }
+    serde_json::json!({ "usage": Value::Object(usage) })
+}
 
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
 type LiveEntry = (Instant, AccountStatus, Vec<ModelInfo>);
@@ -144,22 +280,24 @@ impl QoderAccounts {
             status.note = Some(format!("cannot read {} CLI status", self.name()));
             return (status, Vec::new());
         };
+        let cn_token = (self.region == QoderRegion::China)
+            .then(|| read_token(&account.home))
+            .flatten();
         if self.region == QoderRegion::China {
             status.logged_in = auth.get("logged_in").and_then(Value::as_bool) == Some(true);
             if auth.get("logged_in").is_some_and(Value::is_boolean) {
                 status.source = Some(DataSource::Live);
                 status.as_of = Some(Utc::now());
             }
-            status.note = Some(
-                if status.logged_in {
-                    "Qoder CN account quota is unavailable"
-                } else if status.source.is_some() {
-                    "not logged in"
-                } else {
-                    "cannot read Qoder CN login state"
-                }
-                .into(),
-            );
+            status.note = if status.logged_in {
+                cn_token
+                    .is_none()
+                    .then(|| "Qoder CN account quota is unavailable".to_owned())
+            } else if status.source.is_some() {
+                Some("not logged in".to_owned())
+            } else {
+                Some("cannot read Qoder CN login state".to_owned())
+            };
         } else {
             apply_auth_status(&mut status, &auth);
         }
@@ -169,10 +307,16 @@ impl QoderAccounts {
         let (models_res, usage_res) = tokio::join!(
             qoder_native::list_models_for(self.region, &command, &env),
             async {
-                if self.region == QoderRegion::International {
-                    Some(qoder_native::probe_usage(&command, &env).await)
-                } else {
-                    None
+                match self.region {
+                    QoderRegion::International => Some(
+                        qoder_native::probe_usage(&command, &env)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    ),
+                    QoderRegion::China => match &cn_token {
+                        Some(token) => Some(cn_quota(token, account.proxy.as_deref()).await),
+                        None => None,
+                    },
                 }
             },
         );
@@ -201,6 +345,13 @@ impl QoderAccounts {
                     status.plan = status.plan.or(limits.plan);
                 } else if let Some(err) = usage.get("usage_error").and_then(Value::as_str) {
                     status.note = Some(err.to_owned());
+                }
+                if let Some(tier) = usage
+                    .pointer("/usage/planTierName")
+                    .and_then(Value::as_str)
+                    .filter(|tier| !tier.is_empty())
+                {
+                    status.plan = Some(tier.to_owned());
                 }
                 if status.subscription_until.is_none() {
                     status.subscription_until = qoder_native::qoder_subscription_until(&usage);
@@ -420,12 +571,16 @@ impl AccountProvider for QoderAccounts {
                 supports_copy_import: false,
                 local_browser_only: true,
                 login_notice: Some(
-                    "Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码或令牌，也不会把授权链接写进日志。"
+                    "Qoder CN 是中国站的独立服务，账号与配置目录都与国际版分开，请单独添加。授权在 Hub 所在电脑的浏览器里完成：用企业邮箱/SSO 登录，或使用管理员已启用的 RAM 成员账号，都在 Qoder CN 厂商页面上操作。CrossAgents 不采集密码；只有你主动粘贴的个人访问令牌会存进该账号目录，用来读取额度。"
                         .into(),
                 ),
                 shared_login_notice: None,
                 reset_credit_hint: None,
                 copy_import_hint: None,
+                token_hint: Some(
+                    "Qoder CN 的 CLI 不提供额度接口。粘贴一个个人访问令牌（在 https://qoder.cn/account/integrations 创建，需与当前登录的是同一账号）后，CrossAgents 直连账号接口读取套餐额度。令牌只保存在该账号目录里，不会出现在任何接口响应或日志中。"
+                        .into(),
+                ),
                 sites: Vec::new(),
             }
         } else {
@@ -440,6 +595,7 @@ impl AccountProvider for QoderAccounts {
                 shared_login_notice: None,
                 reset_credit_hint: None,
                 copy_import_hint: None,
+                token_hint: None,
                 sites: Vec::new(),
             }
         }
@@ -641,6 +797,20 @@ impl AccountProvider for QoderAccounts {
         self.live.lock().unwrap().remove(&account.home);
     }
 
+    async fn set_token(&self, account: &Account, token: Option<&str>) -> Result<(), CoreError> {
+        if self.region != QoderRegion::China {
+            return Err(CoreError::Unsupported(
+                "only Qoder CN reads its quota with a personal access token".into(),
+            ));
+        }
+        match token.map(str::trim).filter(|token| !token.is_empty()) {
+            Some(token) => write_token(&account.home, token)?,
+            None => remove_token(&account.home)?,
+        }
+        self.forget_status(account);
+        Ok(())
+    }
+
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
         self.env_for(account)
     }
@@ -793,5 +963,51 @@ mod tests {
         assert_eq!(usage.totals.reasoning_output_tokens, 10);
         assert!((usage.totals.credits - 0.5).abs() < 1e-9);
         assert!(scan_transcript(&dir.join("empty.jsonl")).is_none());
+    }
+
+    #[test]
+    fn cn_gateway_answer_reads_through_the_shared_quota_reader() {
+        let answer = cn_usage_answer(
+            &json!({
+                "user_quota": { "total": 500, "used": 34, "remaining": 466, "percentage": 6.8 },
+                "add_on_quota": { "total": 100, "used": 0, "remaining": 100, "percentage": 0 },
+                "total_usage_percentage": 5.7,
+                "is_quota_exceeded": false,
+                "expires_at": 1_796_409_863_879i64,
+            }),
+            &json!({ "user_type": "teams", "plan_tier_name": "Teams" }),
+        );
+        let limits = qoder_native::qoder_usage_limits(&answer).unwrap();
+        assert_eq!(limits.windows.len(), 2);
+        assert_eq!(limits.windows[0].name, "套餐额度");
+        assert_eq!(limits.windows[0].remaining, Some(466.0));
+        assert_eq!(
+            limits.credits.as_ref().and_then(|c| c.balance.as_deref()),
+            Some("566.00")
+        );
+        assert_eq!(limits.plan.as_deref(), Some("teams"));
+        assert!(limits.reached.is_none());
+        assert_eq!(
+            answer.pointer("/usage/planTierName").and_then(Value::as_str),
+            Some("Teams")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pasted_token_stays_in_the_account_home_and_only_qoder_cn_takes_one() {
+        let home = tempfile::tempdir().unwrap();
+        let account = account(home.path().to_path_buf());
+        let cn = QoderAccounts::with_command(QoderRegion::China, None);
+        cn.set_token(&account, Some("  pt-token\n")).await.unwrap();
+        assert_eq!(read_token(&account.home).as_deref(), Some("pt-token"));
+        cn.set_token(&account, None).await.unwrap();
+        assert!(read_token(&account.home).is_none());
+        cn.set_token(&account, None).await.unwrap();
+
+        let international = QoderAccounts::new(None);
+        assert!(matches!(
+            international.set_token(&account, Some("pt-token")).await,
+            Err(CoreError::Unsupported(_))
+        ));
     }
 }

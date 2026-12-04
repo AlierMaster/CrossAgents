@@ -510,6 +510,7 @@ impl AccountProvider for CodexAccounts {
             shared_login_notice: None,
             reset_credit_hint: Some("用一张可以把限额清零，在 Codex 里使用".into()),
             copy_import_hint: Some("Codex（~/.codex/auth.json）".into()),
+            token_hint: None,
             sites: Vec::new(),
         }
     }

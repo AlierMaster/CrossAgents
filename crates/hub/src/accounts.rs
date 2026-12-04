@@ -232,6 +232,20 @@ impl Accounts {
         Ok(account)
     }
 
+    /// Stores (or clears) the personal access token a provider reads its quota with, then
+    /// refreshes the status so the quota shows up without waiting for the next poll. The
+    /// token goes to the provider alone: it is never stored with the account or returned.
+    pub async fn set_token(&self, id: &str, token: Option<&str>) -> Result<Account, CoreError> {
+        let account = self.store().get_account(id).await?;
+        let provider = self.provider(&account.provider)?;
+        provider.set_token(&account, token).await?;
+        self.statuses.lock().unwrap().remove(id);
+        self.model_reads.lock().unwrap().entries.remove(id);
+        provider.forget_status(&account);
+        self.refresh_status(account.clone(), provider);
+        Ok(account)
+    }
+
     /// The latest observation, without assuming an unknown proxy state survived a restart.
     pub async fn fingerprint(&self, account: &str) -> Option<EgressFingerprint> {
         let rows = self.store().list_egress_records(account).await.ok()?;
