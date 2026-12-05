@@ -13,3 +13,6 @@ target/
 
 # Browser debugging output (console logs, page snapshots)
 .playwright-cli/
+
+# Qoder local settings
+/.qoder/
