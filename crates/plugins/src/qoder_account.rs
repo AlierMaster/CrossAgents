@@ -7,7 +7,9 @@
 //!
 //! Qoder CN has no such quota channel: its CLI dropped the stream-json control mode and ACP
 //! carries no account method. Its quota is read from the account API instead, with a personal
-//! access token the user pastes once (see [`cn_quota`]).
+//! access token the user pastes once. The gateway refuses that token as it stands, so it is
+//! exchanged for the short-lived session token the CLI itself uses (see
+//! [`QoderAccounts::cn_quota`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -32,9 +34,15 @@ const LIVE_TTL: Duration = Duration::from_secs(60);
 
 /// Qoder CN's account API: the same host the CLI talks to for `account.getQuotaUsage`.
 const CN_ORIGIN: &str = "https://gateway.qoder.com.cn";
-const CN_QUOTA_PATH: &str = "/qsvr/api/v2/quota/usage";
-const CN_PLAN_PATH: &str = "/qsvr/api/v2/user/plan";
+const CN_QUOTA_PATH: &str = "/api/v2/quota/usage";
+const CN_PLAN_PATH: &str = "/api/v2/user/plan";
+/// The gateway answers a personal access token with `token is not active`: it takes the session
+/// token its CLI exchanges the pasted token for, and nothing else.
+const CN_JOB_TOKEN_PATH: &str = "/api/v1/jobToken/exchange";
+const CN_JOB_TOKEN_REFRESH_PATH: &str = "/api/v1/jobToken/refresh";
 const CN_TIMEOUT: Duration = Duration::from_secs(15);
+/// A session token is renewed this many seconds before it expires.
+const CN_TOKEN_MARGIN_SECS: i64 = 60;
 
 /// Where a pasted token is kept: in the account's own home, so it never reaches the account
 /// record, an API response or an event.
@@ -72,36 +80,66 @@ fn remove_token(home: &Path) -> Result<(), CoreError> {
     }
 }
 
-/// One `GET` against Qoder CN's account API. The gateway answers JSON for failures too, so a
+/// Why a call to Qoder CN's account API failed. A rejected token is told apart from the rest so
+/// the caller can exchange the pasted token again instead of reporting the failure.
+#[derive(Debug)]
+enum CnError {
+    Unauthorized,
+    Other(String),
+}
+
+impl std::fmt::Display for CnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("the session token was rejected"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// One call against Qoder CN's account API. The gateway answers JSON for failures too, so a
 /// body that is not JSON on a successful call means the payload was encrypted for the CLI's
 /// own decoder.
-async fn cn_get(path: &str, token: &str, proxy: Option<&str>) -> Result<Value, String> {
+async fn cn_call(
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+    proxy: Option<&str>,
+) -> Result<Value, CnError> {
     let mut builder = reqwest::Client::builder()
         .timeout(CN_TIMEOUT)
         .user_agent(concat!("CrossAgents/", env!("CARGO_PKG_VERSION")));
     match proxy.map(str::trim).filter(|p| !p.is_empty()) {
         Some("direct") => builder = builder.no_proxy(),
         Some(url) => {
-            let proxy = reqwest::Proxy::all(url).map_err(|e| e.without_url().to_string())?;
+            let proxy =
+                reqwest::Proxy::all(url).map_err(|e| CnError::Other(e.without_url().to_string()))?;
             builder = builder.proxy(proxy);
         }
         None => {}
     }
-    let http = builder.build().map_err(|e| e.to_string())?;
-    let response = http
-        .get(format!("{CN_ORIGIN}{path}"))
-        .bearer_auth(token)
-        .header("Accept", "application/json")
+    let http = builder.build().map_err(|e| CnError::Other(e.to_string()))?;
+    let mut request = http
+        .request(method, format!("{CN_ORIGIN}{path}"))
+        .header("Accept", "application/json");
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(|e| CnError::Other(e.without_url().to_string()))?;
     let status = response.status();
     let text = response
         .text()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(|e| CnError::Other(e.without_url().to_string()))?;
     let body: Value = serde_json::from_str(&text).map_err(|_| {
-        if status.is_success() {
+        CnError::Other(if status.is_success() {
             "the answer is not readable JSON (the gateway encrypts it for the CLI)".to_owned()
         } else {
             format!(
@@ -109,15 +147,21 @@ async fn cn_get(path: &str, token: &str, proxy: Option<&str>) -> Result<Value, S
                 status.as_u16(),
                 text.trim().chars().take(120).collect::<String>()
             )
-        }
+        })
     })?;
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(CnError::Unauthorized);
+        }
         let code = body.get("code").and_then(Value::as_str).unwrap_or_default();
         let message = body
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        return Err(format!("HTTP {} {code} {message}", status.as_u16()));
+        return Err(CnError::Other(format!(
+            "HTTP {} {code} {message}",
+            status.as_u16()
+        )));
     }
     Ok(body
         .get("data")
@@ -126,14 +170,80 @@ async fn cn_get(path: &str, token: &str, proxy: Option<&str>) -> Result<Value, S
         .unwrap_or(body))
 }
 
-/// Qoder CN's live quota, in the shape [`qoder_native::qoder_usage_limits`] reads. The plan
-/// call only names the tier, so a failure there must not cost the quota.
-async fn cn_quota(token: &str, proxy: Option<&str>) -> Result<Value, String> {
-    let (quota, plan) = tokio::join!(
-        cn_get(CN_QUOTA_PATH, token, proxy),
-        cn_get(CN_PLAN_PATH, token, proxy),
-    );
-    Ok(cn_usage_answer(&quota?, &plan.unwrap_or(Value::Null)))
+/// The session token Qoder CN's gateway takes, with what renews it. It lives in memory only: it
+/// never reaches the account record, an API response, an event or a log.
+#[derive(Clone)]
+struct JobToken {
+    token: String,
+    refresh_token: Option<String>,
+    expires_at: DateTime<Utc>,
+    refresh_expires_at: Option<DateTime<Utc>>,
+}
+
+fn pick<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| body.get(*key))
+        .find_map(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// An expiry the gateway states as a timestamp, else as a span: `expires_in` counts
+/// milliseconds, the way the CLI reads it.
+fn pick_at(body: &Value, at: &[&str], within: &[&str], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pick(body, at)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .or_else(|| {
+            within
+                .iter()
+                .filter_map(|key| body.get(*key))
+                .find_map(Value::as_i64)
+                .map(|ms| now + chrono::Duration::milliseconds(ms))
+        })
+}
+
+/// Reads the answer of an exchange or a refresh. An answer without a token is no session token;
+/// one without an expiry is taken as already due for renewal.
+fn parse_job_token(body: &Value, now: DateTime<Utc>) -> Option<JobToken> {
+    Some(JobToken {
+        token: pick(body, &["token", "device_token", "access_token"])?.to_owned(),
+        refresh_token: pick(body, &["refresh_token", "refreshToken"]).map(str::to_owned),
+        expires_at: pick_at(body, &["expires_at", "expiresAt"], &["expires_in", "expiresIn"], now)
+            .unwrap_or(now),
+        refresh_expires_at: pick_at(
+            body,
+            &["refresh_token_expires_at", "refreshTokenExpiresAt"],
+            &["refresh_token_expires_in", "refreshTokenExpiresIn"],
+            now,
+        ),
+    })
+}
+
+/// What to do with a remembered session token before reading the quota.
+#[derive(Debug, PartialEq, Eq)]
+enum TokenStep {
+    Use,
+    Refresh,
+    Exchange,
+}
+
+fn token_step(remembered: Option<&JobToken>, now: DateTime<Utc>) -> TokenStep {
+    let Some(remembered) = remembered else {
+        return TokenStep::Exchange;
+    };
+    let margin = chrono::Duration::seconds(CN_TOKEN_MARGIN_SECS);
+    if remembered.expires_at - margin > now {
+        return TokenStep::Use;
+    }
+    if remembered.refresh_token.is_some()
+        && remembered
+            .refresh_expires_at
+            .is_none_or(|at| at - margin > now)
+    {
+        return TokenStep::Refresh;
+    }
+    TokenStep::Exchange
 }
 
 /// The gateway answers snake_case (`user_quota`, `is_quota_exceeded`); the CLI's control
@@ -177,6 +287,7 @@ pub struct QoderAccounts {
     command: CliLookup,
     live: Mutex<HashMap<PathBuf, LiveEntry>>,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
+    job_tokens: Mutex<HashMap<PathBuf, JobToken>>,
 }
 
 impl Default for QoderAccounts {
@@ -186,6 +297,7 @@ impl Default for QoderAccounts {
             command: CliLookup::Live(crate::builtin::cli("qoder")),
             live: Mutex::default(),
             scanned: Mutex::default(),
+            job_tokens: Mutex::default(),
         }
     }
 }
@@ -197,6 +309,7 @@ impl QoderAccounts {
             command: CliLookup::Live(cli),
             live: Mutex::default(),
             scanned: Mutex::default(),
+            job_tokens: Mutex::default(),
         }
     }
 
@@ -210,6 +323,7 @@ impl QoderAccounts {
             command: CliLookup::Fixed(command),
             live: Mutex::default(),
             scanned: Mutex::default(),
+            job_tokens: Mutex::default(),
         }
     }
 
@@ -314,7 +428,10 @@ impl QoderAccounts {
                             .map_err(|e| e.to_string()),
                     ),
                     QoderRegion::China => match &cn_token {
-                        Some(token) => Some(cn_quota(token, account.proxy.as_deref()).await),
+                        Some(token) => Some(
+                            self.cn_quota(&account.home, token, account.proxy.as_deref())
+                                .await,
+                        ),
                         None => None,
                     },
                 }
@@ -389,6 +506,109 @@ impl QoderAccounts {
         }
         live.insert(account.home.clone(), (started, status.clone(), models));
         status
+    }
+
+    /// Reads the Qoder CN quota with the pasted token. The gateway refuses that token, so it is
+    /// exchanged for the session token the CLI itself uses; a session token the gateway rejects
+    /// is exchanged once more before giving up.
+    async fn cn_quota(
+        &self,
+        home: &Path,
+        pat: &str,
+        proxy: Option<&str>,
+    ) -> Result<Value, String> {
+        let token = self.session_token(home, pat, proxy).await?;
+        let usage = match self.cn_usage(&token, proxy).await {
+            Err(CnError::Unauthorized) => {
+                self.forget_session_token(home);
+                let token = self.session_token(home, pat, proxy).await?;
+                self.cn_usage(&token, proxy).await
+            }
+            other => other,
+        };
+        let (quota, plan) = usage.map_err(|e| e.to_string())?;
+        Ok(cn_usage_answer(&quota, &plan))
+    }
+
+    /// Quota and plan together; the plan only names the tier, so a failing plan call must not
+    /// cost the quota.
+    async fn cn_usage(&self, token: &str, proxy: Option<&str>) -> Result<(Value, Value), CnError> {
+        let (quota, plan) = tokio::join!(
+            cn_call(
+                reqwest::Method::GET,
+                CN_QUOTA_PATH,
+                Some(token),
+                None,
+                proxy
+            ),
+            cn_call(reqwest::Method::GET, CN_PLAN_PATH, Some(token), None, proxy),
+        );
+        Ok((quota?, plan.unwrap_or(Value::Null)))
+    }
+
+    /// The session token for this account home. It is kept in memory and renewed before it
+    /// expires, so a quota read costs one call instead of three.
+    async fn session_token(
+        &self,
+        home: &Path,
+        pat: &str,
+        proxy: Option<&str>,
+    ) -> Result<String, String> {
+        let remembered = self.job_tokens.lock().unwrap().get(home).cloned();
+        let step = token_step(remembered.as_ref(), Utc::now());
+        if step == TokenStep::Use
+            && let Some(token) = remembered
+        {
+            return Ok(token.token);
+        }
+        let refreshed = match (
+            step,
+            remembered.as_ref().and_then(|t| t.refresh_token.as_deref()),
+        ) {
+            (TokenStep::Refresh, Some(refresh)) => self
+                .exchange(
+                    CN_JOB_TOKEN_REFRESH_PATH,
+                    &serde_json::json!({ "refresh_token": refresh }),
+                    proxy,
+                )
+                .await
+                .ok(),
+            _ => None,
+        };
+        let token = match refreshed {
+            Some(token) => token,
+            None => {
+                self.exchange(
+                    CN_JOB_TOKEN_PATH,
+                    &serde_json::json!({ "personal_token": pat }),
+                    proxy,
+                )
+                .await?
+            }
+        };
+        let value = token.token.clone();
+        self.job_tokens
+            .lock()
+            .unwrap()
+            .insert(home.to_path_buf(), token);
+        Ok(value)
+    }
+
+    async fn exchange(
+        &self,
+        path: &str,
+        body: &Value,
+        proxy: Option<&str>,
+    ) -> Result<JobToken, String> {
+        let answer = cn_call(reqwest::Method::POST, path, None, Some(body), proxy)
+            .await
+            .map_err(|e| e.to_string())?;
+        parse_job_token(&answer, Utc::now())
+            .ok_or_else(|| "the gateway's answer carries no session token".to_owned())
+    }
+
+    fn forget_session_token(&self, home: &Path) {
+        self.job_tokens.lock().unwrap().remove(home);
     }
 }
 
@@ -578,7 +798,7 @@ impl AccountProvider for QoderAccounts {
                 reset_credit_hint: None,
                 copy_import_hint: None,
                 token_hint: Some(
-                    "Qoder CN 的 CLI 不提供额度接口。粘贴一个个人访问令牌（在 https://qoder.cn/account/integrations 创建，需与当前登录的是同一账号）后，CrossAgents 直连账号接口读取套餐额度。令牌只保存在该账号目录里，不会出现在任何接口响应或日志中。"
+                    "Qoder CN 的 CLI 不提供额度接口。粘贴一个个人访问令牌（在 https://qoder.cn/account/integrations 创建，需与当前登录的是同一账号）后，CrossAgents 会先向厂商换取一个短期会话令牌，再直连账号接口读取套餐额度。令牌只保存在该账号目录里，不会出现在任何接口响应或日志中。"
                         .into(),
                 ),
                 sites: Vec::new(),
@@ -807,6 +1027,7 @@ impl AccountProvider for QoderAccounts {
             Some(token) => write_token(&account.home, token)?,
             None => remove_token(&account.home)?,
         }
+        self.forget_session_token(&account.home);
         self.forget_status(account);
         Ok(())
     }
@@ -993,13 +1214,138 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cn_gateway_camel_case_answer_reads_through_the_shared_quota_reader() {
+        let answer = cn_usage_answer(
+            &json!({
+                "userQuota": { "total": 3000, "used": 698, "remaining": 2302, "percentage": 23.3 },
+                "totalUsagePercentage": 23.3,
+                "isQuotaExceeded": false,
+                "expiresAt": 1_796_918_400_000i64,
+            }),
+            &json!({ "user_type": "teams", "plan_tier_name": "Teams" }),
+        );
+        let limits = qoder_native::qoder_usage_limits(&answer).unwrap();
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].remaining, Some(2302.0));
+        assert_eq!(limits.plan.as_deref(), Some("teams"));
+        assert!(limits.reached.is_none());
+    }
+
+    #[test]
+    fn reads_the_session_token_answer_in_both_shapes() {
+        let now = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stamped = parse_job_token(
+            &json!({
+                "token": "jt-1",
+                "expires_at": "2026-12-06T00:00:00Z",
+                "refresh_token": "jrt-1",
+                "refresh_token_expires_at": "2026-12-07T00:00:00Z",
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(stamped.token, "jt-1");
+        assert_eq!(stamped.refresh_token.as_deref(), Some("jrt-1"));
+        assert_eq!(stamped.expires_at, now + chrono::Duration::days(1));
+        assert_eq!(
+            stamped.refresh_expires_at,
+            Some(now + chrono::Duration::days(2))
+        );
+
+        let spanned = parse_job_token(
+            &json!({
+                "token": " jt-2 ",
+                "expires_in": 86_400_000,
+                "refresh_token": "jrt-2",
+                "refresh_token_expires_in": 172_800_000,
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(spanned.token, "jt-2");
+        assert_eq!(spanned.expires_at, now + chrono::Duration::days(1));
+        assert_eq!(
+            spanned.refresh_expires_at,
+            Some(now + chrono::Duration::days(2))
+        );
+
+        assert!(parse_job_token(&json!({ "code": "TOKEN_INVALID" }), now).is_none());
+        assert_eq!(
+            parse_job_token(&json!({ "token": "jt-3" }), now)
+                .unwrap()
+                .expires_at,
+            now
+        );
+    }
+
+    #[test]
+    fn a_session_token_is_used_then_refreshed_then_exchanged() {
+        let now = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let live = JobToken {
+            token: "jt".into(),
+            refresh_token: Some("jrt".into()),
+            expires_at: now + chrono::Duration::hours(1),
+            refresh_expires_at: Some(now + chrono::Duration::hours(2)),
+        };
+        assert_eq!(token_step(None, now), TokenStep::Exchange);
+        assert_eq!(token_step(Some(&live), now), TokenStep::Use);
+        assert_eq!(
+            token_step(
+                Some(&JobToken {
+                    expires_at: now + chrono::Duration::seconds(30),
+                    ..live.clone()
+                }),
+                now
+            ),
+            TokenStep::Refresh
+        );
+        assert_eq!(
+            token_step(
+                Some(&JobToken {
+                    expires_at: now,
+                    refresh_expires_at: Some(now),
+                    ..live.clone()
+                }),
+                now
+            ),
+            TokenStep::Exchange
+        );
+        assert_eq!(
+            token_step(
+                Some(&JobToken {
+                    expires_at: now,
+                    refresh_token: None,
+                    ..live
+                }),
+                now
+            ),
+            TokenStep::Exchange
+        );
+    }
+
     #[tokio::test]
     async fn a_pasted_token_stays_in_the_account_home_and_only_qoder_cn_takes_one() {
         let home = tempfile::tempdir().unwrap();
         let account = account(home.path().to_path_buf());
         let cn = QoderAccounts::with_command(QoderRegion::China, None);
+        cn.job_tokens.lock().unwrap().insert(
+            account.home.clone(),
+            JobToken {
+                token: "jt".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                refresh_expires_at: None,
+            },
+        );
         cn.set_token(&account, Some("  pt-token\n")).await.unwrap();
         assert_eq!(read_token(&account.home).as_deref(), Some("pt-token"));
+        // A new pasted token must not be read with the session token of the old one.
+        assert!(cn.job_tokens.lock().unwrap().is_empty());
         cn.set_token(&account, None).await.unwrap();
         assert!(read_token(&account.home).is_none());
         cn.set_token(&account, None).await.unwrap();
