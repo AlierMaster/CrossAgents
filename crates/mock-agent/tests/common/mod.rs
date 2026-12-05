@@ -179,6 +179,13 @@ pub fn crossagents_bin() -> std::path::PathBuf {
     path
 }
 
+/// The `crossagents-hub` binary: what a hub starts itself with (`runtime-host`, `mcp`, the
+/// vendor login helpers). The same `cargo build -p crossagents-cli` makes it, so this asks
+/// [`crossagents_bin`] first and only swaps the file name.
+pub fn crossagents_hub_bin() -> std::path::PathBuf {
+    crossagents_bin().with_file_name(format!("crossagents-hub{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// `bin` is at least as new as every `.rs` and `Cargo.toml` under `crates/` (and the
 /// workspace's manifests), so a build would change nothing.
 fn built_with_sources(bin: &std::path::Path) -> bool {

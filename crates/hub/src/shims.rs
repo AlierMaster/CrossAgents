@@ -2,8 +2,8 @@
 //! agent types goes through the executor (`docs/tasks/LOCKS.md` §4.6).
 //!
 //! ```text
-//! <home>/shims/<version>/cargo(.exe)  a hard link to the crossagents executable (a copy
-//!                                     when the file system gives no hard link)
+//! <home>/shims/<version>/cargo(.exe)  a hard link to the hub executable (a copy when the
+//!                                     file system gives no hard link)
 //! ```
 //!
 //! A run worktree's `PATH` starts with that directory (`workspace::worktree_env`), so `cargo`

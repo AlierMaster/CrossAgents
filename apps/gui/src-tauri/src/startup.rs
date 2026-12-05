@@ -18,7 +18,7 @@ pub struct BundledHub {
 }
 
 impl BundledHub {
-    pub async fn ensure_running(&self, client: &Client, shipped: &Version) -> Result<(), String> {
+    pub async fn ensure_running(&self, client: &Client) -> Result<(), String> {
         let mut last_attempt = self.last_attempt.lock().await;
         if let Some((when, result)) = &*last_attempt
             && when.elapsed() < Duration::from_secs(if result.is_ok() { 5 } else { 30 })
@@ -39,14 +39,12 @@ impl BundledHub {
         } else {
             false
         };
-        let shipped = shipped.clone();
         let result = tauri::async_runtime::spawn_blocking(move || {
             let replace = if healthy {
                 let home = hub_home()?;
-                let Some(upgrade) = running(&home).filter(|hub| {
-                    inside(&hub.exe, &home.join("bin"))
-                        && Version::parse(&hub.version).is_ok_and(|version| version < shipped)
-                }) else {
+                // A bundled binary that cannot report its version leaves a healthy Hub alone.
+                let Some(upgrade) = shipped_version().ok().and_then(|shipped| outdated(&home, &shipped))
+                else {
                     return Ok(());
                 };
                 Some(upgrade)
@@ -116,14 +114,32 @@ fn inside(file: &Path, base: &Path) -> bool {
         .is_some_and(|(file, base)| file.starts_with(&base) && file != base)
 }
 
-pub async fn development_hub(shipped: &Version) -> Option<serde_json::Value> {
-    let shipped = shipped.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+/// The version the bundled Hub binary reports for itself. The desktop app's own version says
+/// nothing about it: the two are released independently.
+fn shipped_version() -> Result<Version, String> {
+    let exe = shipped_executable()?;
+    let version = version_of(&exe).map_err(|err| err.to_string())?;
+    let version = version.ok_or("随附的 Hub 没有报告版本号")?;
+    Version::parse(&version).map_err(|err| err.to_string())
+}
+
+/// The running Hub the bundled binary should replace: one installed under `<home>/bin` that is
+/// older than it. A development Hub under `<home>/shadow` and a newer self-upgraded one stay.
+fn outdated(home: &Path, shipped: &Version) -> Option<Running> {
+    running(home).filter(|hub| {
+        inside(&hub.exe, &home.join("bin"))
+            && Version::parse(&hub.version).is_ok_and(|version| version < *shipped)
+    })
+}
+
+pub async fn development_hub() -> Option<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(|| {
         let home = hub_home().ok()?;
         let hub = running(&home)?;
+        let shipped = shipped_version().ok()?;
         inside(&hub.exe, &home.join("shadow")).then(|| {
             serde_json::json!({
-                "exe": hub.exe, "running": hub.version, "shipped": shipped,
+                "exe": hub.exe, "running": hub.version, "shipped": shipped.to_string(),
             })
         })
     })
@@ -132,10 +148,20 @@ pub async fn development_hub(shipped: &Version) -> Option<serde_json::Value> {
     .flatten()
 }
 
+/// The Hub binary this desktop app ships: the `crossagents-hub` sidecar beside the app's own
+/// executable. It is a build of its own, versioned apart from this app.
 fn shipped_executable() -> Result<PathBuf, String> {
     Ok(std::env::current_exe()
         .map_err(|err| err.to_string())?
-        .with_file_name(hub_executable()))
+        .with_file_name(hub_sidecar()))
+}
+
+fn hub_sidecar() -> &'static str {
+    if cfg!(windows) {
+        "crossagents-hub.exe"
+    } else {
+        "crossagents-hub"
+    }
 }
 
 fn start(replace: Option<Running>) -> Result<(), String> {
@@ -212,6 +238,8 @@ fn newest_installed(home: &Path, shipped: &Version) -> Option<PathBuf> {
     best.map(|(_, exe)| exe)
 }
 
+/// The name a Hub is installed under (`<home>/bin/<version>/`): a hub upgrades itself into
+/// this name and older desktops look for it there, so it stays what it always was.
 fn hub_executable() -> &'static str {
     if cfg!(windows) {
         "crossagents.exe"
@@ -220,10 +248,12 @@ fn hub_executable() -> &'static str {
     }
 }
 
+/// The version a binary reports for itself, which is the last word of its `--version` line
+/// (`crossagents-hub 0.4.0`) whatever the binary is called.
 fn version_of(exe: &Path) -> std::io::Result<Option<String>> {
     let output = run(exe, &["--version"], None)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.trim().strip_prefix("crossagents ");
+    let version = text.split_whitespace().next_back();
     Ok(version
         .filter(|value| {
             output.status.success()
@@ -291,5 +321,45 @@ mod tests {
         );
         let up_to_date = Version::parse("0.3.31").unwrap();
         assert_eq!(newest_installed(home, &up_to_date), None);
+    }
+
+    fn hub_json(home: &Path, exe: &Path, version: &str) {
+        fs::write(
+            home.join("hub.json"),
+            serde_json::json!({ "pid": 1, "exe": exe, "version": version }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn outdated_replaces_only_an_older_hub_installed_under_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let exe = home.join("bin").join("0.3.29").join(hub_executable());
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"bin").unwrap();
+        hub_json(home, &exe, "0.3.29");
+
+        assert!(outdated(home, &Version::parse("0.3.30").unwrap()).is_some());
+        // The bundled binary is the same version or older: the running Hub stays.
+        assert!(outdated(home, &Version::parse("0.3.29").unwrap()).is_none());
+        assert!(outdated(home, &Version::parse("0.3.28").unwrap()).is_none());
+    }
+
+    #[test]
+    fn outdated_leaves_a_development_hub_and_an_unreadable_version_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dev = home.join("shadow").join("abc123").join(hub_executable());
+        fs::create_dir_all(dev.parent().unwrap()).unwrap();
+        fs::write(&dev, b"bin").unwrap();
+        hub_json(home, &dev, "0.0.1");
+        assert!(outdated(home, &Version::parse("9.9.9").unwrap()).is_none());
+
+        let installed = home.join("bin").join("0.3.29").join(hub_executable());
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, b"bin").unwrap();
+        hub_json(home, &installed, "not-a-version");
+        assert!(outdated(home, &Version::parse("9.9.9").unwrap()).is_none());
     }
 }

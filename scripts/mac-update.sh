@@ -168,6 +168,8 @@ if ! codesign --verify --deep --strict "$new" 2>/dev/null; then
   codesign --verify --deep --strict "$new" || die "签名校验没过，不装"
 fi
 [ -x "$link_bin" ] || die "包里缺 crossagents-link，不装"
+hub_bin="${link_bin%/*}/crossagents-hub"
+[ -x "$hub_bin" ] || die "包里缺 crossagents-hub（Hub 二进制），不装"
 
 # ------------------------------------------------------------------ 替换
 if [ "$running" = yes ]; then

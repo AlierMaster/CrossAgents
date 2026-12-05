@@ -7,7 +7,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{MOCK_AGENT, TestHub, crossagents_bin, hub_permit, mock_plugins, wait_limit};
+use common::{MOCK_AGENT, TestHub, crossagents_hub_bin, hub_permit, mock_plugins, wait_limit};
 use crossagents_api_types::{Event, EventKind, StopReason};
 use crossagents_core::DriverKind;
 use crossagents_hub::{HubConfig, Paths};
@@ -47,7 +47,7 @@ fn config(paths: &Paths, builtin_node: bool) -> HubConfig {
     // The hub runs its own node or drives the drivers directly (B1.2); each scenario runs both ways.
     config.builtin_node = builtin_node;
     config.runtime_host = Some(vec![
-        crossagents_bin().display().to_string(),
+        crossagents_hub_bin().display().to_string(),
         "runtime-host".into(),
     ]);
     config

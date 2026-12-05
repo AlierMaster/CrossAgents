@@ -123,7 +123,7 @@ Use the interactive setup wizard to check your environment, sign in, inspect quo
 crossagents setup codex
 ```
 
-Or start the `hub` and orchestrate runs manually:
+Or start the `hub` and orchestrate runs manually. The `hub` is a separate binary, `crossagents-hub` (it sits beside the CLI, and `crossagents hub …` runs it), with a version line of its own: it can be upgraded without reinstalling the desktop app:
 
 ```sh
 # 1. Start the background hub

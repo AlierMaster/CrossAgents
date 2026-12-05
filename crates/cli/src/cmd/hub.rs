@@ -1,4 +1,4 @@
-use std::process::Stdio;
+use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -58,6 +58,42 @@ pub enum HubCommand {
         #[arg(long)]
         fallback_exe: Option<std::path::PathBuf>,
     },
+}
+
+/// `crossagents hub …` is the Hub binary's own command: run the one beside this executable with
+/// the arguments as they were typed and hand back its exit code, so that scripts, docs and the
+/// desktop shell keep working with the command line they know.
+pub fn delegate() -> ExitCode {
+    match run_hub_beside(std::env::args_os().skip(1)) {
+        Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the Hub binary beside this executable with `args` and waits for it.
+fn run_hub_beside(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<std::process::ExitStatus> {
+    let exe = std::env::current_exe().context("cannot locate the crossagents executable")?;
+    let hub = exe.with_file_name(format!("crossagents-hub{}", std::env::consts::EXE_SUFFIX));
+    if !hub.is_file() {
+        bail!(
+            "the Hub binary {} is missing: it has to sit beside {}",
+            hub.display(),
+            exe.display()
+        );
+    }
+    // The Hub passes its std handles on to the hub process it starts, so ours must not travel
+    // with it: `$(crossagents hub start)` would then wait for a hub that never exits. It still
+    // gets our stdio: the standard library duplicates the handles it passes.
+    crossagents_drivers::process::stop_inheriting_std_handles();
+    std::process::Command::new(&hub)
+        .args(args)
+        .status()
+        .with_context(|| format!("cannot run {}", hub.display()))
 }
 
 pub async fn run(ctx: &Context, cmd: HubCommand) -> Result<()> {
@@ -130,12 +166,24 @@ async fn running_hub(paths: &Paths) -> Result<Option<(HubFile, HealthResponse)>>
     }
 }
 
-/// Starts the hub unless it is already running.
+/// Starts the hub unless it is already running. Starting one is the Hub binary's job, so this
+/// runs the one beside this executable: `crossagents setup` is the only caller, and it asks for
+/// a hub without the person naming one.
 pub async fn ensure_running(ctx: &Context) -> Result<()> {
     if running_hub(&ctx.paths).await?.is_some() {
         return Ok(());
     }
-    start(ctx).await
+    let mut args = vec![
+        std::ffi::OsString::from("hub"),
+        std::ffi::OsString::from("start"),
+    ];
+    if ctx.json {
+        args.push(std::ffi::OsString::from("--json"));
+    }
+    if !run_hub_beside(args)?.success() {
+        bail!("the hub did not start; run `crossagents hub start` to see why");
+    }
+    Ok(())
 }
 
 async fn start(ctx: &Context) -> Result<()> {

@@ -150,7 +150,7 @@ async fn dev_hub(
 ) -> Result<Option<serde_json::Value>, String> {
     #[cfg(feature = "bundled-hub")]
     if !remote.is_remote() {
-        return Ok(startup::development_hub(&app.package_info().version).await);
+        return Ok(startup::development_hub().await);
     }
     let _ = (app, remote);
     Ok(None)
@@ -187,7 +187,7 @@ async fn hub_events(
     if !remote.is_remote() {
         relay
             .startup
-            .ensure_running(&client, &app.package_info().version)
+            .ensure_running(&client)
             .await?;
     }
     let _ = app;

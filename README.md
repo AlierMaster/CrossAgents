@@ -123,7 +123,7 @@ Windows 安装版打开即用，自带的 `hub` 会在后台自动启动：
 crossagents setup codex
 ```
 
-也可以手动启动 `hub` 并管理协同编排：
+也可以手动启动 `hub` 并管理协同编排。`hub` 是独立的二进制 `crossagents-hub`（与 CLI 同目录，`crossagents hub …` 运行的正是它），有自己的版本线，可以单独升级而不必重装桌面端：
 
 ```sh
 # 1. 启动后台 hub

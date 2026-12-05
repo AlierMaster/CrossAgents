@@ -68,12 +68,14 @@ jobs:
           npm run tauri:bundle
           ls -la src-tauri/target/release/bundle/dmg src-tauri/target/release/bundle/macos
 
-      - name: 包里有 crossagents-link
+      - name: 包里有 crossagents-link 和 crossagents-hub
         working-directory: apps/gui/src-tauri/target/release/bundle/macos
         run: |
-          bin="CrossAgents.app/Contents/MacOS/crossagents-link"
-          test -x "$bin" || { echo "缺 $bin"; exit 1; }
-          "$bin" --version
+          for name in crossagents-link crossagents-hub; do
+            bin="CrossAgents.app/Contents/MacOS/$name"
+            test -x "$bin" || { echo "缺 $bin"; exit 1; }
+            "$bin" --version
+          done
 
       - name: 整理 Mac 产物名
         working-directory: apps/gui/src-tauri/target/release/bundle

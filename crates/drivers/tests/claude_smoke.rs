@@ -5,7 +5,7 @@
 //! CROSSAGENTS_SMOKE_CLAUDE_CONFIG_DIR=<dir>   optional; the default is Claude Code's own login
 //! CROSSAGENTS_SMOKE_MODEL=<model>             optional, default haiku
 //! CROSSAGENTS_SMOKE_CLAUDE=<launch command>   optional, default `claude` (or the app's copy)
-//! CROSSAGENTS_SMOKE_HOST=<crossagents exe>    optional, enables the hosted smoke test
+//! CROSSAGENTS_SMOKE_HOST=<crossagents-hub exe>  optional, enables the hosted smoke test
 //! cargo test -p crossagents-drivers --test claude_smoke -- --ignored --test-threads=1
 //! ```
 //!

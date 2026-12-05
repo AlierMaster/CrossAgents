@@ -102,7 +102,7 @@ impl RpcHandler for McpProxy {
             "initialize" => Ok(json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "crossagents", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "crossagents", "version": crossagents_hub::VERSION },
                 "instructions": "CrossAgents collaboration and built-in browser tools: talk to teammates, submit plans, report task results, and drive the desktop window's built-in browser or connected Chrome tabs via `browser_*`."
             })),
             "ping" => Ok(json!({})),

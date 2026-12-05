@@ -5,9 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "crossagents_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "crossagents"
 path = "src/main.rs"
+
+# The Hub server: what the hub upgrades on its own and what the desktop shell ships beside
+# the CLI. Both executables are this package, so one build makes the pair.
+[[bin]]
+name = "crossagents-hub"
+path = "src/bin/crossagents-hub.rs"
 
 [dependencies]
 anyhow.workspace = true

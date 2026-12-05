@@ -11,7 +11,6 @@ if (!windows && process.platform !== "darwin") throw new Error("Tauri desktop bu
 const host = execFileSync("rustc", ["-vV"], { cwd: repo, encoding: "utf8" })
   .split(/\r?\n/).find((line) => line.startsWith("host: "))?.slice(6);
 if (!host) throw new Error("Could not determine the Rust host target");
-const version = JSON.parse(readFileSync(join(gui, "package.json"), "utf8")).version;
 const run = (program, args, cwd = gui) => execFileSync(program, args, { cwd, stdio: "inherit" });
 const npm = (args) => run(process.execPath, [process.env.npm_execpath, ...args]);
 
@@ -22,10 +21,20 @@ const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--f
 const suffix = windows ? ".exe" : "";
 const binaries = join(gui, "src-tauri", "binaries");
 mkdirSync(binaries, { recursive: true });
-for (const name of ["crossagents", "crossagents-link"]) {
+// The desktop and the CLI it ships are one version; the Hub is a build of its own, and the
+// desktop reads its version from the binary at startup.
+const expected = {
+  crossagents: JSON.parse(readFileSync(join(gui, "package.json"), "utf8")).version,
+  "crossagents-hub": /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(repo, "crates", "hub", "Cargo.toml"), "utf8"))?.[1],
+};
+for (const name of ["crossagents", "crossagents-link", "crossagents-hub"]) {
   const source = join(metadata.target_directory, "release", name + suffix);
   const output = execFileSync(source, ["--version"], { encoding: "utf8" }).trim();
-  if (output.split(/\s+/).at(-1) !== version) throw new Error(`${name} version does not match GUI ${version}: ${output}`);
+  const version = output.split(/\s+/).at(-1) ?? "";
+  if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error(`${name} did not report a version: ${output}`);
+  if (expected[name] && version !== expected[name]) {
+    throw new Error(`${name} reports ${version}, but ${expected[name]} was expected`);
+  }
   copyFileSync(source, join(binaries, `${name}-${host}${suffix}`));
 }
 

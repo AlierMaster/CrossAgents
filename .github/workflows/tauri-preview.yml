@@ -46,6 +46,7 @@ jobs:
           app="apps/gui/src-tauri/target/release/bundle/macos/CrossAgents.app/Contents/MacOS"
           "$app/crossagents" --version
           "$app/crossagents-link" --version
+          "$app/crossagents-hub" --version
       - uses: actions/upload-artifact@v4
         with:
           name: CrossAgents-Tauri-${{ runner.os }}

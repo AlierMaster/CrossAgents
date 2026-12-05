@@ -22,13 +22,18 @@ test("Tauri is the sole desktop shell and Electron is removed", () => {
   assert.equal(tauriConf.build.frontendDist, "../dist-tauri");
   assert.equal(tauriBundleConf.bundle.active, true);
   assert.deepEqual(tauriBundleConf.bundle.targets, ["nsis", "app", "dmg"]);
-  assert.deepEqual(tauriBundleConf.bundle.externalBin, ["binaries/crossagents", "binaries/crossagents-link"]);
+  assert.deepEqual(tauriBundleConf.bundle.externalBin, ["binaries/crossagents", "binaries/crossagents-link", "binaries/crossagents-hub"]);
 });
 
-test("GUI and Cargo workspace versions stay aligned", () => {
-  const cargoVersion = /\[workspace\.package\][^[]*?\nversion\s*=\s*"([^"]+)"/.exec(cargoToml)?.[1];
-  assert.ok(cargoVersion, "missing [workspace.package].version in Cargo.toml");
-  assert.equal(pkg.version, cargoVersion);
+test("the desktop and the CLI it ships are one version, the Hub has its own", () => {
+  const workspaceVersion = /\[workspace\.package\][^[]*?\nversion\s*=\s*"([^"]+)"/.exec(cargoToml)?.[1];
+  assert.ok(workspaceVersion, "missing [workspace.package].version in Cargo.toml");
+  assert.equal(pkg.version, workspaceVersion, "the desktop and the CLI ship as one version");
+  const hubToml = readFileSync(new URL("crates/hub/Cargo.toml", repoDir), "utf8");
+  const hubVersion = /^version\s*=\s*"([^"]+)"/m.exec(hubToml)?.[1];
+  assert.ok(hubVersion, "missing version in crates/hub/Cargo.toml");
+  // Released apart from the desktop, so it only has to be well-formed.
+  for (const version of [pkg.version, hubVersion]) assert.match(version, /^\d+\.\d+\.\d+$/);
 });
 
 test("shared desktop Hub route allowlist validates cleanly and blocks sensitive routes", () => {

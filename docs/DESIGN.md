@@ -548,6 +548,9 @@ crossagents task ls|show|accept|reject        # 人当 Planner 时用
 crossagents events [--follow] | usage [--by ...]
 ```
 
+`hub …` 由独立的 `crossagents-hub` 二进制提供（与 `crossagents` 同目录，命令行只是照原样转交）；
+它有自己的版本线，可以单独升级而不必重装桌面端。
+
 ## 12. 存储、安全与成本
 
 - SQLite：profiles、sessions、runs、tasks、messages、events。
@@ -561,7 +564,7 @@ crossagents events [--follow] | usage [--by ...]
 - `core`：新增 `Driver` trait（含 `adopt`）、能力表、统一会话事件、退出原因 `ExitCause`。
 - `drivers`：`codex_native`（见 [N1](tasks/N1.md)）、`claude_native`（见 [N3](tasks/N3.md)）、`codebuddy_native`（包装 `claude_native`）、`qoder_native`（包装 `claude_native`，见 [qoder-cli](research/qoder-cli.md)）、`cursor_native`（见 [cursor-cli](research/cursor-cli.md)）、`gemini_native`（见 [gemini-cli](research/gemini-cli.md)）、`antigravity_native`（见 [antigravity-cli](research/antigravity-cli.md)）、`acp`（即 `acp-generic`，以后改为一进程多会话）；`claude_native` 直接说 stream-json 控制协议，不需要侧车。
   `host` 是运行时宿主（宿主进程本体 `serve`、帧协议 `wire`、Windows Job Object `job`、hub 侧的 `client`：discover / adopt / leave），`launch` 负责脱离 hub 拉起宿主。
-- `hub`：`runtime` 里的 `recover` 负责重启接管；`cli` 多一个隐藏子命令 `crossagents runtime-host`。
+- `hub`：`runtime` 里的 `recover` 负责重启接管；`crossagents-hub` 多一个隐藏子命令 `runtime-host`。
 - `orchestrator`：固定 Pipeline 改为工具驱动的编排 + 停止条件。
 - `mock-agent`：同时模拟 ACP 与 Codex app-server 两种协议，供测试使用；`tests/adopt.rs` 覆盖 hub 重启接管与宿主被杀后的 `interrupted`。
 
