@@ -15,6 +15,7 @@
 //
 // 顺序是故意这样排的：先在本地提交打 tag，打包发布成功之后才 push。发布失败时远端仍然干净，
 // 删掉本地 tag 重来即可；反过来先 push 的话，远端会留下一个没有对应安装包的 tag。
+// release 先建成草稿，资产核对齐全之后才公开：打包或上传中途失败不会让老客户端解析到半成品。
 
 import { execFileSync, execSync } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, scryptSync, sign } from "node:crypto";
@@ -244,15 +245,27 @@ try {
   console.warn("  读不到上一个 release；另一条线的清单可能带不过来");
 }
 
-// 先把 release 建出来再上传产物，避免并发创建冲突或半成品上传。
-step(`在 ${RELEASES_REPO} 建 ${tag}`);
+// 先建草稿 release 再上传产物：中途失败时老客户端解析 releases/latest/download/... 不会 404，
+// 也不会在远端留下一个空 release。
+step(`在 ${RELEASES_REPO} 建草稿 ${tag}`);
 try {
   execFileSync("gh", ["release", "view", tag, "--repo", RELEASES_REPO], { stdio: "pipe", env: ghEnv });
   console.log("  已存在，直接用");
 } catch {
   execFileSync(
     "gh",
-    ["release", "create", tag, "--repo", RELEASES_REPO, "--title", released, "--notes", `CrossAgents ${released}`],
+    [
+      "release",
+      "create",
+      tag,
+      "--repo",
+      RELEASES_REPO,
+      "--title",
+      released,
+      "--notes",
+      `CrossAgents ${released}`,
+      "--draft",
+    ],
     { stdio: "inherit", env: ghEnv },
   );
 }
@@ -283,8 +296,9 @@ if (guiNext) {
     });
   } catch {
     die(
-      `打包失败。远端还没有被改动过，本地回到发版前：\n` +
+      `打包失败。草稿 ${tag} 还留在 ${RELEASES_REPO}（对外不可见），本地回到发版前：\n` +
         `  git tag -d ${tag} && git reset --hard HEAD~1\n` +
+        `  gh release delete ${tag} --repo ${RELEASES_REPO} --yes\n` +
         `修好之后重跑 node scripts/release.mjs ${guiNext}`,
     );
   }
@@ -404,8 +418,9 @@ try {
   );
 } catch {
   die(
-    `上传失败。远端还没有推 main/tag，本地回到发版前：\n` +
-      `  git tag -d ${tag} && git reset --hard HEAD~1`,
+    `上传失败。草稿 ${tag} 还留在 ${RELEASES_REPO}（对外不可见），远端还没推 main/tag，本地回到发版前：\n` +
+      `  git tag -d ${tag} && git reset --hard HEAD~1\n` +
+      `  gh release delete ${tag} --repo ${RELEASES_REPO} --yes`,
   );
 }
 
@@ -423,9 +438,22 @@ for (const a of release.assets) console.log(`  · ${a.name} (${(a.size / 1048576
 
 const missing = want.filter((w) => !release.assets.some((a) => a.name === w));
 if (missing.length) {
-  die(`release 缺少：${missing.join("、")}`);
+  die(`release 缺少：${missing.join("、")}（草稿还留在 ${RELEASES_REPO}，不要公开它）`);
 }
-if (release.isDraft) {
+
+// 资产齐了才公开：公开之后老客户端就能解析到 releases/latest/download/...。
+step("公开 " + tag);
+execFileSync("gh", ["release", "edit", tag, "--repo", RELEASES_REPO, "--draft=false"], {
+  stdio: "inherit",
+  env: ghEnv,
+});
+const published = JSON.parse(
+  execFileSync("gh", ["release", "view", tag, "--repo", RELEASES_REPO, "--json", "isDraft"], {
+    encoding: "utf8",
+    env: ghEnv,
+  }),
+);
+if (published.isDraft) {
   die(`还是草稿，没人能下载：gh release edit ${tag} --repo ${RELEASES_REPO} --draft=false`);
 }
 
