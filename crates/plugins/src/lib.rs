@@ -25,6 +25,7 @@ pub mod builtin;
 pub mod claude_account;
 pub mod codebuddy_account;
 pub mod codex_account;
+pub mod commands;
 pub mod cursor_account;
 pub mod external_account;
 pub mod gemini_account;
@@ -45,6 +46,7 @@ use crossagents_core::{
 use crossagents_drivers::locate::{Cli, Install, Locator};
 use serde::{Deserialize, Deserializer};
 
+pub use commands::{PluginCommandsConfig, merge_command_lists, resolve_commands};
 pub use external_account::ExternalAccountProvider;
 pub use vendor::{
     DriverBuildContext, DriverFactory, DriverFactoryRegistry, VendorContext, VendorDescriptor,
@@ -184,6 +186,9 @@ pub struct PluginConfig {
     /// Which project rules files the CLI loads natively so the hub avoids duplicating them.
     #[serde(default)]
     pub rules: NativeRulesConfig,
+    /// Declarative slash command catalog and skill/command directories (vendor-source updatable).
+    #[serde(default, deserialize_with = "manifest::deserialize_commands")]
+    pub commands: PluginCommandsConfig,
     /// Extra vendor-specific instructions explaining how to invoke mounted MCP tools.
     #[serde(default)]
     pub mcp_tool_instructions: Option<String>,
@@ -353,6 +358,7 @@ impl PluginConfig {
         if over.rules != NativeRulesConfig::default() {
             self.rules = over.rules.clone();
         }
+        self.commands.merge(&over.commands);
         if over.mcp_tool_instructions.is_some() {
             self.mcp_tool_instructions = over.mcp_tool_instructions.clone();
         }

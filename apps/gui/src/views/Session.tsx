@@ -61,7 +61,7 @@ import { useHubData } from "../hub";
 import { useAgentRunningJobs } from "../jobs";
 import { isRemoteNodeId, normalizeNodeOs, useNodes } from "../nodes";
 import { OsIcon } from "../osIcon";
-import { ContextUsageButton, useCompact } from "../contextusage";
+import { ContextUsageButton, hasContextWindow, useCompact } from "../contextusage";
 import { homeOf, isChat, wsKey } from "../workspace";
 import { ProfileEditor } from "./Agents";
 import { Composer, QueuePanel } from "./SessionComposer";
@@ -729,7 +729,7 @@ function Header({
         {/* Always an entry: the meter opens usage and 压缩上下文; over half full the header keeps
             a conspicuous button of its own. */}
         {!rail && <ContextUsageButton agent={agent} usage={usage} variant="topbar" />}
-        {agent.status === "idle" && usage && usage.size > 0 && usage.used / usage.size >= 0.5 && (
+        {agent.status === "idle" && usage && hasContextWindow(usage) && usage.used / usage.size >= 0.5 && (
           <button className="ghost small" disabled={compact.busy} onClick={() => void compact.compact()} title="让 agent 把历史压缩成摘要，腾出上下文" aria-label="压缩上下文">
             <span className="row" style={{ gap: 5 }}>
               <Icon name="shrink" size={13} />

@@ -54,3 +54,57 @@ upgrade = ["agy", "update"]
 
 [rules]
 files = ["AGENTS.md"]
+
+[commands]
+skill_dirs = [
+    ".agents/skills",
+    ".gemini/skills",
+    "~/.gemini/antigravity-cli/skills",
+    "~/.gemini/skills",
+    "~/.agents/skills",
+]
+
+[[commands.builtin]]
+name = "goal"
+description = "运行直到目标彻底完成（适合长程任务）"
+
+[[commands.builtin]]
+name = "compact"
+description = "立即压缩对话历史，释放上下文窗口"
+
+[[commands.builtin]]
+name = "plan"
+description = "执行前先逐步制定详细计划"
+
+[[commands.builtin]]
+name = "grill-me"
+description = "通过交互式追问对齐设计方案与关键决策"
+
+[[commands.builtin]]
+name = "schedule"
+description = "设置一次性定时提醒或周期性定时任务"
+
+[[commands.builtin]]
+name = "browser"
+description = "调用浏览器子代理浏览网页或操作 Web 应用"
+
+[[commands.builtin]]
+name = "teamwork"
+description = "组织多代理团队并行协同处理大型项目"
+
+[[commands.builtin]]
+name = "learn"
+description = "总结当前配置或纠偏经验并持久化为技能或规则"
+
+[[commands.builtin]]
+name = "boost"
+description = "启动深度思考与多视角校验的复杂任务编排"
+
+[[commands.builtin]]
+name = "swarm"
+description = "启动共享消息板的多代理协作集群（配额消耗较高）"
+
+[[commands.builtin]]
+name = "run-workflow"
+description = "用 Python 工作流脚本编排多代理并行与流水线任务"
+kind = "skill"

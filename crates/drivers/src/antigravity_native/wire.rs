@@ -51,6 +51,10 @@ impl Step {
     pub fn is_tool(&self) -> bool {
         self.step_type == "tool"
     }
+
+    pub fn is_checkpoint(&self) -> bool {
+        self.step_type == "checkpoint"
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

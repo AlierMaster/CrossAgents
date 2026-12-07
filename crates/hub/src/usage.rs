@@ -144,14 +144,16 @@ pub async fn compute(
                 }
                 EventKind::AgentUsage {
                     id,
-                    size: _,
+                    size,
                     used,
                     cost_usd,
                     tokens,
                     ..
                 } => {
                     let usage = agents.entry(id).or_default();
-                    usage.peak_context = usage.peak_context.max(used);
+                    if size > 0 {
+                        usage.peak_context = usage.peak_context.max(used);
+                    }
                     if let Some(tokens) = tokens {
                         let previous = &usage.tokens;
                         let input = tokens.input.saturating_sub(previous.input);
@@ -614,5 +616,72 @@ mod tests {
         assert_eq!(row.cache_write_input, 100_000);
         assert_eq!(row.requests, Some(2));
         assert_eq!(row.cost_usd, 9.0);
+    }
+
+    #[tokio::test]
+    async fn peak_context_ignores_usage_without_window_size() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let a = agent("acp", Role::Worker, "auto");
+        store
+            .append_event(EventKind::AgentCreated { agent: a.clone() })
+            .await
+            .unwrap();
+        store
+            .append_event(EventKind::AgentStatusChanged {
+                id: a.id,
+                from: AgentStatus::Stopped,
+                to: AgentStatus::Starting,
+            })
+            .await
+            .unwrap();
+        // Without a reported window size, `used` is not a valid context occupancy reading.
+        store
+            .append_event(EventKind::AgentUsage {
+                id: a.id,
+                used: 14_860_045,
+                size: 0,
+                cost_usd: None,
+                tokens: Some(TokenUsage {
+                    input: 14_860_045,
+                    output: 120,
+                    total: 14_860_165,
+                    requests: Some(1),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let without_window = compute(&store, UsageGroup::Agent, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(without_window.rows[0].peak_context, 0);
+
+        // Once a valid context window is reported, only events with `size > 0` update peak_context.
+        store
+            .append_event(EventKind::AgentUsage {
+                id: a.id,
+                used: 32_000,
+                size: 200_000,
+                cost_usd: None,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(EventKind::AgentUsage {
+                id: a.id,
+                used: 999_999,
+                size: 0,
+                cost_usd: None,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        let with_window = compute(&store, UsageGroup::Agent, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(with_window.rows[0].peak_context, 32_000);
     }
 }

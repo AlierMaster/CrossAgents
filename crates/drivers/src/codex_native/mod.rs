@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crossagents_core::{
-    AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind, DriverSession,
-    MessageId, PermissionDecision, PermissionHandler, PermissionPolicy, Prompt, SessionEvent,
-    SessionEventKind, SessionSpec, TerminalResumeSpec, TokenUsage, TurnOutcome,
+    AgentCommand, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind,
+    DriverSession, MessageId, PermissionDecision, PermissionHandler, PermissionPolicy, Prompt,
+    SessionEvent, SessionEventKind, SessionSpec, TerminalResumeSpec, TokenUsage, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use self::wire::{ThreadSettings, TurnEnd, method};
+use self::wire::{CodexSkill, ThreadSettings, TurnEnd, method};
 use crate::jsonrpc::{RpcError, RpcHandler, RpcPeer};
 use crate::launch::{self, LaunchSpec, Launched, ProcessHandle};
 use crate::locate::Cli;
@@ -268,9 +268,9 @@ impl Driver for CodexNativeDriver {
         let thread_id = wire::thread_id_of(&response)
             .ok_or_else(|| CoreError::Agent("thread/start returned no thread id".into()))?
             .to_owned();
-        Ok(Box::new(CodexSession::attach(
-            server, thread_id, &spec, settings, &response,
-        )))
+        let session = CodexSession::attach(server, thread_id, &spec, settings, &response);
+        session.refresh_skills().await;
+        Ok(Box::new(session))
     }
 
     async fn resume(
@@ -291,6 +291,7 @@ impl Driver for CodexNativeDriver {
             .to_owned();
         let session = CodexSession::attach(server, thread_id, &spec, settings, &response);
         *session.sink.requests.lock().expect("requests lock") = None;
+        session.refresh_skills().await;
         Ok(Box::new(session))
     }
 
@@ -312,13 +313,15 @@ impl Driver for CodexNativeDriver {
             return Ok(None);
         }
         let settings = settings_for(&spec);
-        Ok(Some(Box::new(CodexSession::adopt(
+        let session = CodexSession::adopt(
             server,
             session_id.to_owned(),
             &spec,
             settings,
             turn_running,
-        ))))
+        );
+        session.refresh_skills().await;
+        Ok(Some(Box::new(session)))
     }
 }
 
@@ -813,6 +816,8 @@ pub struct CodexSession {
     settings: ThreadSettings,
     /// Model and effort for the next turns, from `set_model` (and `config.effort`).
     next: Mutex<(Option<String>, Option<String>)>,
+    /// Enabled skills reported by `skills/list` for this session's `cwd`.
+    skills: Mutex<Option<Vec<CodexSkill>>>,
     closed: AtomicBool,
     /// The turn a previous hub started, taken over with the process.
     adopted: Mutex<Option<oneshot::Receiver<TurnEnd>>>,
@@ -888,10 +893,28 @@ impl CodexSession {
             sink,
             settings,
             next: Mutex::new((None, effort)),
+            skills: Mutex::new(None),
             closed: AtomicBool::new(false),
             adopted: Mutex::new(None),
             adopted_waiting: AtomicBool::new(false),
         }
+    }
+
+    /// Queries `skills/list` best-effort for this thread's `cwd`. Older app-servers that do not
+    /// implement `skills/list` simply leave `self.skills` as `None`.
+    async fn refresh_skills(&self) {
+        let params = json!({ "cwds": [&self.settings.cwd] });
+        let req = self.server.request(method::SKILLS_LIST, params);
+        if let Ok(Ok(response)) = tokio::time::timeout(CLEANUP_TIMEOUT, req).await {
+            let parsed = wire::parse_skills(&response);
+            *self.skills.lock().expect("skills lock") = Some(parsed);
+        }
+    }
+
+    fn resolve_leading_skill(&self, text: &str) -> Option<(CodexSkill, String)> {
+        let guard = self.skills.lock().expect("skills lock");
+        let skills = guard.as_deref()?;
+        wire::match_leading_skill(text, skills).map(|(skill, body)| (skill.clone(), body))
     }
 
     fn check_open(&self) -> Result<(), CoreError> {
@@ -952,6 +975,14 @@ impl DriverSession for CodexSession {
         &self.thread_id
     }
 
+    fn commands(&self) -> Option<Vec<AgentCommand>> {
+        self.skills
+            .lock()
+            .expect("skills lock")
+            .as_ref()
+            .map(|skills| skills.iter().map(CodexSkill::to_agent_command).collect())
+    }
+
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
         self.prompt_with(&Prompt::text(text)).await
     }
@@ -972,7 +1003,14 @@ impl DriverSession for CodexSession {
             };
         }
         let (model, effort) = self.next.lock().expect("next lock").clone();
-        let params = wire::turn_start(&self.thread_id, prompt, model.as_deref(), effort.as_deref());
+        let matched = self.resolve_leading_skill(&prompt.text);
+        let params = wire::turn_start_with_skill(
+            &self.thread_id,
+            prompt,
+            model.as_deref(),
+            effort.as_deref(),
+            matched.as_ref().map(|(s, body)| (s, body.as_str())),
+        );
         let response = match self.server.request(method::TURN_START, params).await {
             Ok(response) => response,
             Err(err) => {
@@ -1019,7 +1057,13 @@ impl DriverSession for CodexSession {
             turn.steers.push(message_id);
             turn_id
         };
-        let params = wire::turn_steer(&self.thread_id, prompt, &turn_id);
+        let matched = self.resolve_leading_skill(&prompt.text);
+        let params = wire::turn_steer_with_skill(
+            &self.thread_id,
+            prompt,
+            &turn_id,
+            matched.as_ref().map(|(s, body)| (s, body.as_str())),
+        );
         // A timeout here is not a refusal: the write may have reached Codex, and if it did a
         // resend would make the model read the message twice. Only an answer from Codex
         // proves the steer is not in (docs/TODO.md §二十五「2 的尾巴」).

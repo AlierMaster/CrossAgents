@@ -43,3 +43,16 @@ id = "npm"
 requires = ["npm"]
 run = ["npm", "install", "-g", "@google/gemini-cli"]
 upgrade = ["npm", "install", "-g", "@google/gemini-cli@latest"]
+
+[commands]
+command_dirs = [".gemini/commands", "~/.gemini/commands"]
+skill_dirs = [
+    ".gemini/skills",
+    ".agents/skills",
+    "~/.gemini/skills",
+    "~/.agents/skills",
+]
+
+[[commands.builtin]]
+name = "plan"
+description = "只读规划模式：先分析并制定方案，不修改文件"

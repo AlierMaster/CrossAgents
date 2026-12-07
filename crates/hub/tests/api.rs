@@ -1258,6 +1258,69 @@ async fn commands_are_unknown_until_a_session_reports_them() {
 }
 
 #[tokio::test]
+async fn plugin_manifest_commands_and_workspace_skills_are_returned_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".agents").join("skills").join("ship-it");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: ship-it\ndescription: Ship release cleanly\n---\n",
+    )
+    .unwrap();
+
+    let t = TestHub::start_with(|cfg| {
+        cfg.plugins.insert(
+            "custom-cli".into(),
+            crossagents_plugins::PluginConfig {
+                command: vec!["mock".into()],
+                models: vec!["m1".into()],
+                commands: crossagents_plugins::PluginCommandsConfig {
+                    builtin: vec![crossagents_core::AgentCommand {
+                        name: "plan".into(),
+                        description: Some("Plan before coding".into()),
+                        kind: crossagents_core::AgentCommandKind::Command,
+                    }],
+                    skill_dirs: vec![".agents/skills".into()],
+                    command_dirs: vec![],
+                },
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let create = t
+        .post("/v1/agents")
+        .json(&json!({
+            "name": "planner",
+            "plugin": "custom-cli",
+            "role": "worker",
+            "cwd": dir.path(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+
+    let body: Value = t
+        .get("/v1/agents/planner/commands")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["known"], true, "{body}");
+    assert!(body.get("note").is_none(), "{body}");
+    let listed: Vec<(&str, &str)> = body["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(listed, [("plan", "command"), ("ship-it", "skill")]);
+}
+
+#[tokio::test]
 async fn model_and_effort_are_set_together_and_effort_can_be_cleared() {
     let t = TestHub::start().await;
     assert_eq!(t.create("a").await.status(), StatusCode::CREATED);

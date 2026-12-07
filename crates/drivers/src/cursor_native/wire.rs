@@ -15,6 +15,8 @@ pub struct ChatArgs<'a> {
     pub prompt: &'a str,
     pub model: Option<&'a str>,
     pub bypass: bool,
+    /// Optional per-turn execution mode (`"plan"` or `"ask"`, both read-only).
+    pub mode: Option<&'a str>,
     pub plugin: Option<&'a Path>,
 }
 
@@ -28,7 +30,10 @@ pub fn chat_args(args: &ChatArgs<'_>) -> Vec<String> {
     if let Some(model) = args.model.filter(|m| !m.is_empty()) {
         out.push(format!("--model={model}"));
     }
-    if args.bypass {
+    if let Some(mode) = args.mode.filter(|m| !m.is_empty()) {
+        out.push(format!("--mode={mode}"));
+        out.push("--trust".into());
+    } else if args.bypass {
         out.push("--force".into());
     } else {
         out.push("--trust".into());

@@ -50,3 +50,10 @@ docs = "https://with.woa.com"
 
 [rules]
 files = ["AGENTS.md"]
+
+[commands]
+skill_dirs = [
+    ".agents/skills",
+    "~/.bg-agent/skills",
+    "~/.agents/skills",
+]

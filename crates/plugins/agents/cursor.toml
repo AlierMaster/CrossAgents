@@ -34,3 +34,20 @@ run = ["powershell", "-NoProfile", "-Command", "irm 'https://cursor.com/install?
 
 [rules]
 files = ["AGENTS.md"]
+
+[commands]
+command_dirs = [".cursor/commands", "~/.cursor/commands"]
+skill_dirs = [
+    ".cursor/skills",
+    ".agents/skills",
+    "~/.cursor/skills",
+    "~/.agents/skills",
+]
+
+[[commands.builtin]]
+name = "plan"
+description = "只读规划模式：先分析并制定方案，不修改文件"
+
+[[commands.builtin]]
+name = "ask"
+description = "只读问答模式：解答和解释代码，不做修改"

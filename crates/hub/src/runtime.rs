@@ -2774,20 +2774,38 @@ impl Runtime {
     }
 
     /// The slash commands and skills the agent's own CLI reports for its live session
-    /// (Claude Code's `system/init`). `known` is false when nothing has started, or the
-    /// driver does not report them, and `note` says which.
+    /// (Claude Code's `system/init`, ACP `available_commands_update`, Codex `skills/list`),
+    /// merged with any `[commands]` catalog / skill directories declared in the plugin's
+    /// manifest (including hot-reloaded vendor-source overlays). `known` is false when neither
+    /// a live session nor the plugin manifest declares commands, and `note` says why.
     pub async fn commands(
         &self,
         key: &AgentKey,
     ) -> Result<crossagents_api_types::AgentCommandsResponse, CoreError> {
         let agent = self.store().get_agent(key).await?;
         let live = self.live.lock().await.get(&agent.id).cloned();
-        let (commands, note) = match live {
-            Some(live) => match live.session.commands() {
-                Some(commands) => (commands, None),
-                None => (Vec::new(), Some("这个驱动不报告自带指令".to_owned())),
-            },
-            None => (Vec::new(), Some("还没启动过会话".to_owned())),
+        let live_commands = live.as_ref().and_then(|l| l.session.commands());
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        let declared = self
+            .plugins
+            .config(&agent.plugin)
+            .map(|cfg| cfg.commands)
+            .filter(|cfg| !cfg.is_empty())
+            .map(|cfg| crossagents_plugins::resolve_commands(&cfg, &agent.cwd, home.as_deref()));
+
+        let (commands, note) = match (live_commands, declared) {
+            (Some(live_cmds), Some(decl_cmds)) => (
+                crossagents_plugins::merge_command_lists(live_cmds, decl_cmds),
+                None,
+            ),
+            (Some(live_cmds), None) => (live_cmds, None),
+            (None, Some(decl_cmds)) => (decl_cmds, None),
+            (None, None) if live.is_some() => {
+                (Vec::new(), Some("这个驱动不报告自带指令".to_owned()))
+            }
+            (None, None) => (Vec::new(), Some("还没启动过会话".to_owned())),
         };
         Ok(crossagents_api_types::AgentCommandsResponse {
             known: note.is_none(),

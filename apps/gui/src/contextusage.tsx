@@ -41,6 +41,20 @@ export function useCompact(agent: Agent) {
 
 const short = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
 const pctOf = (u: TranscriptUsage) => Math.min(100, Math.round((u.used / u.size) * 100));
+const tokenTotal = (t: NonNullable<TranscriptUsage["tokens"]>) => t.total || t.input + t.output;
+const cacheHitPct = (t: NonNullable<TranscriptUsage["tokens"]>) =>
+  t.input > 0 ? Math.round((t.cached_input / t.input) * 100) : 0;
+
+/** True only when the agent reported both a context window size and non-zero occupancy. */
+export function hasContextWindow(usage: TranscriptUsage | null): boolean {
+  return !!usage && usage.size > 0 && usage.used > 0;
+}
+
+/** True when the session has non-zero cumulative token counts, even if the context window is unknown. */
+export function hasTokenUsage(usage: TranscriptUsage | null): boolean {
+  const t = usage?.tokens;
+  return !!t && (t.input > 0 || t.output > 0 || t.total > 0);
+}
 
 /**
  * The entry to context usage and compacting: the meter in the topbar (`variant="topbar"`), or
@@ -53,8 +67,10 @@ export function ContextUsageButton({ agent, usage, variant }: { agent: Agent; us
   const [place, setPlace] = useState<{ right: number; top?: number; bottom?: number }>();
   const ref = useRef<HTMLDivElement>(null);
   const compact = useCompact(agent);
-  const has = !!usage && usage.size > 0;
-  const pct = has ? pctOf(usage) : 0;
+  const windowUsage = usage && hasContextWindow(usage) ? usage : null;
+  const tokens = usage && hasTokenUsage(usage) ? usage.tokens ?? null : null;
+  const pct = windowUsage ? pctOf(windowUsage) : 0;
+  const missingWindowLabel = usage && usage.size > 0 ? "未上报上下文占用" : "未上报上下文窗口";
 
   const anchor = () => {
     const el = ref.current?.querySelector("button");
@@ -92,9 +108,14 @@ export function ContextUsageButton({ agent, usage, variant }: { agent: Agent; us
     // right of the pane), and the button would leave its card for the rail's corner.
     <div className={`ctx-pop ${variant === "rail" ? "ctx-pop-rail" : "topbar"}`} ref={ref}>
       {variant === "topbar" ? (
-        has ? (
+        windowUsage ? (
           <button className={`meter-btn ${open ? "open" : ""} ${pct >= 50 ? "attention" : ""}`} onClick={() => setOpen(!open)} aria-haspopup="dialog" aria-expanded={open} title="上下文用量与压缩上下文">
-            <Meter usage={usage} />
+            <Meter usage={windowUsage} />
+            <Icon name="chevron" size={12} />
+          </button>
+        ) : tokens ? (
+          <button className={`meter-btn ${open ? "open" : ""}`} onClick={() => setOpen(!open)} aria-haspopup="dialog" aria-expanded={open} title={`${missingWindowLabel}，点击查看累计用量与压缩上下文`}>
+            <span className="meter">累计 {short(tokenTotal(tokens))}</span>
             <Icon name="chevron" size={12} />
           </button>
         ) : (
@@ -107,12 +128,17 @@ export function ContextUsageButton({ agent, usage, variant }: { agent: Agent; us
         )
       ) : (
         <button className={`rail-context ctx-rail-btn ${open ? "open" : ""}`} onClick={() => setOpen(!open)} aria-haspopup="dialog" aria-expanded={open} title="上下文用量与压缩上下文">
-          {has ? (
+          {windowUsage ? (
             <>
               <span className="rail-main">{pct}% 已用</span>
               <span className="rail-dim">
-                {short(usage.used)} / {short(usage.size)}
+                {short(windowUsage.used)} / {short(windowUsage.size)}
               </span>
+            </>
+          ) : tokens ? (
+            <>
+              <span className="rail-main muted">{missingWindowLabel}</span>
+              <span className="rail-dim">累计 {short(tokenTotal(tokens))}</span>
             </>
           ) : (
             <span className="rail-main muted">还没有报告用量</span>
@@ -120,40 +146,77 @@ export function ContextUsageButton({ agent, usage, variant }: { agent: Agent; us
           <Icon name="chevron" size={12} />
         </button>
       )}
-      {open && place && <ContextPop agent={agent} usage={has ? usage : null} compact={compact} place={place} />}
+      {open && place && <ContextPop agent={agent} usage={windowUsage || tokens ? usage : null} compact={compact} place={place} />}
     </div>
   );
 }
 
 function ContextPop({ agent, usage, compact, place }: { agent: Agent; usage: TranscriptUsage | null; compact: ReturnType<typeof useCompact>; place: { right: number; top?: number; bottom?: number } }) {
-  const pct = usage ? pctOf(usage) : 0;
+  const windowUsage = usage && hasContextWindow(usage) ? usage : null;
+  const tokens = usage && hasTokenUsage(usage) ? usage.tokens ?? null : null;
+  const pct = windowUsage ? pctOf(windowUsage) : 0;
+  const missingWindowLabel = usage && usage.size > 0 ? "未上报上下文占用" : "未上报上下文窗口";
   const t = usage?.tokens;
-  const rows: [string, string][] = usage
+  const rows: [string, string][] = windowUsage
     ? [
         ...(t
           ? ([
-              ["本会话累计", short(t.total)],
-              ["输入", `${short(t.input)}（缓存命中 ${t.input ? Math.round((t.cached_input / t.input) * 100) : 0}%）`],
+              ["本会话累计", short(tokenTotal(t))],
+              ["输入", `${short(t.input)}（缓存命中 ${cacheHitPct(t)}%）`],
               ["输出", `${short(t.output)}（推理 ${short(t.reasoning_output)}）`],
             ] as [string, string][])
           : []),
-        ...(usage.cost_usd != null ? ([["花费", `$${usage.cost_usd.toFixed(4)}`]] as [string, string][]) : []),
+        ...(windowUsage.cost_usd != null ? ([["花费", `$${windowUsage.cost_usd.toFixed(4)}`]] as [string, string][]) : []),
       ]
-    : [];
+    : tokens
+      ? [
+          ["累计输入", short(tokens.input)],
+          [
+            "缓存命中",
+            tokens.cached_input > 0
+              ? `${short(tokens.cached_input)}（${cacheHitPct(tokens)}%）`
+              : `${cacheHitPct(tokens)}%`,
+          ],
+          [
+            "输出",
+            tokens.reasoning_output > 0
+              ? `${short(tokens.output)}（推理 ${short(tokens.reasoning_output)}）`
+              : short(tokens.output),
+          ],
+          ...(usage?.cost_usd != null ? ([["花费", `$${usage.cost_usd.toFixed(4)}`]] as [string, string][]) : []),
+        ]
+      : [];
   const why = compact.busy ? undefined : compact.blocked;
 
   return (
     <div className="menu ctx-menu" role="dialog" aria-label="上下文用量与压缩" style={{ position: "fixed", ...place }}>
-      {usage ? (
+      {windowUsage ? (
         <>
           <div className="ctx-menu-head">
             <strong>{pct}% 已用</strong>
             <span className="muted small">
-              {short(usage.used)} / {short(usage.size)} tokens
+              {short(windowUsage.used)} / {short(windowUsage.size)} tokens
             </span>
           </div>
           <div className={`ctx-menu-bar ${pct >= 85 ? "danger" : pct >= 60 ? "warn" : "ok"}`} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="上下文已用">
             <span style={{ width: `${pct}%` }} />
+          </div>
+          {rows.length > 0 && (
+            <dl className="ctx-menu-rows">
+              {rows.map(([k, v]) => (
+                <div key={k}>
+                  <dt>{k}</dt>
+                  <dd>{v}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </>
+      ) : tokens ? (
+        <>
+          <div className="ctx-menu-head">
+            <strong>{missingWindowLabel}</strong>
+            <span className="muted small">累计 {short(tokenTotal(tokens))} tokens</span>
           </div>
           {rows.length > 0 && (
             <dl className="ctx-menu-rows">

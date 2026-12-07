@@ -13,9 +13,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use crossagents_core::{
-    AttachmentKind, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind,
-    DriverSession, FileChange, McpServerSpec, OutputStream, PermissionPolicy, Prompt, SessionEvent,
-    SessionEventKind, SessionSpec, StopReason, TokenUsage, ToolDetail, ToolStatus, TurnOutcome,
+    AgentCommand, AgentCommandKind, AttachmentKind, AttachmentSupport, Capabilities, CliStatus,
+    CoreError, Driver, DriverKind, DriverSession, FileChange, McpServerSpec, OutputStream,
+    PermissionPolicy, Prompt, SessionEvent, SessionEventKind, SessionSpec, StopReason, TokenUsage,
+    ToolDetail, ToolStatus, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
@@ -143,6 +144,7 @@ impl Driver for AcpDriver {
             interrupt: true,
             mcp: true,
             usage: true,
+            compaction: true,
             // Unknown until a session says: the agent declares `promptCapabilities` at
             // `initialize` (docs/TODO.md §7).
             attachments: None,
@@ -249,6 +251,15 @@ pub struct AcpSession {
     process: crate::launch::ProcessHandle,
     pending_instructions: Mutex<Option<String>>,
     config_options: Mutex<Vec<Value>>,
+    /// Session-cumulative token counts aggregated across `session/prompt` responses.
+    cumulative_tokens: Mutex<TokenUsage>,
+    /// Slash commands announced by the agent via `available_commands_update`.
+    commands: Arc<std::sync::Mutex<Option<Vec<AgentCommand>>>>,
+    /// When `Some`, a hub-initiated `/compact` is running; output text is captured here instead
+    /// of being forwarded into the conversation transcript.
+    compacting: Arc<std::sync::Mutex<Option<String>>>,
+    /// Serializes `session/prompt` turns and `/compact` requests.
+    turn: Mutex<()>,
     events: mpsc::UnboundedSender<SessionEvent>,
     /// Set before we kill the process, so its exit is not reported as a failure.
     shutting_down: Arc<AtomicBool>,
@@ -310,9 +321,13 @@ impl AcpSession {
             process,
         } = launched;
 
+        let commands = Arc::new(std::sync::Mutex::new(None));
+        let compacting = Arc::new(std::sync::Mutex::new(None));
         let handler = Arc::new(ClientHandler {
             events: events.clone(),
             permission,
+            commands: Arc::clone(&commands),
+            compacting: Arc::clone(&compacting),
         });
         let (peer, reader) = RpcPeer::spawn(stdout, stdin, handler);
 
@@ -434,6 +449,10 @@ impl AcpSession {
             // session already has them in its history.
             pending_instructions: Mutex::new(if resumed { None } else { instructions }),
             config_options: Mutex::new(initial_options),
+            cumulative_tokens: Mutex::new(TokenUsage::default()),
+            commands,
+            compacting,
+            turn: Mutex::new(()),
             events: events.clone(),
             shutting_down,
             // PDFs would need `embeddedContext` and a resource block, which is not wired;
@@ -762,6 +781,7 @@ impl AcpSession {
 
     /// Sends one turn's blocks and waits for it to end.
     async fn run_prompt(&self, prompt: Vec<ContentBlock>) -> Result<TurnOutcome, CoreError> {
+        let _turn = self.turn.lock().await;
         emit(
             &self.events,
             SessionEventKind::TurnStarted { turn_id: None },
@@ -777,31 +797,11 @@ impl AcpSession {
             )
             .await
             .map_err(|e| CoreError::Agent(e.to_string()))?;
-        if let Some(usage) = response.usage.as_ref()
-            && (usage.input_tokens > 0 || usage.output_tokens > 0 || usage.total_tokens > 0)
-        {
-            let total = if usage.total_tokens > 0 {
-                usage.total_tokens
-            } else {
-                usage.input_tokens.saturating_add(usage.output_tokens)
-            };
-            emit(
-                &self.events,
-                SessionEventKind::Usage {
-                    used: usage.input_tokens,
-                    size: 0,
-                    cost_usd: None,
-                    tokens: Some(TokenUsage {
-                        input: usage.input_tokens,
-                        cached_input: usage.cached_read_tokens,
-                        cache_write_input: usage.cached_write_tokens,
-                        output: usage.output_tokens,
-                        reasoning_output: 0,
-                        total,
-                        requests: Some(1),
-                    }),
-                },
-            );
+        if let Some(usage) = response.usage.as_ref() {
+            let mut cumulative = self.cumulative_tokens.lock().await;
+            if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
+                emit(&self.events, event);
+            }
         }
         let stop_reason = stop_reason(&response.stop_reason);
         emit(
@@ -818,10 +818,38 @@ impl AcpSession {
     }
 }
 
+/// Resets the compaction capture buffer when `/compact` ends, even if cancelled/dropped.
+struct AcpCompactingGuard<'a>(&'a std::sync::Mutex<Option<String>>);
+
+impl<'a> AcpCompactingGuard<'a> {
+    fn arm(slot: &'a std::sync::Mutex<Option<String>>) -> Self {
+        *slot.lock().expect("compacting lock") = Some(String::new());
+        Self(slot)
+    }
+
+    fn take_reply(&self) -> String {
+        self.0
+            .lock()
+            .expect("compacting lock")
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for AcpCompactingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().expect("compacting lock") = None;
+    }
+}
+
 #[async_trait]
 impl DriverSession for AcpSession {
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn commands(&self) -> Option<Vec<AgentCommand>> {
+        self.commands.lock().expect("commands lock").clone()
     }
 
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
@@ -851,11 +879,122 @@ impl DriverSession for AcpSession {
             .map_err(|e| CoreError::Agent(e.to_string()))
     }
 
+    async fn compact(&self) -> Result<(), CoreError> {
+        let _turn = self
+            .turn
+            .try_lock()
+            .map_err(|_| CoreError::Conflict("a turn is already running".into()))?;
+        let guard = AcpCompactingGuard::arm(&self.compacting);
+        let response: PromptResponse = self
+            .peer
+            .request(
+                method::SESSION_PROMPT,
+                PromptRequest {
+                    session_id: self.session_id.clone(),
+                    prompt: vec![ContentBlock::Text {
+                        text: "/compact".into(),
+                    }],
+                },
+            )
+            .await
+            .map_err(|e| CoreError::Agent(e.to_string()))?;
+        let used_tokens = response
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0);
+        if let Some(usage) = response.usage.as_ref() {
+            let mut cumulative = self.cumulative_tokens.lock().await;
+            if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
+                emit(&self.events, event);
+            }
+        }
+        let reply = guard.take_reply();
+        classify_compact_result(stop_reason(&response.stop_reason), used_tokens, &reply)
+    }
+
     async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.process.start_kill();
         let _ = self.process.exit_within(Duration::from_secs(5)).await;
     }
+}
+
+/// Evaluates an ACP `/compact` turn's outcome.
+///
+/// Verified on `qoderclicn 1.1.103 --acp`:
+/// - Successful compaction returns `end_turn` with non-zero summarization tokens and no text.
+/// - Unsupported commands or empty-history refusals return 0 tokens with an explanatory message
+///   (e.g. `"Nothing to compress yet..."`, `"Unknown command: /compact"`).
+fn classify_compact_result(
+    stop: StopReason,
+    used_tokens: bool,
+    reply: &str,
+) -> Result<(), CoreError> {
+    let reply = reply.trim();
+    match stop {
+        StopReason::Cancelled => return Err(CoreError::Agent("compaction cancelled".into())),
+        StopReason::Refusal => {
+            return Err(CoreError::Agent(if reply.is_empty() {
+                "compaction refused".into()
+            } else {
+                reply.to_owned()
+            }));
+        }
+        _ => {}
+    }
+    if !used_tokens && !reply.is_empty() {
+        let lower = reply.to_ascii_lowercase();
+        if lower.contains("unknown command")
+            || lower.contains("not supported")
+            || lower.contains("not available")
+            || lower.contains("requires interactive ui")
+        {
+            return Err(CoreError::Unsupported(reply.to_owned()));
+        }
+        if lower.contains("nothing to compress")
+            || lower.contains("nothing to compact")
+            || lower.contains("cannot compact")
+            || lower.contains("failed")
+            || lower.contains("error")
+        {
+            return Err(CoreError::Agent(reply.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Accumulates per-turn `session/prompt` token usage into session-cumulative [`TokenUsage`].
+///
+/// `PromptUsage` aggregates tokens across all requests in a single turn and does not carry context
+/// window occupancy, so `used` and `size` stay 0 (real occupancy only comes from `usage_update`).
+/// Gateways such as Qoder already include cached tokens in `input_tokens`, so cached counts are
+/// tracked separately without adding them into `input`.
+fn prompt_usage_event(
+    cumulative: &mut TokenUsage,
+    usage: &PromptUsage,
+) -> Option<SessionEventKind> {
+    if usage.input_tokens == 0 && usage.output_tokens == 0 && usage.total_tokens == 0 {
+        return None;
+    }
+    let turn_total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input_tokens.saturating_add(usage.output_tokens)
+    };
+    cumulative.input = cumulative.input.saturating_add(usage.input_tokens);
+    cumulative.cached_input = cumulative.cached_input.saturating_add(usage.cached_read_tokens);
+    cumulative.cache_write_input = cumulative
+        .cache_write_input
+        .saturating_add(usage.cached_write_tokens);
+    cumulative.output = cumulative.output.saturating_add(usage.output_tokens);
+    cumulative.total = cumulative.total.saturating_add(turn_total);
+    cumulative.requests = Some(cumulative.requests.unwrap_or(0).saturating_add(1));
+    Some(SessionEventKind::Usage {
+        used: 0,
+        size: 0,
+        cost_usd: None,
+        tokens: Some(cumulative.clone()),
+    })
 }
 
 /// The mode that lets the agent act without approvals or sandbox, by the names agents use:
@@ -898,6 +1037,8 @@ fn to_wire_mcp(spec: &McpServerSpec) -> McpServerStdio {
 struct ClientHandler {
     events: mpsc::UnboundedSender<SessionEvent>,
     permission: PermissionPolicy,
+    commands: Arc<std::sync::Mutex<Option<Vec<AgentCommand>>>>,
+    compacting: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -922,6 +1063,30 @@ impl RpcHandler for ClientHandler {
         let Ok(note) = serde_json::from_value::<SessionNotification>(params) else {
             return;
         };
+        if let Some(commands) = parse_available_commands(&note.update) {
+            *self.commands.lock().expect("commands lock") = Some(commands);
+            return;
+        }
+        {
+            let mut compacting = self.compacting.lock().expect("compacting lock");
+            if let Some(reply) = compacting.as_mut() {
+                if let Some(kind) = parse_update(&note.update) {
+                    match kind {
+                        SessionEventKind::Usage { .. } => {
+                            let _ = self
+                                .events
+                                .send(SessionEvent::with_raw(kind, note.update));
+                        }
+                        SessionEventKind::Output {
+                            stream: OutputStream::Text,
+                            text,
+                        } => reply.push_str(&text),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+        }
         let detail = parse_detail(&note.update);
         if let Some(kind) = parse_update(&note.update) {
             let _ = self
@@ -932,6 +1097,51 @@ impl RpcHandler for ClientHandler {
             let _ = self.events.send(SessionEvent::with_raw(kind, note.update));
         }
     }
+}
+
+/// Parses an ACP `available_commands_update` notification into [`AgentCommand`] entries.
+fn parse_available_commands(update: &Value) -> Option<Vec<AgentCommand>> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
+        return None;
+    }
+    let items = update.get("availableCommands")?.as_array()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut commands = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('/').trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hint = item
+            .pointer("/input/hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let description = match (desc, hint) {
+            (Some(desc), Some(hint)) => Some(format!("{desc} ({hint})")),
+            (Some(desc), None) => Some(desc.to_owned()),
+            (None, Some(hint)) => Some(hint.to_owned()),
+            (None, None) => None,
+        };
+        commands.push(AgentCommand {
+            name: name.to_owned(),
+            description,
+            kind: AgentCommandKind::Command,
+        });
+    }
+    Some(commands)
 }
 
 fn choose_permission(policy: PermissionPolicy, options: &[PermissionOption]) -> PermissionOutcome {
@@ -1230,5 +1440,262 @@ mod tests {
         assert!(
             parse_detail(&json!({ "sessionUpdate": "tool_call", "toolCallId": "x" })).is_none()
         );
+    }
+
+    #[test]
+    fn prompt_usage_accumulates_monotonically_without_fake_context_used() {
+        let mut cumulative = TokenUsage::default();
+
+        // Empty usage is ignored and does not bump requests.
+        assert_eq!(
+            prompt_usage_event(&mut cumulative, &PromptUsage::default()),
+            None
+        );
+        assert_eq!(cumulative.requests, None);
+
+        // Turn 1: larger usage (e.g. a turn with tool calls summing multiple requests).
+        let turn1 = PromptUsage {
+            input_tokens: 43_805,
+            output_tokens: 500,
+            total_tokens: 44_305,
+            cached_read_tokens: 20_000,
+            cached_write_tokens: 1_000,
+        };
+        let Some(SessionEventKind::Usage {
+            used: used1,
+            size: size1,
+            cost_usd: cost1,
+            tokens: Some(tokens1),
+        }) = prompt_usage_event(&mut cumulative, &turn1)
+        else {
+            panic!("expected usage event for turn 1");
+        };
+        assert_eq!(used1, 0);
+        assert_eq!(size1, 0);
+        assert_eq!(cost1, None);
+        assert_eq!(
+            tokens1,
+            TokenUsage {
+                input: 43_805,
+                cached_input: 20_000,
+                cache_write_input: 1_000,
+                output: 500,
+                reasoning_output: 0,
+                total: 44_305,
+                requests: Some(1),
+            }
+        );
+
+        // Turn 2: every per-turn field is smaller than turn 1, with total_tokens omitted (0).
+        let turn2 = PromptUsage {
+            input_tokens: 21_831,
+            output_tokens: 120,
+            total_tokens: 0,
+            cached_read_tokens: 15_000,
+            cached_write_tokens: 0,
+        };
+        let Some(SessionEventKind::Usage {
+            used: used2,
+            size: size2,
+            cost_usd: cost2,
+            tokens: Some(tokens2),
+        }) = prompt_usage_event(&mut cumulative, &turn2)
+        else {
+            panic!("expected usage event for turn 2");
+        };
+        assert_eq!(used2, 0);
+        assert_eq!(size2, 0);
+        assert_eq!(cost2, None);
+        assert_eq!(
+            tokens2,
+            TokenUsage {
+                input: 65_636,
+                cached_input: 35_000,
+                cache_write_input: 1_000,
+                output: 620,
+                reasoning_output: 0,
+                total: 66_256,
+                requests: Some(2),
+            }
+        );
+        // Cumulative counts stay monotonically non-decreasing across turns.
+        assert!(tokens2.input >= tokens1.input);
+        assert!(tokens2.cached_input >= tokens1.cached_input);
+        assert!(tokens2.cache_write_input >= tokens1.cache_write_input);
+        assert!(tokens2.output >= tokens1.output);
+        assert!(tokens2.total >= tokens1.total);
+        assert!(tokens2.requests >= tokens1.requests);
+    }
+
+    #[test]
+    fn parses_available_commands_update_and_deduplicates() {
+        let update = json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {
+                    "name": "/goal",
+                    "description": "Set or manage a persistent goal",
+                    "input": { "hint": "<objective> | status" }
+                },
+                {
+                    "name": "quest",
+                    "description": "Plan then implement"
+                },
+                {
+                    "name": "GOAL",
+                    "description": "duplicate ignored"
+                },
+                {
+                    "name": "   ",
+                    "description": "empty ignored"
+                }
+            ]
+        });
+        let cmds = parse_available_commands(&update).unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                AgentCommand {
+                    name: "goal".into(),
+                    description: Some(
+                        "Set or manage a persistent goal (<objective> | status)".into()
+                    ),
+                    kind: AgentCommandKind::Command,
+                },
+                AgentCommand {
+                    name: "quest".into(),
+                    description: Some("Plan then implement".into()),
+                    kind: AgentCommandKind::Command,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_available_commands(&json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": []
+            })),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            parse_available_commands(&json!({ "sessionUpdate": "plan" })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn client_handler_stores_commands_and_suppresses_output_while_compacting() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let commands = Arc::new(std::sync::Mutex::new(None));
+        let compacting = Arc::new(std::sync::Mutex::new(None));
+        let handler = ClientHandler {
+            events: tx,
+            permission: PermissionPolicy::Bypass,
+            commands: Arc::clone(&commands),
+            compacting: Arc::clone(&compacting),
+        };
+
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            { "name": "goal", "description": "Run until done" }
+                        ]
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            commands.lock().unwrap().as_ref().unwrap()[0].name,
+            "goal"
+        );
+        assert!(rx.try_recv().is_err());
+
+        {
+            let guard = AcpCompactingGuard::arm(&compacting);
+            handler
+                .notification(
+                    method::SESSION_UPDATE,
+                    json!({
+                        "sessionId": "s1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "Nothing to compress yet." }
+                        }
+                    }),
+                )
+                .await;
+            handler
+                .notification(
+                    method::SESSION_UPDATE,
+                    json!({
+                        "sessionId": "s1",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 1200,
+                            "size": 200_000
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(guard.take_reply(), "Nothing to compress yet.");
+        }
+        // Only the usage_update was forwarded during compaction; output text was captured instead.
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev.kind,
+            SessionEventKind::Usage {
+                used: 1200,
+                size: 200_000,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Normal output flows again once the guard drops.
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "hello" }
+                    }
+                }),
+            )
+            .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().kind,
+            SessionEventKind::Output {
+                stream: OutputStream::Text,
+                text,
+            } if text == "hello"
+        ));
+    }
+
+    #[test]
+    fn classifies_acp_compact_outcomes() {
+        assert!(classify_compact_result(StopReason::EndTurn, true, "").is_ok());
+        assert!(classify_compact_result(StopReason::EndTurn, false, "Compacted.").is_ok());
+        assert!(matches!(
+            classify_compact_result(
+                StopReason::EndTurn,
+                false,
+                "Nothing to compress yet. /compact needs at least one model response."
+            ),
+            Err(CoreError::Agent(msg)) if msg.contains("Nothing to compress")
+        ));
+        assert!(matches!(
+            classify_compact_result(StopReason::EndTurn, false, "Unknown command: /compact"),
+            Err(CoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            classify_compact_result(StopReason::Cancelled, false, ""),
+            Err(CoreError::Agent(_))
+        ));
     }
 }

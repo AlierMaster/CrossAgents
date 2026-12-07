@@ -9,7 +9,7 @@ import type { Run } from "@bindings/Run";
 import type { RunDetail } from "@bindings/RunDetail";
 import type { TranscriptUsage } from "@bindings/TranscriptUsage";
 import { Avatar, Dot, Icon, VendorMark, agentTone, displayName, sessionHref, statusLabel } from "./components";
-import { ContextUsageButton } from "./contextusage";
+import { ContextUsageButton, hasContextWindow, hasTokenUsage } from "./contextusage";
 import { effortLabel, effortOf, vendorLabel } from "./lib/models";
 import { taskState } from "./lib/taskState";
 import { openTool } from "./panes";
@@ -181,7 +181,11 @@ export function InfoRail({
       </Card>
 
       <Card id="context" title="上下文">
-        {usage && usage.size > 0 ? <Context usage={usage} agent={agent} /> : <ContextUsageButton agent={agent} usage={null} variant="rail" />}
+        {usage && (hasContextWindow(usage) || hasTokenUsage(usage)) ? (
+          <Context usage={usage} agent={agent} />
+        ) : (
+          <ContextUsageButton agent={agent} usage={null} variant="rail" />
+        )}
         {recruits.length > 0 && spend != null && (
           <div className="rail-spend" title="这个对话和它招来的队友一共花了多少（各自报告的费用之和）">
             <span>对话花费（含 {recruits.length} 位队友）</span>
@@ -325,19 +329,20 @@ const partTone = (id: string, kind: string) =>
  * the agent's breakdown (Claude Code), what fills it, by kind, as /context shows. Its first
  * row is the meter button: usage in words and 压缩上下文. */
 function Context({ usage, agent }: { usage: TranscriptUsage; agent: Agent }) {
-  const pct = Math.min(100, Math.round((usage.used / usage.size) * 100));
+  const hasWindow = hasContextWindow(usage);
+  const pct = hasWindow ? Math.min(100, Math.round((usage.used / usage.size) * 100)) : 0;
   const tone = pct >= 85 ? "danger" : pct >= 60 ? "warn" : "ok";
   const t = usage.tokens;
   const rows: [string, string][] = t
     ? [
-        ["输入", short(t.input)],
+        [hasWindow ? "输入" : "累计输入", short(t.input)],
         ["缓存命中", `${t.input ? Math.round((t.cached_input / t.input) * 100) : 0}%`],
         ["输出", short(t.output)],
-        ["推理", short(t.reasoning_output)],
+        ...(hasWindow || t.reasoning_output > 0 ? ([["推理", short(t.reasoning_output)]] as [string, string][]) : []),
       ]
     : [];
   if (usage.cost_usd != null) rows.push(["花费", `$${usage.cost_usd.toFixed(2)}`]);
-  const parts = usage.parts ?? [];
+  const parts = hasWindow ? (usage.parts ?? []) : [];
   const inWindow = parts
     .filter((x) => x.kind !== "deferred")
     .sort((a, b) => (a.kind === b.kind ? b.tokens - a.tokens : order(a.kind) - order(b.kind)));
@@ -346,35 +351,36 @@ function Context({ usage, agent }: { usage: TranscriptUsage; agent: Agent }) {
   return (
     <>
       <ContextUsageButton agent={agent} usage={usage} variant="rail" />
-      {inWindow.length > 0 ? (
-        <>
-          <div className="rail-bar ctx-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="上下文已用">
-            {inWindow
-              .filter((x) => x.kind !== "free")
-              .map((x) => (
-                <span key={x.id} className={`ctx-${partTone(x.id, x.kind)}`} style={{ width: `${(x.tokens / usage.size) * 100}%` }} title={partName(x.id, x.name)} />
+      {hasWindow &&
+        (inWindow.length > 0 ? (
+          <>
+            <div className="rail-bar ctx-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="上下文已用">
+              {inWindow
+                .filter((x) => x.kind !== "free")
+                .map((x) => (
+                  <span key={x.id} className={`ctx-${partTone(x.id, x.kind)}`} style={{ width: `${(x.tokens / usage.size) * 100}%` }} title={partName(x.id, x.name)} />
+                ))}
+            </div>
+            <dl className="rail-rows ctx-parts">
+              {[...inWindow, ...deferred].map((x) => (
+                <div key={x.id} className={x.kind === "deferred" ? "deferred" : ""}>
+                  <dt>
+                    <i className={`ctx-dot ctx-${partTone(x.id, x.kind)}`} />
+                    {partName(x.id, x.name)}
+                  </dt>
+                  <dd>
+                    {short(x.tokens)}
+                    <span className="ctx-share">{x.kind === "deferred" ? "—" : share(x.tokens)}</span>
+                  </dd>
+                </div>
               ))}
+            </dl>
+          </>
+        ) : (
+          <div className={`quota-bar rail-bar ${tone}`} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="上下文已用">
+            <span style={{ width: `${pct}%` }} />
           </div>
-          <dl className="rail-rows ctx-parts">
-            {[...inWindow, ...deferred].map((x) => (
-              <div key={x.id} className={x.kind === "deferred" ? "deferred" : ""}>
-                <dt>
-                  <i className={`ctx-dot ctx-${partTone(x.id, x.kind)}`} />
-                  {partName(x.id, x.name)}
-                </dt>
-                <dd>
-                  {short(x.tokens)}
-                  <span className="ctx-share">{x.kind === "deferred" ? "—" : share(x.tokens)}</span>
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </>
-      ) : (
-        <div className={`quota-bar rail-bar ${tone}`} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="上下文已用">
-          <span style={{ width: `${pct}%` }} />
-        </div>
-      )}
+        ))}
       {rows.length > 0 && (
         <dl className="rail-rows">
           {rows.map(([k, v]) => (

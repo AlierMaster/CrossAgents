@@ -53,3 +53,11 @@ upgrade = ["npm", "install", "-g", "@openai/codex@latest"]
 
 [rules]
 files = ["AGENTS.md"]
+
+[commands]
+skill_dirs = [
+    ".agents/skills",
+    ".codex/skills",
+    "~/.codex/skills",
+    "~/.agents/skills",
+]

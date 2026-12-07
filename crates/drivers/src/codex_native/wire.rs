@@ -8,9 +8,9 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use crossagents_core::{
-    Credits, FileChange, LimitGroup, McpServerSpec, OutputStream, PermissionDecision,
-    PermissionRequest, RateLimits, RateWindow, ResetCredit, SessionEventKind, StopReason,
-    TokenUsage, ToolDetail, ToolStatus,
+    AgentCommand, AgentCommandKind, Credits, FileChange, LimitGroup, McpServerSpec, OutputStream,
+    PermissionDecision, PermissionRequest, RateLimits, RateWindow, ResetCredit, SessionEventKind,
+    StopReason, TokenUsage, ToolDetail, ToolStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -29,6 +29,7 @@ pub mod method {
     pub const THREAD_COMPACT: &str = "thread/compact/start";
     /// Deprecated by Codex in favour of the `contextCompaction` item; both are read.
     pub const THREAD_COMPACTED: &str = "thread/compacted";
+    pub const SKILLS_LIST: &str = "skills/list";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_STEER: &str = "turn/steer";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
@@ -158,15 +159,120 @@ pub fn thread_fork(
     Value::Object(params)
 }
 
+/// An enabled skill reported by `codex app-server`'s `skills/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexSkill {
+    pub name: String,
+    pub path: String,
+    pub description: Option<String>,
+}
+
+impl CodexSkill {
+    pub fn to_agent_command(&self) -> AgentCommand {
+        AgentCommand {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            kind: AgentCommandKind::Skill,
+        }
+    }
+}
+
+/// Parses a `skills/list` response into enabled [`CodexSkill`] entries.
+pub fn parse_skills(response: &Value) -> Vec<CodexSkill> {
+    let mut seen = std::collections::HashSet::new();
+    let mut skills = Vec::new();
+    let Some(entries) = response.get("data").and_then(Value::as_array) else {
+        return skills;
+    };
+    for entry in entries {
+        for raw in entry
+            .get("skills")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if raw.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(name) = raw
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('/').trim())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(path) = raw
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let description = raw
+                .pointer("/interface/shortDescription")
+                .and_then(Value::as_str)
+                .or_else(|| raw.get("shortDescription").and_then(Value::as_str))
+                .or_else(|| raw.get("description").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            skills.push(CodexSkill {
+                name: name.to_owned(),
+                path: path.to_owned(),
+                description,
+            });
+        }
+    }
+    skills
+}
+
+/// If `text` begins with `/<skill>` matching an enabled [`CodexSkill`], returns that skill and
+/// the effective prompt text (with the leading `/<skill>` stripped when followed by arguments,
+/// or `$<skill>` when bare).
+pub fn match_leading_skill<'a>(text: &str, skills: &'a [CodexSkill]) -> Option<(&'a CodexSkill, String)> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let candidate = &rest[..end];
+    if candidate.is_empty() {
+        return None;
+    }
+    let skill = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(candidate))?;
+    let trailing = rest[end..].trim_start();
+    let effective = if trailing.is_empty() {
+        format!("${}", skill.name)
+    } else {
+        trailing.to_owned()
+    };
+    Some((skill, effective))
+}
+
 pub fn turn_start(
     thread_id: &str,
     prompt: &crossagents_core::Prompt,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Value {
+    turn_start_with_skill(thread_id, prompt, model, effort, None)
+}
+
+pub fn turn_start_with_skill(
+    thread_id: &str,
+    prompt: &crossagents_core::Prompt,
+    model: Option<&str>,
+    effort: Option<&str>,
+    skill: Option<(&CodexSkill, &str)>,
+) -> Value {
     let mut params = Map::new();
     params.insert("threadId".into(), thread_id.into());
-    params.insert("input".into(), user_input(prompt));
+    params.insert("input".into(), user_input_with_skill(prompt, skill));
     if let Some(model) = model {
         params.insert("model".into(), model.into());
     }
@@ -183,18 +289,45 @@ pub fn turn_steer(
     prompt: &crossagents_core::Prompt,
     expected_turn_id: &str,
 ) -> Value {
+    turn_steer_with_skill(thread_id, prompt, expected_turn_id, None)
+}
+
+pub fn turn_steer_with_skill(
+    thread_id: &str,
+    prompt: &crossagents_core::Prompt,
+    expected_turn_id: &str,
+    skill: Option<(&CodexSkill, &str)>,
+) -> Value {
     json!({
         "threadId": thread_id,
-        "input": user_input(prompt),
+        "input": user_input_with_skill(prompt, skill),
         "expectedTurnId": expected_turn_id,
     })
 }
 
 /// `turn/start` input items (docs/tasks/DOGFOOD.md §3): the text, images by path
 /// (`localImage`, which Codex reads itself), small text files inline, the rest by path.
+#[allow(dead_code)]
 pub fn user_input(prompt: &crossagents_core::Prompt) -> Value {
+    user_input_with_skill(prompt, None)
+}
+
+pub fn user_input_with_skill(
+    prompt: &crossagents_core::Prompt,
+    skill: Option<(&CodexSkill, &str)>,
+) -> Value {
     let text = |text: String| json!({ "type": "text", "text": text, "text_elements": [] });
-    let mut items = vec![text(prompt.text.clone())];
+    let mut items = Vec::new();
+    if let Some((skill, effective_text)) = skill {
+        items.push(json!({
+            "type": "skill",
+            "name": skill.name,
+            "path": skill.path,
+        }));
+        items.push(text(effective_text.to_owned()));
+    } else {
+        items.push(text(prompt.text.clone()));
+    }
     for a in &prompt.attachments {
         items.push(if a.is_image() {
             json!({ "type": "localImage", "path": a.path })
@@ -1165,5 +1298,61 @@ mod attachment_tests {
         assert_eq!(params["threadId"], "thread");
         assert_eq!(params["expectedTurnId"], "turn-1");
         assert_eq!(params["input"][0]["text"], "go on");
+    }
+
+    #[test]
+    fn parses_skills_list_and_maps_leading_slash_to_skill_input() {
+        let response = json!({
+            "data": [{
+                "cwd": "/repo",
+                "errors": [],
+                "skills": [
+                    {
+                        "name": "release-check",
+                        "path": "/repo/.agents/skills/release-check/SKILL.md",
+                        "description": "Long description",
+                        "shortDescription": "Short desc",
+                        "interface": { "shortDescription": "UI short desc" },
+                        "enabled": true,
+                        "scope": "repo"
+                    },
+                    {
+                        "name": "disabled-skill",
+                        "path": "/repo/.agents/skills/disabled/SKILL.md",
+                        "description": "Ignored",
+                        "enabled": false,
+                        "scope": "user"
+                    }
+                ]
+            }]
+        });
+        let skills = parse_skills(&response);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "release-check");
+        assert_eq!(skills[0].description.as_deref(), Some("UI short desc"));
+
+        let (matched, body) = match_leading_skill("/release-check check build", &skills).unwrap();
+        assert_eq!(matched.name, "release-check");
+        assert_eq!(body, "check build");
+
+        let params = turn_start_with_skill(
+            "t1",
+            &crossagents_core::Prompt::text("/release-check check build"),
+            None,
+            None,
+            Some((matched, &body)),
+        );
+        let input = params["input"].as_array().unwrap();
+        assert_eq!(
+            input[0],
+            json!({
+                "type": "skill",
+                "name": "release-check",
+                "path": "/repo/.agents/skills/release-check/SKILL.md"
+            })
+        );
+        assert_eq!(input[1]["text"], "check build");
+
+        assert!(match_leading_skill("/unknown foo", &skills).is_none());
     }
 }

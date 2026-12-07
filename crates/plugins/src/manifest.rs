@@ -40,13 +40,15 @@
 use std::path::{Path, PathBuf};
 
 use crossagents_core::{
-    DeviceOs, DriverKind, EgressPolicy, NativeRulesConfig, ReasoningMode, SettingsControlMeta,
-    VendorRegion,
+    AgentCommand, AgentCommandKind, DeviceOs, DriverKind, EgressPolicy, NativeRulesConfig,
+    ReasoningMode, SettingsControlMeta, VendorRegion,
 };
 use crossagents_drivers::locate::{Install, Locator};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
-use crate::{AccountAdapterConfig, PluginConfig, deserialize_account_adapter};
+use crate::{
+    AccountAdapterConfig, PluginCommandsConfig, PluginConfig, deserialize_account_adapter,
+};
 
 pub const MANIFEST: &str = "plugin.toml";
 
@@ -97,6 +99,8 @@ struct Manifest {
     allowed_drivers: Vec<DriverKind>,
     #[serde(default)]
     rules: NativeRulesConfig,
+    #[serde(default, deserialize_with = "deserialize_commands")]
+    commands: PluginCommandsConfig,
     #[serde(default)]
     mcp_tool_instructions: Option<String>,
     #[serde(default)]
@@ -134,6 +138,65 @@ struct ModelSection {
     /// What the CLI accepts; the same as the flat `models` list.
     fallback: Vec<String>,
     efforts: Vec<String>,
+}
+
+fn default_command_kind() -> AgentCommandKind {
+    AgentCommandKind::Command
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestCommand {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default = "default_command_kind")]
+    kind: AgentCommandKind,
+}
+
+impl From<ManifestCommand> for AgentCommand {
+    fn from(raw: ManifestCommand) -> Self {
+        Self {
+            name: raw.name,
+            description: raw.description,
+            kind: raw.kind,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ManifestCommandsSection {
+    builtin: Vec<ManifestCommand>,
+    skill_dirs: Vec<String>,
+    command_dirs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ManifestCommandsField {
+    List(Vec<ManifestCommand>),
+    Section(ManifestCommandsSection),
+}
+
+pub(crate) fn deserialize_commands<'de, D>(
+    deserializer: D,
+) -> Result<PluginCommandsConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<ManifestCommandsField>::deserialize(deserializer)?;
+    Ok(match raw {
+        None => PluginCommandsConfig::default(),
+        Some(ManifestCommandsField::List(list)) => PluginCommandsConfig {
+            builtin: list.into_iter().map(Into::into).collect(),
+            ..PluginCommandsConfig::default()
+        },
+        Some(ManifestCommandsField::Section(section)) => PluginCommandsConfig {
+            builtin: section.builtin.into_iter().map(Into::into).collect(),
+            skill_dirs: section.skill_dirs,
+            command_dirs: section.command_dirs,
+        },
+    })
 }
 
 fn default_protocol() -> String {
@@ -268,6 +331,7 @@ fn parse_in(
             unverified_when_empty: manifest.unverified_when_empty,
             allowed_drivers: manifest.allowed_drivers,
             rules: manifest.rules,
+            commands: manifest.commands,
             mcp_tool_instructions: manifest.mcp_tool_instructions,
             bypass_only_os: manifest.bypass_only_os,
             bypass_only_reason: manifest.bypass_only_reason,
@@ -551,5 +615,59 @@ mod tests {
             ["node", "acct.mjs"]
         );
         assert!(claude.requires_trust(true));
+    }
+
+    #[test]
+    fn parses_commands_section_shorthand_and_overlay_merge() {
+        let (_, section) = parse(
+            r#"
+            name = "demo"
+            command = ["demo", "--acp"]
+
+            [commands]
+            skill_dirs = [".agents/skills"]
+            command_dirs = [".demo/commands"]
+
+            [[commands.builtin]]
+            name = "plan"
+            description = "Plan first"
+
+            [[commands.builtin]]
+            name = "deploy"
+            kind = "skill"
+            "#,
+            "demo.toml",
+        )
+        .unwrap();
+        assert_eq!(section.commands.skill_dirs, [".agents/skills"]);
+        assert_eq!(section.commands.command_dirs, [".demo/commands"]);
+        assert_eq!(section.commands.builtin.len(), 2);
+        assert_eq!(section.commands.builtin[0].kind, AgentCommandKind::Command);
+        assert_eq!(section.commands.builtin[1].kind, AgentCommandKind::Skill);
+
+        let (_, shorthand) = parse(
+            r#"
+            name = "short"
+            command = ["short", "--acp"]
+
+            [[commands]]
+            name = "goal"
+            description = "Keep going"
+            "#,
+            "short.toml",
+        )
+        .unwrap();
+        assert_eq!(shorthand.commands.builtin.len(), 1);
+        assert_eq!(shorthand.commands.builtin[0].name, "goal");
+
+        // Built-in antigravity manifest carries its command catalog, and an overlay overrides it.
+        let agy = crate::builtin::config("antigravity").unwrap().clone();
+        assert!(agy.commands.builtin.iter().any(|c| c.name == "goal"));
+        assert!(!agy.commands.skill_dirs.is_empty());
+        let agy = agy.overlay(&shorthand);
+        assert_eq!(agy.commands.builtin.len(), 1);
+        assert_eq!(agy.commands.builtin[0].name, "goal");
+        // Empty skill_dirs in overlay preserves built-in skill_dirs.
+        assert!(!agy.commands.skill_dirs.is_empty());
     }
 }

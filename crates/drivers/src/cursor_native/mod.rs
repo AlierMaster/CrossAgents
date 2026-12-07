@@ -284,12 +284,21 @@ impl CursorAdapter {
         let _ = self.events.send(kind.into());
     }
 
+    #[cfg(test)]
     fn prompt_text(&self, prompt: &Prompt) -> Result<String, CoreError> {
+        self.prompt_text_with_body(&prompt.text, &prompt.attachments)
+    }
+
+    fn prompt_text_with_body(
+        &self,
+        body: &str,
+        attachments: &[crossagents_core::Attachment],
+    ) -> Result<String, CoreError> {
         let mut text = match self.instructions.lock().expect("instructions").take() {
-            Some(instructions) => format!("{instructions}\n\n{}", prompt.text),
-            None => prompt.text.clone(),
+            Some(instructions) => format!("{instructions}\n\n{body}"),
+            None => body.to_owned(),
         };
-        for attachment in &prompt.attachments {
+        for attachment in attachments {
             text.push_str("\n\n");
             text.push_str(&attachment.reference());
         }
@@ -304,6 +313,27 @@ impl CursorAdapter {
     fn emit_usage(&self, result_usage: Option<&Value>) {
         emit_cursor_usage(&self.tokens, &self.events, result_usage);
     }
+}
+
+/// Maps a leading `/plan` or `/ask` slash command to Cursor CLI's native `--mode=plan` /
+/// `--mode=ask` flag for this turn.
+fn parse_cursor_turn_mode(text: &str) -> (Option<&'static str>, &str) {
+    let trimmed = text.trim_start();
+    for (cmd, mode, default_body) in [
+        ("/plan", "plan", "请先分析并制定详细方案，不要修改文件。"),
+        ("/ask", "ask", "请解答当前问题，不要修改文件。"),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(cmd)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let body = rest.trim_start();
+            return (
+                Some(mode),
+                if body.is_empty() { default_body } else { body },
+            );
+        }
+    }
+    (None, text)
 }
 
 /// Emit one cumulative `Usage` event from the terminal `result` event's
@@ -401,7 +431,8 @@ impl OneshotAdapter for CursorAdapter {
         &self,
         prompt: &Prompt,
     ) -> Result<(OneshotTurnLaunch, Box<dyn OneshotTurnState>), CoreError> {
-        let text = self.prompt_text(prompt)?;
+        let (mode, effective_text) = parse_cursor_turn_mode(&prompt.text);
+        let text = self.prompt_text_with_body(effective_text, &prompt.attachments)?;
         let model = self.model.lock().expect("model").clone();
         let args = wire::chat_args(&ChatArgs {
             session_id: &self.id,
@@ -409,6 +440,7 @@ impl OneshotAdapter for CursorAdapter {
             prompt: &text,
             model: model.as_deref(),
             bypass: self.bypass,
+            mode,
             plugin: self.files.plugin(),
         });
         let (program, all_args) = crate::argv::launch_command(&self.command, args)
@@ -816,6 +848,7 @@ sleep 60
             prompt: "--model=evil\nmessage",
             model: Some("gpt-5"),
             bypass: true,
+            mode: None,
             plugin: Some(Path::new("plugin dir")),
         });
         assert_eq!(
@@ -840,6 +873,7 @@ sleep 60
             prompt: "hi",
             model: None,
             bypass: false,
+            mode: None,
             plugin: None,
         });
         assert_eq!(
@@ -1276,5 +1310,36 @@ printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"text
         assert_eq!(tokens.reasoning_output, 14);
         assert_eq!(tokens.output, 40);
         session.shutdown().await;
+    }
+
+    #[test]
+    fn plan_and_ask_slash_commands_map_to_cursor_modes() {
+        assert_eq!(
+            parse_cursor_turn_mode("/plan design API"),
+            (Some("plan"), "design API")
+        );
+        assert_eq!(
+            parse_cursor_turn_mode("/ask how does auth work?"),
+            (Some("ask"), "how does auth work?")
+        );
+        assert_eq!(parse_cursor_turn_mode("normal message"), (None, "normal message"));
+        assert_eq!(
+            parse_cursor_turn_mode("/planner is not plan"),
+            (None, "/planner is not plan")
+        );
+
+        let args = wire::chat_args(&ChatArgs {
+            session_id: "c1",
+            cwd: Path::new("."),
+            prompt: "design API",
+            model: None,
+            bypass: true,
+            mode: Some("plan"),
+            plugin: None,
+        });
+        assert!(args.iter().any(|a| a == "--mode=plan"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--trust"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--force"), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("--sandbox")), "{args:?}");
     }
 }

@@ -265,6 +265,7 @@ impl Driver for AntigravityDriver {
             resume: true,
             set_model: true,
             usage: true,
+            compaction: true,
             attachments: Some(ATTACHMENTS),
             // Conversations are stored per project directory.
             move_cwd: false,
@@ -563,6 +564,8 @@ pub struct AntigravitySession {
     turn: tokio::sync::Mutex<()>,
     child: tokio::sync::Mutex<Option<Live>>,
     running: Mutex<Option<Arc<ProcessHandle>>>,
+    /// Set while a hub-initiated `/compact` is running so its steps stay out of the transcript.
+    compacting: AtomicBool,
     cancelled: AtomicBool,
     closed: AtomicBool,
 }
@@ -629,6 +632,7 @@ impl AntigravitySession {
             turn: tokio::sync::Mutex::new(()),
             child: tokio::sync::Mutex::new(None),
             running: Mutex::new(None),
+            compacting: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
@@ -811,6 +815,15 @@ impl AntigravitySession {
                 cost_usd: None,
                 tokens: Some(tokens),
             });
+        }
+        if self.compacting.load(Ordering::SeqCst) {
+            return;
+        }
+        // Auto-compaction during a normal turn: tell the hub so stream rules may repeat.
+        // Hub-initiated `/compact` is suppressed above and notifies via `Control::Compacted`.
+        if step.is_checkpoint() && !step.running() {
+            self.emit(SessionEventKind::Compacted);
+            return;
         }
         if step.is_answer() {
             if let Some(delta) = step.text_delta.as_deref().filter(|d| !d.is_empty()) {
@@ -1081,6 +1094,164 @@ impl AntigravitySession {
             process.start_kill();
         }
     }
+
+    /// Runs `/compact` on the live conversation without polluting the transcript.
+    ///
+    /// Verified on `agy 1.5.14`: persistent `--input-format stream-json` expands `/compact` into
+    /// a `checkpoint` step and ends with `status: "SUCCESS"` and an empty response; when there is
+    /// no history yet, it skips `checkpoint` and replies with an explanation instead.
+    async fn run_compact(&self) -> Result<(), CoreError> {
+        let _guard = self
+            .turn
+            .try_lock()
+            .map_err(|_| CoreError::Conflict("a turn is already running".into()))?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Agent("the session has ended".into()));
+        }
+        let has_history = self
+            .conversation
+            .lock()
+            .expect("conversation")
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        if !has_history && self.child.lock().await.is_none() {
+            return Err(CoreError::Conflict("还没有对话历史可压缩".into()));
+        }
+        let _compacting = CompactingGuard::arm(&self.compacting);
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.tools.lock().expect("tools").clear();
+        self.usage.lock().expect("usage").start_turn();
+        self.ensure().await?;
+
+        let message = format!(
+            "{}\n",
+            json!({ "event": "user", "message": { "content": "/compact" } })
+        );
+        let mut child = self.child.lock().await;
+        let Some(live) = child.as_mut() else {
+            return Err(CoreError::Agent("Antigravity CLI is not running".into()));
+        };
+        *self.running.lock().expect("running") = Some(live.process.clone());
+        if let Err(err) = live.stdin.write_all(message.as_bytes()).await {
+            *child = None;
+            *self.running.lock().expect("running") = None;
+            return Err(CoreError::Agent(format!(
+                "cannot send /compact to Antigravity CLI: {err}"
+            )));
+        }
+        let _ = live.stdin.flush().await;
+
+        let mut saw_checkpoint = false;
+        let mut reply = String::new();
+        let mut outcome: Option<Result<(), CoreError>> = None;
+        let mut ended = false;
+        loop {
+            let Some(line) = live.lines.recv().await else {
+                ended = true;
+                break;
+            };
+            match wire::parse(&line) {
+                Some(Event::Init(init)) => {
+                    if let Some(id) = &init.conversation_id {
+                        self.remember(id);
+                    }
+                    if let Some(model) = &init.model {
+                        *self.resolved_model.lock().expect("resolved model") = Some(model.clone());
+                    }
+                }
+                Some(Event::Step(step)) => {
+                    if step.is_checkpoint() && !step.running() {
+                        saw_checkpoint = true;
+                    }
+                    if step.is_answer()
+                        && let Some(delta) = step.text_delta.as_deref()
+                    {
+                        reply.push_str(delta);
+                    }
+                    self.on_step(&step);
+                }
+                Some(Event::Result(result)) => {
+                    self.on_result(&result);
+                    if reply.is_empty() && !result.response.is_empty() {
+                        reply = result.response.clone();
+                    }
+                    let trimmed = reply.trim();
+                    outcome = Some(if self.cancelled.load(Ordering::SeqCst) {
+                        Err(CoreError::Agent("compaction cancelled".into()))
+                    } else {
+                        match result.status.as_str() {
+                            "SUCCESS" if saw_checkpoint || trimmed.is_empty() => Ok(()),
+                            "SUCCESS" => Err(CoreError::Agent(trimmed.to_owned())),
+                            "CANCELED" | "INTERRUPTED" => {
+                                Err(CoreError::Agent("compaction cancelled".into()))
+                            }
+                            _ => Err(CoreError::Agent(
+                                result
+                                    .error
+                                    .clone()
+                                    .filter(|e| !e.is_empty())
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "Antigravity CLI ended /compact as {}",
+                                            if result.status.is_empty() {
+                                                "unknown"
+                                            } else {
+                                                &result.status
+                                            }
+                                        )
+                                    }),
+                            )),
+                        }
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let result = match outcome {
+            Some(res) => res,
+            None if self.cancelled.load(Ordering::SeqCst) => {
+                Err(CoreError::Agent("compaction cancelled".into()))
+            }
+            None => {
+                let exit = live.process.exit_within(EXIT_TIMEOUT).await;
+                let what = exit
+                    .map(|exit| exit.describe("Antigravity CLI"))
+                    .unwrap_or_else(|| "Antigravity CLI stopped answering".into());
+                let message = live
+                    .stderr
+                    .describe(&format!("{what} before /compact ended"))
+                    .await;
+                ended = true;
+                Err(CoreError::Agent(message))
+            }
+        };
+        if ended
+            || self.cancelled.load(Ordering::SeqCst)
+            || live.lines.is_closed()
+            || live.process.exit_info().is_some()
+        {
+            *child = None;
+        }
+        *self.running.lock().expect("running") = None;
+        result
+    }
+}
+
+/// Resets `AntigravitySession::compacting` when `/compact` ends, even on drop/cancel.
+struct CompactingGuard<'a>(&'a AtomicBool);
+
+impl<'a> CompactingGuard<'a> {
+    fn arm(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for CompactingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The name the GUI uses for a tool's icon.
@@ -1194,6 +1365,10 @@ impl DriverSession for AntigravitySession {
             return Err(CoreError::Agent("a turn is running".into()));
         }
         Ok(())
+    }
+
+    async fn compact(&self) -> Result<(), CoreError> {
+        self.run_compact().await
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
@@ -1875,5 +2050,96 @@ cat >/dev/null
             transcript_model_in(&transcript).as_deref(),
             Some("gemini-4-neon-high")
         );
+    }
+
+    #[tokio::test]
+    async fn auto_checkpoint_emits_compacted_and_hub_compact_runs_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let windows = r#"$ErrorActionPreference = 'Stop'
+$log = $env:CROSSAGENTS_AGY_TEST_LOG
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  Add-Content -Path $log -Value $line
+  if ($line -like '*"/compact"*') {
+    [Console]::Out.WriteLine('{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":3,"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":50,"output_tokens":20,"cache_read_tokens":100,"total_tokens":70}}}')
+    [Console]::Out.WriteLine('{"event":"result","result":{"conversation_id":"conv-c","status":"SUCCESS","response":"","num_turns":2,"usage":{"input_tokens":60,"output_tokens":25,"cache_read_tokens":100,"total_tokens":85}}}')
+  } else {
+    [Console]::Out.WriteLine('{"event":"init","conversation_id":"conv-c","init":{"cwd":".","permission_mode":"always-proceed"}}')
+    [Console]::Out.WriteLine('{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"hi"}}')
+    [Console]::Out.WriteLine('{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":2,"state":"DONE","step_type":"checkpoint"}}')
+    [Console]::Out.WriteLine('{"event":"result","result":{"conversation_id":"conv-c","status":"SUCCESS","response":"hi","num_turns":1,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}')
+  }
+  [Console]::Out.Flush()
+}
+"#;
+        let unix = r#"log="$CROSSAGENTS_AGY_TEST_LOG"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"/compact"'*)
+      printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":3,"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":50,"output_tokens":20,"cache_read_tokens":100,"total_tokens":70}}}'
+      printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-c","status":"SUCCESS","response":"","num_turns":2,"usage":{"input_tokens":60,"output_tokens":25,"cache_read_tokens":100,"total_tokens":85}}}'
+      ;;
+    *)
+      printf '%s\n' '{"event":"init","conversation_id":"conv-c","init":{"cwd":".","permission_mode":"always-proceed"}}'
+      printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"hi"}}'
+      printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-c","step_index":2,"state":"DONE","step_type":"checkpoint"}}'
+      printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-c","status":"SUCCESS","response":"hi","num_turns":1,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}'
+      ;;
+  esac
+done
+"#;
+        let (mut s, mut rx) = spec(dir.path());
+        s.env.push((
+            "CROSSAGENTS_AGY_TEST_LOG".into(),
+            log.display().to_string(),
+        ));
+        let session = AntigravitySession::new(
+            "prov".into(),
+            mock_cli(dir.path(), windows, unix),
+            s,
+            None,
+            Arc::new(Mutex::new(Vec::new())),
+        );
+
+        // Fresh session with no history refuses compaction immediately without spawning.
+        assert!(matches!(session.compact().await, Err(CoreError::Conflict(_))));
+
+        // Turn 1: auto-checkpoint emits SessionEventKind::Compacted.
+        let outcome = session.prompt("hello").await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        let mut turn1_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            turn1_events.push(ev.kind);
+        }
+        assert!(
+            turn1_events
+                .iter()
+                .any(|k| matches!(k, SessionEventKind::Compacted)),
+            "expected auto-checkpoint to emit Compacted, got: {turn1_events:?}"
+        );
+
+        // Hub-initiated compact runs silently (no Output or duplicate Compacted) and updates usage.
+        session.compact().await.unwrap();
+        let mut compact_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            compact_events.push(ev.kind);
+        }
+        assert!(
+            !compact_events
+                .iter()
+                .any(|k| matches!(k, SessionEventKind::Output { .. } | SessionEventKind::Compacted)),
+            "hub compact should stay silent, got: {compact_events:?}"
+        );
+        assert!(
+            compact_events
+                .iter()
+                .any(|k| matches!(k, SessionEventKind::Usage { .. })),
+            "expected usage update from compact, got: {compact_events:?}"
+        );
+        assert!(read_log(&log).contains("\"/compact\""));
+        session.shutdown().await;
     }
 }

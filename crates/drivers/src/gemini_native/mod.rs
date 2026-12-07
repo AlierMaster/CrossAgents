@@ -278,17 +278,35 @@ impl GeminiSession {
 impl GeminiAdapter {
     /// The message as the CLI gets it: the opening instructions once, then the text and
     /// its attachments as `@path` references (which Gemini CLI reads as files).
-    fn prompt_text(&self, prompt: &Prompt) -> String {
-        let mut text = match self.instructions.lock().expect("instructions").take() {
-            Some(instructions) => format!("{instructions}\n\n{}", prompt.text),
-            None => prompt.text.clone(),
+    fn prompt_text(&self, text: &str, attachments: &[crossagents_core::Attachment]) -> String {
+        let mut out = match self.instructions.lock().expect("instructions").take() {
+            Some(instructions) => format!("{instructions}\n\n{text}"),
+            None => text.to_owned(),
         };
-        for attachment in &prompt.attachments {
-            text.push_str("\n\n");
-            text.push_str(&attachment.reference());
+        for attachment in attachments {
+            out.push_str("\n\n");
+            out.push_str(&attachment.reference());
         }
-        text
+        out
     }
+}
+
+/// Maps a leading `/plan` slash command to Gemini CLI's native `--approval-mode=plan` for this
+/// turn and returns `(Some("plan"), effective_prompt_text)`.
+fn parse_gemini_turn_mode(text: &str) -> (Option<&'static str>, &str) {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("/plan")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let body = rest.trim_start();
+        let body = if body.is_empty() {
+            "请先分析并制定详细方案，不要修改文件。"
+        } else {
+            body
+        };
+        return (Some("plan"), body);
+    }
+    (None, text)
 }
 
 /// One cumulative `Usage` event from the terminal `result`'s `stats`. Nothing is
@@ -401,7 +419,8 @@ impl OneshotAdapter for GeminiAdapter {
         &self,
         prompt: &Prompt,
     ) -> Result<(OneshotTurnLaunch, Box<dyn OneshotTurnState>), CoreError> {
-        let text = self.prompt_text(prompt);
+        let (mode_override, effective_text) = parse_gemini_turn_mode(&prompt.text);
+        let text = self.prompt_text(effective_text, &prompt.attachments);
         let model = self.model.lock().expect("model").clone();
         let first = self.first.swap(false, Ordering::SeqCst);
         self.last_first.store(first, Ordering::SeqCst);
@@ -417,7 +436,7 @@ impl OneshotAdapter for GeminiAdapter {
             first,
             prompt: prompt_arg,
             model: model.as_deref(),
-            approval: self.approval,
+            approval: mode_override.unwrap_or(self.approval),
         });
         let (program, all_args) = crate::argv::launch_command(&self.command, args)
             .ok_or_else(|| CoreError::Agent("empty Gemini launch command".into()))?;
@@ -826,6 +845,37 @@ printf '%s\n' '{"type":"result","timestamp":"t","status":"success","stats":{"tot
         assert!(
             !log.contains("opening instructions"),
             "resuming must not re-prepend opening instructions:\n{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_slash_command_switches_turn_to_plan_approval_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.txt");
+        let (mut spec, _events) = spec(dir.path());
+        spec.env = vec![(
+            "CROSSAGENTS_GEMINI_TEST_LOG".into(),
+            log.display().to_string(),
+        )];
+        let driver = GeminiNativeDriver::new(
+            "gemini",
+            Cli::at(mock_cli(dir.path(), OK_WINDOWS, OK_UNIX)),
+            vec![],
+        );
+        let session = driver.open(spec).await.unwrap();
+        session.prompt("/plan refactor auth").await.unwrap();
+        let after_plan = read_log(&log);
+        assert!(after_plan.contains("--approval-mode=plan"), "{after_plan}");
+        assert!(after_plan.contains("refactor auth"), "{after_plan}");
+        assert!(!after_plan.contains("/plan refactor auth"), "{after_plan}");
+
+        // The next ordinary turn returns to the session's normal approval mode.
+        std::fs::write(&log, "").unwrap();
+        session.prompt("now apply").await.unwrap();
+        let after_normal = read_log(&log);
+        assert!(
+            after_normal.contains("--approval-mode=yolo"),
+            "{after_normal}"
         );
     }
 }
