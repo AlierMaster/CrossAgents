@@ -299,6 +299,8 @@ fn main() {
         browser::browser_style,
         browser::browser_close,
         browser::browser_action,
+        browser::browser_eval,
+        browser::browser_cookies,
         browser::browser_screenshot,
         browser::browser_import_session,
         browser::browser_open_external,

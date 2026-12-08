@@ -107,6 +107,16 @@ test("browser_page.js & browser_console.js work end-to-end in real Chromium", as
       res.end(IFRAME_HTML);
       return;
     }
+    if (req.url === "/api/ping") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/xhr") {
+      res.writeHead(201, { "content-type": "text/plain; charset=utf-8" });
+      res.end("created");
+      return;
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(MAIN_HTML);
   });
@@ -238,6 +248,40 @@ test("browser_page.js & browser_console.js work end-to-end in real Chromium", as
     assert.ok(logs.some((e) => e.level === "warn" && e.text.includes("careful-warning")), JSON.stringify(logs));
     assert.ok(logs.some((e) => e.level === "error" && e.text.includes("boom-uncaught")), JSON.stringify(logs));
     assert.ok(logs.some((e) => e.level === "error" && e.text.includes("boom-rejection")), JSON.stringify(logs));
+
+    // 12. Network capture: fetch + XHR + filter + limit (no secret headers/bodies)
+    await page.evaluate(`(async () => {
+      await fetch("/api/ping", { method: "POST", headers: { "X-Demo": "1" }, body: "hi" });
+      await new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", "/api/xhr");
+        xhr.onloadend = () => resolve();
+        xhr.send("body");
+      });
+    })()`);
+    const net = await drive({ action: "network", filter: "/api/", limit: 10 });
+    assert.equal(net.error, undefined, `network failed: ${net.error}`);
+    assert.ok(net.entries.some((e) => e.kind === "fetch" && e.method === "POST" && e.status === 200 && e.url.includes("/api/ping")), JSON.stringify(net));
+    assert.ok(net.entries.some((e) => e.kind === "xhr" && e.method === "PUT" && e.status === 201 && e.url.includes("/api/xhr")), JSON.stringify(net));
+
+    // 13. Storage inspection: metadata mode never leaks values; explicit key value mode returns only requested keys
+    await page.evaluate(`(() => {
+      localStorage.setItem("theme", "dark");
+      localStorage.setItem("secret_jwt", "eyJ-super-secret");
+      sessionStorage.setItem("draft", "hello");
+      document.cookie = "ui_lang=zh-CN; path=/";
+    })()`);
+    const meta = await drive({ action: "storage", include_values: false });
+    assert.equal(meta.error, undefined, `storage meta failed: ${meta.error}`);
+    assert.ok(meta.local_storage.some((k) => k.key === "secret_jwt" && k.value_len === 16 && k.value === undefined), JSON.stringify(meta));
+    assert.ok(!JSON.stringify(meta).includes("eyJ-super-secret"), "metadata mode must never leak storage values");
+    assert.ok(meta.cookies.some((c) => c.name === "ui_lang" && c.value === undefined), JSON.stringify(meta));
+
+    const vals = await drive({ action: "storage", include_values: true, scope: "local", keys: ["theme", "missing_key"] });
+    assert.equal(vals.error, undefined, `storage values failed: ${vals.error}`);
+    assert.deepEqual(vals.local_storage, [{ key: "theme", value: "dark", value_len: 4 }]);
+    assert.deepEqual(vals.missing_keys, ["missing_key"]);
+    assert.ok(!JSON.stringify(vals).includes("eyJ-super-secret"), "only requested keys may be returned");
   } finally {
     await page.close();
     server.close();

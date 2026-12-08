@@ -325,13 +325,24 @@ impl Orchestrator {
         self.browser.answer(id, answer)
     }
 
-    /// A `browser_*` tool call: records it for the GUI and waits for the answer.
+    /// A `browser_*` tool call: validates sensitive requests (asking the person for one-time
+    /// approval when required), then records the request for the GUI and waits for its answer.
     pub(crate) async fn browser_tool(
         &self,
         caller: &Agent,
         tool: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, CoreError> {
+        if !self.browser.has_viewer() {
+            return Err(CoreError::Conflict(crate::browser::NEED_GUI.into()));
+        }
+        if let Some(plan) = crate::browser::approval_plan(tool, &input)? {
+            if !self.ask_approval(caller, &plan.title, plan.why).await {
+                return Err(CoreError::Conflict(
+                    crate::browser::APPROVAL_DENIED.into(),
+                ));
+            }
+        }
         self.browser.request(&self.bus, caller, tool, input).await
     }
 

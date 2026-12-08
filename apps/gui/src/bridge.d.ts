@@ -91,7 +91,80 @@ export type ChromeBridgeStatus = {
   connected: boolean;
   port: number;
   extensionDir: string;
+  version?: string | null;
+  expectedVersion?: string;
   tabs: ChromeTabInfo[];
+};
+
+export type BrowserNetworkEntry = {
+  kind: string;
+  method: string;
+  url: string;
+  status?: number;
+  ok?: boolean;
+  mime?: string;
+  duration_ms: number;
+  transfer_bytes?: number;
+  error?: string;
+  ts: number;
+};
+
+export type BrowserNetworkResult = {
+  url: string;
+  total: number;
+  entries: BrowserNetworkEntry[];
+};
+
+export type BrowserEvalResult = {
+  ok: true;
+  value_type: string;
+  output: string;
+};
+
+export type BrowserCookieMeta = {
+  name: string;
+  domain?: string;
+  path?: string;
+  http_only: boolean;
+  secure?: boolean;
+  same_site?: string;
+  expires?: number | null;
+  value_len: number;
+};
+
+export type BrowserCookieValue = {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  http_only: boolean;
+  secure?: boolean;
+  same_site?: string;
+  expires?: number | null;
+};
+
+export type BrowserStorageResult = {
+  url: string;
+  origin: string;
+  scope?: string;
+  local_storage: Array<{ key: string; value_len: number; value?: string }>;
+  session_storage: Array<{ key: string; value_len: number; value?: string }>;
+  cookies?: BrowserCookieMeta[];
+  missing_keys?: string[];
+};
+
+export type BrowserCookiesQuery = {
+  id?: number;
+  domain?: string;
+  names?: string[];
+  includeValues: boolean;
+};
+
+export type BrowserCookiesResult = {
+  source: "builtin" | "chrome";
+  domain: string;
+  cookies: Array<BrowserCookieMeta | BrowserCookieValue>;
+  missing?: string[];
 };
 
 export type BrowserScrollResult = {
@@ -124,6 +197,10 @@ export type BrowserBridge = {
   probe(wcId: number, cond: { text?: string; textGone?: string; selector?: string; url?: string }): Promise<BrowserProbeResult>;
   screenshot(wcId: number): Promise<{ base64: string; mime: "image/png" }>;
   console(wcId: number): Promise<BrowserConsoleEntry[]>;
+  network(wcId: number, opts?: { filter?: string; limit?: number }): Promise<BrowserNetworkResult>;
+  eval(wcId: number, expression: string): Promise<BrowserEvalResult>;
+  storage(wcId: number, opts?: { includeValues?: boolean; scope?: string; keys?: string[] }): Promise<BrowserStorageResult>;
+  cookies(query: BrowserCookiesQuery): Promise<BrowserCookiesResult>;
   /** A local file's preview url; the desktop shell lets the tab read that file's folder. */
   fileUrl(absPath: string): Promise<string>;
   scopedFileUrl?(scope: string, path: string): Promise<string>;

@@ -19,6 +19,10 @@ agent 可以像人一样打开网页、读页面、点、填、选下拉项、�
 | `browser_navigate` | `{tab, action: back\|forward\|reload}` | `{ok:true, action}`；兼容普通多页与 SPA `pushState` 导航 |
 | `browser_screenshot` | `{tab}` | 图片（`images: [{mime:"image/png", data}]`，tool_content 惯例） |
 | `browser_console` | `{tab}` | `[{level, text, ts}]`（最近 console 日志与未捕获异常 / unhandled rejection） |
+| `browser_network` | `{tab, filter?, limit?}` | `{url, total, entries: [{kind, method, url, status?, ok?, mime?, duration_ms, error?, ts}]}`；最近 `fetch`/XHR 与资源加载摘要（默认脱敏，不暴露 `Cookie`/`Authorization` 头与请求/响应体） |
+| `browser_eval` | `{tab, expression, reason?}` | `{ok:true, value_type, output}`；绕过页面 CSP 执行 JS 检查表达式（输出上限 16 KB，标注为网页数据）；内置标签直接运行，**外部 `chrome:<id>` 标签需一次人工审批** |
+| `browser_storage` | `{tab, include_values?, scope?, keys?, reason?}` | 默认（`include_values: false`）免审批返回 `localStorage`/`sessionStorage` 键名与长度及 Cookie 元信息（含 `http_only`、域名、过期时间，不含明文）；`include_values: true` 读取指定 `keys` 的本地存储明文时**需一次人工审批**（禁止通配符） |
+| `browser_cookies` | `{names, reason, domain?, tab?, source?}` | `{source, domain, cookies: [{name, value, domain, path, http_only, secure, same_site, expires}], missing, security_notice}`；读取指定名称的 Cookie 明文（**支持 `HttpOnly`/`Secure` 会话 Cookie**，支持内置浏览器与已连接 Chrome 扩展 1.3.0+）；**始终需要一次人工审批，禁止通配符** |
 | `browser_tabs` | `{}` | `[{tab, url, title, controlled_by_human}]`（含已连接的 `chrome:<id>` 标签） |
 | `browser_close` | `{tab}` | `{ok:true}`；关闭内置标签或由 Agent 打开的 Chrome 标签（拒绝关闭人接管的标签或非 Agent 打开的外部 Chrome 标签） |
 
@@ -53,7 +57,8 @@ agent 可以像人一样打开网页、读页面、点、填、选下拉项、�
 
 其余边界：
 
-- 标签只在 GUI 里，agent 拿不到本机浏览器进程，也读不到别的标签的 cookie。
+- **高危读取强制人工审批**：`browser_cookies`（含 `HttpOnly`）、`browser_storage(include_values: true)` 与外部 `chrome:<id>` 标签上的 `browser_eval` 都会在执行前通过「需要你」弹出一次 `HumanAction::Approval` 确认卡片，展示调用者、目标站点/标签、具体键名/Cookie 名或代码及用途；拒绝或超时则直接中止且不触发 GUI 请求。Chrome 桥接扩展需刷新至 `1.3.0`（新增 `cookies` 权限与网络捕获）。
+- 标签只在 GUI 里，agent 拿不到本机浏览器进程；未经审批无法读 Cookie 或本地存储明文。
 - `browser_screenshot` 走现有的 tool_content 图片惯例，和 `gui_screenshot` 一样由 MCP 代理转成图片块。
 - 请求只能由带写级凭据的 GUI 连接认领（`/v1/browser/*` 是写级路由），agent 的会话 token 到不了。
 

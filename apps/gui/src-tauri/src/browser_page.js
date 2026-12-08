@@ -421,6 +421,133 @@ function drive(action) {
       return (window.__crossagentsConsole || []).slice(-150);
     }
 
+    if (action.action === "network") {
+      const captured = (window.__crossagentsNetwork || []).slice();
+      const combined = captured.map((item) => ({ ...item }));
+      try {
+        const resources = performance.getEntriesByType?.("resource") || [];
+        const originMs = Number(performance.timeOrigin) || 0;
+        for (const r of resources) {
+          const url = String(r.name || "").slice(0, 1000);
+          if (!url) continue;
+          const ts = Math.round(originMs + (Number(r.startTime) || 0));
+          const dup = captured.some((c) => c.url === url && Math.abs((c.ts || 0) - ts) < 1500);
+          if (dup) continue;
+          const status = typeof r.responseStatus === "number" && r.responseStatus > 0 ? r.responseStatus : undefined;
+          const entry = {
+            kind: String(r.initiatorType || "resource"),
+            method: "GET",
+            url,
+            duration_ms: Math.max(0, Math.round(Number(r.duration) || 0)),
+            ts,
+          };
+          if (status !== undefined) {
+            entry.status = status;
+            entry.ok = status >= 200 && status < 400;
+          }
+          if (typeof r.contentType === "string" && r.contentType) {
+            entry.mime = r.contentType.split(";")[0].trim().slice(0, 120);
+          }
+          if (typeof r.transferSize === "number" && r.transferSize > 0) {
+            entry.transfer_bytes = r.transferSize;
+          }
+          combined.push(entry);
+        }
+      } catch {}
+      combined.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+      const filter = typeof action.filter === "string" ? action.filter.trim().toLowerCase() : "";
+      const filtered = filter
+        ? combined.filter((item) => {
+            const hay = `${item.method || ""} ${item.url || ""} ${item.status ?? ""} ${item.kind || ""} ${item.mime || ""} ${item.error || ""}`.toLowerCase();
+            return hay.includes(filter);
+          })
+        : combined;
+      const limit = Math.min(150, Math.max(1, Number(action.limit) || 50));
+      return {
+        url: location.href,
+        total: filtered.length,
+        entries: filtered.slice(-limit),
+      };
+    }
+
+    if (action.action === "storage") {
+      const includeValues = action.include_values === true;
+      const scope = action.scope === "local" || action.scope === "session" ? action.scope : "both";
+      const requestedKeys = Array.isArray(action.keys)
+        ? action.keys.map((k) => String(k || "").trim()).filter(Boolean)
+        : [];
+      const readStore = (store) => {
+        try {
+          if (!store) return [];
+          if (!includeValues) {
+            const keys = [];
+            for (let i = 0; i < store.length; i++) {
+              const k = store.key(i);
+              if (typeof k === "string") keys.push(k);
+            }
+            keys.sort();
+            return keys.slice(0, 200).map((key) => {
+              const val = store.getItem(key);
+              return { key, value_len: val === null ? 0 : val.length };
+            });
+          }
+          const out = [];
+          for (const key of requestedKeys) {
+            const val = store.getItem(key);
+            if (val !== null) {
+              out.push({
+                key,
+                value: val.length > 16000 ? `${val.slice(0, 16000)}\n... [truncated]` : val,
+                value_len: val.length,
+              });
+            }
+          }
+          return out;
+        } catch {
+          return [];
+        }
+      };
+
+      const localStorageItems = scope === "session" ? [] : readStore(window.localStorage);
+      const sessionStorageItems = scope === "local" ? [] : readStore(window.sessionStorage);
+      if (includeValues) {
+        const found = new Set([
+          ...localStorageItems.map((i) => i.key),
+          ...sessionStorageItems.map((i) => i.key),
+        ]);
+        const missing = requestedKeys.filter((k) => !found.has(k));
+        return {
+          url: location.href,
+          origin: location.origin,
+          scope,
+          local_storage: localStorageItems,
+          session_storage: sessionStorageItems,
+          ...(missing.length ? { missing_keys: missing } : {}),
+        };
+      }
+      const docCookies = [];
+      try {
+        const raw = document.cookie || "";
+        if (raw.trim()) {
+          for (const pair of raw.split(";")) {
+            const idx = pair.indexOf("=");
+            const name = (idx >= 0 ? pair.slice(0, idx) : pair).trim();
+            const val = idx >= 0 ? pair.slice(idx + 1).trim() : "";
+            if (name) {
+              docCookies.push({ name, value_len: val.length, http_only: false });
+            }
+          }
+        }
+      } catch {}
+      return {
+        url: location.href,
+        origin: location.origin,
+        local_storage: localStorageItems,
+        session_storage: sessionStorageItems,
+        cookies: docCookies,
+      };
+    }
+
     if (action.action === "snapshot") {
       let scopeRoot = document.body || document.documentElement;
       if (action.selector) {

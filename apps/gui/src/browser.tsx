@@ -717,6 +717,30 @@ async function runTool(tool: string, input: Record<string, unknown>, control: (p
     }));
     return [...localTabs, ...extTabs];
   }
+  if (tool === "browser_cookies") {
+    const source = typeof input.source === "string" ? input.source.trim() : "";
+    const hasTab = typeof input.tab === "string" && input.tab.trim().length > 0;
+    let useChrome: boolean;
+    if (source === "chrome") useChrome = true;
+    else if (source === "builtin") useChrome = false;
+    else if (hasTab) useChrome = isChromeTab(input.tab);
+    else {
+      const chromeStatus = await browser.chromeStatus?.().catch(() => null);
+      useChrome = Boolean(chromeStatus?.connected);
+    }
+    if (useChrome) {
+      if (!browser.chromeAction) throw new Error("当前窗口未启用 Chrome 桥接");
+      return browser.chromeAction({ ...input, tool: "browser_cookies", include_values: true });
+    }
+    const domain = typeof input.domain === "string" && input.domain.trim() ? input.domain.trim() : undefined;
+    const names = Array.isArray(input.names) ? input.names.map((n) => String(n)) : [];
+    if (hasTab) {
+      const page = mustPage(input.tab, tool);
+      const wcId = await whenAttached(page);
+      return browser.cookies({ id: wcId, domain, names, includeValues: true });
+    }
+    return browser.cookies({ domain, names, includeValues: true });
+  }
   if (isChromeTab(input.tab) && browser.chromeAction) {
     if (tool === "browser_open") {
       const wanted =
@@ -830,6 +854,32 @@ async function runTool(tool: string, input: Record<string, unknown>, control: (p
     }
     case "browser_console":
       return browser.console(wcId);
+    case "browser_network": {
+      const filter = typeof input.filter === "string" && input.filter.trim() ? input.filter.trim() : undefined;
+      const limit = input.limit !== undefined && Number.isFinite(Number(input.limit))
+        ? Math.round(Number(input.limit))
+        : undefined;
+      return browser.network(wcId, { filter, limit });
+    }
+    case "browser_eval": {
+      if (typeof input.expression !== "string" || !input.expression.trim()) throw new Error("browser_eval 要给非空 expression");
+      return browser.eval(wcId, input.expression);
+    }
+    case "browser_storage": {
+      const includeValues = input.include_values === true;
+      const scope = typeof input.scope === "string" && input.scope.trim() ? input.scope.trim() : undefined;
+      const keys = Array.isArray(input.keys) ? input.keys.map((k) => String(k)) : undefined;
+      const result = await browser.storage(wcId, { includeValues, scope, keys });
+      if (!includeValues) {
+        try {
+          const nativeCookies = await browser.cookies({ id: wcId, includeValues: false });
+          return { ...result, cookies: nativeCookies.cookies };
+        } catch {
+          return result;
+        }
+      }
+      return result;
+    }
     default:
       throw new Error(`不认识的浏览器工具：${tool}`);
   }
@@ -1190,6 +1240,11 @@ function BrowserBar({ page }: { page: Page }) {
               {cookieNote && <p className="small muted web-chrome-cookie-note">{cookieNote}</p>}
               {chromeState?.connected ? (
                 <>
+                  {chromeState.expectedVersion && chromeState.version !== chromeState.expectedVersion && (
+                    <p className="small web-chrome-cookie-note">
+                      当前 Chrome 扩展版本为 {chromeState.version || "旧版"}，新版本 {chromeState.expectedVersion} 已就绪（新增网络与审批读 Cookie 能力）：请在 <code>chrome://extensions</code> 点击刷新。
+                    </p>
+                  )}
                   <p className="small muted web-chrome-note">
                     {getBridge()?.browser?.chromeSyncCookies ? "内置打开时会同步 Chrome 登录状态。" : "可直接使用 Chrome 已登录的标签页。"} Agent 可通过 <code>chrome:&lt;id&gt;</code> 操作：
                   </p>

@@ -231,6 +231,20 @@ pub enum Action {
         max_chars: Option<u32>,
     },
     Console,
+    Network {
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    Storage {
+        #[serde(default)]
+        include_values: bool,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        keys: Option<Vec<String>>,
+    },
     Click {
         reference: u32,
     },
@@ -298,6 +312,248 @@ pub async fn browser_action(app: AppHandle, id: u32, action: Action) -> Result<V
         return Err("浏览器页面没有返回结果".into());
     }
     Ok(result)
+}
+
+pub(crate) fn build_eval_script(expression: &str, allow_async: bool) -> Result<String, String> {
+    let trimmed = expression.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("browser_eval 需要提供非空的 expression".into());
+    }
+    if trimmed.chars().count() > 8000 {
+        return Err("browser_eval 的 expression 不能超过 8000 字符".into());
+    }
+    let body = if allow_async {
+        format!(
+            "(async () => {{\n  const __max = 16000;\n  const __serialize = (val) => {{\n    if (val === undefined) return {{ ok: true, value_type: \"undefined\", output: \"undefined\" }};\n    if (val === null) return {{ ok: true, value_type: \"null\", output: \"null\" }};\n    if (typeof val === \"string\") {{\n      const clipped = val.length > __max ? val.slice(0, __max) + \"\\n... [truncated]\" : val;\n      return {{ ok: true, value_type: \"string\", output: clipped }};\n    }}\n    if (typeof val === \"number\" || typeof val === \"boolean\" || typeof val === \"bigint\") {{\n      return {{ ok: true, value_type: typeof val, output: String(val) }};\n    }}\n    const seen = new WeakSet();\n    const replacer = (_k, v) => {{\n      if (typeof v === \"bigint\") return String(v);\n      if (typeof v === \"function\") return `[Function ${{v.name || \"anonymous\"}}]`;\n      if (typeof Node !== \"undefined\" && v instanceof Node) {{\n        if (v.nodeType === 1) {{\n          const id = v.id ? `#${{v.id}}` : \"\";\n          const cls = typeof v.className === \"string\" && v.className.trim() ? \".\" + v.className.trim().split(/\\s+/).slice(0, 3).join(\".\") : \"\";\n          return `<${{v.tagName.toLowerCase()}}${{id}}${{cls}}>`;\n        }}\n        return `[Node ${{v.nodeName}}]`;\n      }}\n      if (v && typeof v === \"object\") {{\n        if (seen.has(v)) return \"[Circular]\";\n        seen.add(v);\n      }}\n      return v;\n    }};\n    let text;\n    try {{ text = JSON.stringify(val, replacer, 2); }} catch {{ text = String(val); }}\n    if (typeof text !== \"string\") text = String(val);\n    if (text.length > __max) text = text.slice(0, __max) + \"\\n... [truncated]\";\n    return {{ ok: true, value_type: Array.isArray(val) ? \"array\" : typeof val, output: text }};\n  }};\n  try {{\n    const __result = await (\n{trimmed}\n    );\n    return __serialize(__result);\n  }} catch (__err) {{\n    return {{ error: __err instanceof Error ? (__err.stack || __err.message) : String(__err) }};\n  }}\n}})()"
+        )
+    } else {
+        format!(
+            "(() => {{\n  const __max = 16000;\n  const __serialize = (val) => {{\n    if (val === undefined) return {{ ok: true, value_type: \"undefined\", output: \"undefined\" }};\n    if (val === null) return {{ ok: true, value_type: \"null\", output: \"null\" }};\n    if (typeof val === \"string\") {{\n      const clipped = val.length > __max ? val.slice(0, __max) + \"\\n... [truncated]\" : val;\n      return {{ ok: true, value_type: \"string\", output: clipped }};\n    }}\n    if (typeof val === \"number\" || typeof val === \"boolean\" || typeof val === \"bigint\") {{\n      return {{ ok: true, value_type: typeof val, output: String(val) }};\n    }}\n    const seen = new WeakSet();\n    const replacer = (_k, v) => {{\n      if (typeof v === \"bigint\") return String(v);\n      if (typeof v === \"function\") return `[Function ${{v.name || \"anonymous\"}}]`;\n      if (typeof Node !== \"undefined\" && v instanceof Node) {{\n        if (v.nodeType === 1) {{\n          const id = v.id ? `#${{v.id}}` : \"\";\n          const cls = typeof v.className === \"string\" && v.className.trim() ? \".\" + v.className.trim().split(/\\s+/).slice(0, 3).join(\".\") : \"\";\n          return `<${{v.tagName.toLowerCase()}}${{id}}${{cls}}>`;\n        }}\n        return `[Node ${{v.nodeName}}]`;\n      }}\n      if (v && typeof v === \"object\") {{\n        if (seen.has(v)) return \"[Circular]\";\n        seen.add(v);\n      }}\n      return v;\n    }};\n    let text;\n    try {{ text = JSON.stringify(val, replacer, 2); }} catch {{ text = String(val); }}\n    if (typeof text !== \"string\") text = String(val);\n    if (text.length > __max) text = text.slice(0, __max) + \"\\n... [truncated]\";\n    return {{ ok: true, value_type: Array.isArray(val) ? \"array\" : typeof val, output: text }};\n  }};\n  try {{\n    const __result = (\n{trimmed}\n    );\n    if (__result && typeof __result.then === \"function\") {{\n      return {{ error: \"内置浏览器 eval 仅支持同步表达式；如需 await 请使用同步表达式或连接外部 Chrome 标签页\" }};\n    }}\n    return __serialize(__result);\n  }} catch (__err) {{\n    return {{ error: __err instanceof Error ? (__err.stack || __err.message) : String(__err) }};\n  }}\n}})()"
+        )
+    };
+    Ok(body)
+}
+
+#[tauri::command]
+pub async fn browser_eval(app: AppHandle, id: u32, expression: String) -> Result<Value, String> {
+    let view = tab(&app, id)?;
+    if !view
+        .url()
+        .as_ref()
+        .is_ok_and(|url| allowed(url) || is_preview(url))
+    {
+        return Err("浏览器页面不可用".into());
+    }
+    let source = build_eval_script(&expression, false)?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(send));
+    view.eval_with_callback(source, move |raw| {
+        if let Some(send) = send.lock().expect("browser eval").take() {
+            let _ = send.send(raw);
+        }
+    })
+    .map_err(|err| err.to_string())?;
+    let raw = tokio::time::timeout(Duration::from_secs(8), receive)
+        .await
+        .map_err(|_| "浏览器页面没有回应".to_owned())?
+        .map_err(|err| err.to_string())?;
+    let result: Value =
+        serde_json::from_str(&raw).map_err(|_| "浏览器返回了无效的结果".to_owned())?;
+    if let Some(error) = result["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    if result.is_null() {
+        return Err(
+            "浏览器页面没有返回结果（若表达式包含多条语句，请用 (() => { ... })() 包裹）".into(),
+        );
+    }
+    Ok(result)
+}
+
+pub(crate) fn normalize_cookie_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("无效的域名 {raw:?}（禁止通配符）"));
+    }
+    let host = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    } else if trimmed.contains("://") {
+        return Err(format!("域名仅支持主机名或 http/https 地址：{raw:?}"));
+    } else {
+        trimmed.split(['/', '?', '#']).next().unwrap_or("")
+    };
+    let host = host.split('@').next_back().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    let normalized = host.trim_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(format!("无效的域名 {raw:?}"));
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn cookie_domain_matches(query_domain: &str, cookie_domain: &str) -> bool {
+    let q = query_domain.trim().trim_matches('.').to_ascii_lowercase();
+    let c = cookie_domain.trim().trim_matches('.').to_ascii_lowercase();
+    if q.is_empty() || c.is_empty() {
+        return false;
+    }
+    q == c || q.ends_with(&format!(".{c}")) || c.ends_with(&format!(".{q}"))
+}
+
+pub(crate) fn validate_cookie_names(names: &[String]) -> Result<Vec<String>, String> {
+    if names.is_empty() || names.len() > 20 {
+        return Err("names 必须包含 1~20 个具体 Cookie 名称".into());
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for raw in names {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return Err(format!("无效的 Cookie 名称 {raw:?}（禁止通配符）"));
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookiesQuery {
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_values: bool,
+}
+
+#[tauri::command]
+pub async fn browser_cookies(app: AppHandle, query: CookiesQuery) -> Result<Value, String> {
+    use tauri::webview::cookie::{Expiration, SameSite};
+
+    let view = match query.id {
+        Some(id) => tab(&app, id)?,
+        None => app
+            .webviews()
+            .into_iter()
+            .find(|(label, _)| label.starts_with("browser-"))
+            .map(|(_, view)| view)
+            .ok_or_else(|| {
+                "内置浏览器尚未打开标签页；请先打开对应站点或连接本机 Chrome 扩展".to_owned()
+            })?,
+    };
+
+    let (target_domain, raw_cookies) = if let Some(domain) = query
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = normalize_cookie_domain(domain)?;
+        let all = view.cookies().map_err(|err| err.to_string())?;
+        let filtered = all
+            .into_iter()
+            .filter(|c| {
+                c.domain()
+                    .is_some_and(|d| cookie_domain_matches(&normalized, d))
+            })
+            .collect::<Vec<_>>();
+        (normalized, filtered)
+    } else {
+        let url = view.url().map_err(|err| err.to_string())?;
+        if !matches!(url.scheme(), "http" | "https") || !allowed(&url) {
+            return Err("当前标签页不是普通 HTTP/HTTPS 网页，无法读取 Cookie".into());
+        }
+        let host = url.host_str().unwrap_or("").to_owned();
+        let list = view
+            .cookies_for_url(url)
+            .map_err(|err| err.to_string())?;
+        (host, list)
+    };
+
+    let same_site_label = |s: Option<SameSite>| match s {
+        Some(SameSite::Strict) => "strict",
+        Some(SameSite::Lax) => "lax",
+        Some(SameSite::None) => "none",
+        None => "unspecified",
+    };
+    let expires_ts = |exp: Option<Expiration>| match exp {
+        Some(Expiration::DateTime(dt)) => Some(dt.unix_timestamp()),
+        _ => None,
+    };
+
+    if !query.include_values {
+        let items: Vec<Value> = raw_cookies
+            .into_iter()
+            .take(200)
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name(),
+                    "domain": c.domain().unwrap_or(&target_domain),
+                    "path": c.path().unwrap_or("/"),
+                    "http_only": c.http_only().unwrap_or(false),
+                    "secure": c.secure().unwrap_or(false),
+                    "same_site": same_site_label(c.same_site()),
+                    "expires": expires_ts(c.expires()),
+                    "value_len": c.value().len(),
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({
+            "source": "builtin",
+            "domain": target_domain,
+            "cookies": items,
+        }));
+    }
+
+    let wanted = validate_cookie_names(query.names.as_deref().unwrap_or(&[]))?;
+    let mut matched = Vec::new();
+    let mut found_names = std::collections::HashSet::new();
+    for c in raw_cookies {
+        if wanted.iter().any(|name| name == c.name()) {
+            found_names.insert(c.name().to_owned());
+            matched.push(serde_json::json!({
+                "name": c.name(),
+                "value": c.value(),
+                "domain": c.domain().unwrap_or(&target_domain),
+                "path": c.path().unwrap_or("/"),
+                "http_only": c.http_only().unwrap_or(false),
+                "secure": c.secure().unwrap_or(false),
+                "same_site": same_site_label(c.same_site()),
+                "expires": expires_ts(c.expires()),
+            }));
+        }
+    }
+    let missing: Vec<String> = wanted
+        .into_iter()
+        .filter(|n| !found_names.contains(n))
+        .collect();
+    Ok(serde_json::json!({
+        "source": "builtin",
+        "domain": target_domain,
+        "cookies": matched,
+        "missing": missing,
+    }))
 }
 
 #[tauri::command]
@@ -578,5 +834,37 @@ mod tests {
         assert!(parse("about:blank").is_ok());
         assert!(parse("http://tauri.localhost/index.html").is_err());
         assert!(parse("file:///C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn cookie_domain_matching_and_validation_work_strictly() {
+        assert_eq!(
+            normalize_cookie_domain("https://www.pixiv.net/artworks/1").unwrap(),
+            "www.pixiv.net"
+        );
+        assert_eq!(normalize_cookie_domain(".pixiv.net").unwrap(), "pixiv.net");
+        assert!(normalize_cookie_domain("*.pixiv.net").is_err());
+        assert!(normalize_cookie_domain("").is_err());
+
+        assert!(cookie_domain_matches("www.pixiv.net", ".pixiv.net"));
+        assert!(cookie_domain_matches("www.pixiv.net", "pixiv.net"));
+        assert!(cookie_domain_matches("pixiv.net", "www.pixiv.net"));
+        assert!(!cookie_domain_matches("www.pixiv.net", "notpixiv.net"));
+        assert!(!cookie_domain_matches("notpixiv.net", "pixiv.net"));
+
+        assert!(validate_cookie_names(&["PHPSESSID".into()]).is_ok());
+        assert!(validate_cookie_names(&["*".into()]).is_err());
+        assert!(validate_cookie_names(&[]).is_err());
+    }
+
+    #[test]
+    fn eval_script_builder_trims_semicolons_and_guards_empty_or_oversize() {
+        let sync_script = build_eval_script("document.title;  ", false).unwrap();
+        assert!(sync_script.contains("document.title"));
+        assert!(!sync_script.starts_with("(async"));
+        let async_script = build_eval_script("await Promise.resolve(1)", true).unwrap();
+        assert!(async_script.starts_with("(async () =>"));
+        assert!(build_eval_script("   ", false).is_err());
+        assert!(build_eval_script(&"a".repeat(8001), false).is_err());
     }
 }

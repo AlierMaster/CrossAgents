@@ -26,6 +26,7 @@ use tokio::sync::{Notify, oneshot};
 
 const PORT: u16 = 7422;
 const ALIVE: Duration = Duration::from_secs(20);
+const EXTENSION_VERSION: &str = "1.3.0";
 
 #[derive(Clone, Deserialize)]
 struct Reported {
@@ -49,6 +50,8 @@ struct Tab {
 #[derive(Deserialize)]
 struct Poll {
     tabs: Vec<Reported>,
+    #[serde(default)]
+    version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +65,7 @@ struct Reply {
 #[derive(Default)]
 struct Queue {
     tabs: Vec<Tab>,
+    version: Option<String>,
     last: Option<Instant>,
     commands: VecDeque<Value>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
@@ -113,9 +117,9 @@ impl Chrome {
         let manifest = json!({
             "manifest_version": 3,
             "name": "CrossAgents Chrome Bridge",
-            "version": "1.2.0",
-            "permissions": ["tabs", "debugger", "alarms"],
-            "host_permissions": ["http://127.0.0.1/*"],
+            "version": EXTENSION_VERSION,
+            "permissions": ["tabs", "debugger", "alarms", "cookies"],
+            "host_permissions": ["http://127.0.0.1/*", "http://*/*", "https://*/*"],
             "background": { "service_worker": "background.js" },
         });
         fs::write(
@@ -255,6 +259,10 @@ async fn poll(
     let mut commands = {
         let mut state = bridge.state.lock().expect("Chrome bridge");
         state.last = Some(Instant::now());
+        state.version = body
+            .version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         state.tabs = body
             .tabs
             .into_iter()
@@ -318,7 +326,14 @@ async fn reply(
 pub fn chrome_status(bridge: State<'_, Arc<Chrome>>) -> Value {
     let state = bridge.state.lock().expect("Chrome bridge");
     let connected = state.connected();
-    json!({ "connected": connected, "extensionDir": bridge.directory, "port": PORT, "tabs": if connected { &state.tabs[..] } else { &[] } })
+    json!({
+        "connected": connected,
+        "extensionDir": bridge.directory,
+        "port": PORT,
+        "version": if connected { state.version.as_deref() } else { None },
+        "expectedVersion": EXTENSION_VERSION,
+        "tabs": if connected { &state.tabs[..] } else { &[] }
+    })
 }
 
 #[tauri::command]
@@ -357,6 +372,44 @@ pub async fn chrome_action(bridge: State<'_, Arc<Chrome>>, input: Value) -> Resu
             .command(json!({ "kind": "open", "url": url, "tabId": id }))
             .await;
     }
+    if tool == "browser_cookies" {
+        let id = match input["tab"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("chrome" | "chrome:new") => None,
+            Some(_) => Some(bridge.tab_id(&input["tab"])?),
+        };
+        let domain = match input["domain"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(crate::browser::normalize_cookie_domain(raw)?),
+            None => None,
+        };
+        if id.is_none() && domain.is_none() {
+            return Err("browser_cookies 必须提供具体 domain 或 chrome:<id> 标签页".into());
+        }
+        let include_values = input["include_values"].as_bool().unwrap_or(true);
+        let names = if include_values {
+            let raw_names: Vec<String> = input["names"]
+                .as_array()
+                .ok_or("browser_cookies 必须指定具体 Cookie 名称数组")?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            Some(crate::browser::validate_cookie_names(&raw_names)?)
+        } else {
+            None
+        };
+        return bridge
+            .command(json!({
+                "kind": "cookies",
+                "tabId": id,
+                "domain": domain,
+                "names": names,
+                "includeValues": include_values,
+            }))
+            .await;
+    }
     let id = bridge.tab_id(&input["tab"])?;
     if tool == "browser_navigate" {
         let action = input["action"]
@@ -375,6 +428,43 @@ pub async fn chrome_action(bridge: State<'_, Arc<Chrome>>, input: Value) -> Resu
     if tool == "browser_console" {
         return bridge
             .command(json!({ "kind": "console", "tabId": id }))
+            .await;
+    }
+    if tool == "browser_network" {
+        return bridge
+            .command(json!({
+                "kind": "network",
+                "tabId": id,
+                "filter": input.get("filter"),
+                "limit": input.get("limit"),
+            }))
+            .await;
+    }
+    if tool == "browser_eval" {
+        let raw_expr = input["expression"]
+            .as_str()
+            .ok_or("browser_eval 需要提供 expression")?;
+        let expression = crate::browser::build_eval_script(raw_expr, true)?;
+        return bridge
+            .command(json!({ "kind": "eval", "tabId": id, "expression": expression }))
+            .await;
+    }
+    if tool == "browser_storage" {
+        let include_values = input["include_values"].as_bool().unwrap_or(false);
+        let script = json!({
+            "action": "storage",
+            "include_values": include_values,
+            "scope": input.get("scope"),
+            "keys": input.get("keys"),
+        });
+        let expression = format!("({})({script})", include_str!("browser_page.js"));
+        return bridge
+            .command(json!({
+                "kind": "storage",
+                "tabId": id,
+                "includeValues": include_values,
+                "expression": expression,
+            }))
             .await;
     }
     if tool == "browser_close" {

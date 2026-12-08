@@ -148,6 +148,36 @@ export function createMockBrowser(opts: { delay?: number } = {}): MockBrowser {
       const known = logs.get(tab) ?? [];
       return known.slice();
     },
+    async network(wcId) {
+      await wait();
+      const { page } = tabOf(wcId);
+      return { url: page.url, total: 0, entries: [] };
+    },
+    async eval(wcId, expression) {
+      await wait();
+      tabOf(wcId);
+      return { ok: true, value_type: "string", output: `mock eval: ${expression.slice(0, 80)}` };
+    },
+    async storage(wcId, opts) {
+      await wait();
+      const { page } = tabOf(wcId);
+      return {
+        url: page.url,
+        origin: page.url,
+        local_storage: [],
+        session_storage: [],
+        ...(opts?.includeValues ? {} : { cookies: [] }),
+      };
+    },
+    async cookies(query) {
+      await wait();
+      return {
+        source: "builtin",
+        domain: query.domain || "example.com",
+        cookies: [],
+        ...(query.includeValues ? { missing: query.names ?? [] } : {}),
+      };
+    },
     async fileUrl(absPath) {
       const name = absPath.split(/[\\/]/).filter(Boolean).pop() || "index.html";
       return `crossagents-file://mock/${encodeURIComponent(name)}`;
